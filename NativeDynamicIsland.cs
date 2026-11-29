@@ -10245,30 +10245,6 @@ namespace DynamicIslandWin
                     evType != NativeWin32.EVENT_SYSTEM_MINIMIZEEND)
                     return;
 
-                if (_mode == IslandMode.Expanded && _expandedPage == 1 && IsHandleCreated && !_isFullscreenAppActive)
-                {
-                    try
-                    {
-                        if (src != null && hwnd == src.Hwnd)
-                        {
-                            if (evType == NativeWin32.EVENT_SYSTEM_MINIMIZESTART)
-                            {
-                                ThreadPool.QueueUserWorkItem(_ =>
-                                {
-                                    Thread.Sleep(115);
-                                    if (!_disposing && IsHandleCreated)
-                                    {
-                                        try { BeginInvoke((MethodInvoker)delegate {
-                                            if (_mode == IslandMode.Expanded && _expandedPage == 1)
-                                        }); } catch { }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    catch { }
-                }
-
                 _bgWakeEvent.Set();
                 WakeRenderLoop();
                 if ((evType == NativeWin32.EVENT_SYSTEM_FOREGROUND || evType == NativeWin32.EVENT_SYSTEM_MINIMIZEEND) &&
@@ -11505,32 +11481,6 @@ namespace DynamicIslandWin
                         int idx = Array.IndexOf(acts, _config.watchdog_action);
                         _config.watchdog_action = acts[(idx + 1) % acts.Length];
                         ConfigManager.Save(_config);
-                        RenderLayeredFrame();
-                        return;
-                    }
-                    return;
-                }
-
-                // If Page 2 (Live Screen-Share / Stream Viewer) is active, handle Page 2 controls
-                if (_expandedPage == 1)
-                {
-                    {
-                        RenderLayeredFrame();
-                        return;
-                    }
-                    {
-                        RenderLayeredFrame();
-                        return;
-                    }
-                    {
-                        if (src != null && src.Hwnd != IntPtr.Zero)
-                        {
-                            NativeWin32.ForceForegroundWindow(src.Hwnd);
-                        }
-                        return;
-                    }
-                    {
-                        // Single click on viewport refreshes / cycles crop if no source, or brings stream audio/window
                         RenderLayeredFrame();
                         return;
                     }
@@ -12937,19 +12887,6 @@ namespace DynamicIslandWin
             finally
             {
                 if (screenDc != IntPtr.Zero) NativeWin32.ReleaseDC(IntPtr.Zero, screenDc);
-            }
-
-            // Sync hardware DWM 60/144 FPS thumbnail overlay for Page 2
-            if (!_hiddenByFullscreen && !_hiddenByVideo && _mode == IslandMode.Expanded && _expandedPage == 1 && _curProg > 0.72f)
-            {
-                {
-                }
-                else
-                {
-                }
-            }
-            else
-            {
             }
         }
 
