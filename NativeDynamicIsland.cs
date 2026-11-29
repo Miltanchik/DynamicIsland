@@ -1140,6 +1140,10 @@ namespace DynamicIslandWin
     public sealed class MicCaptureAppItem
     {
         public uint ProcessId;
+        public string UniqueTargetKey = "";
+        public string SessionInstanceId = "";
+        public string DeviceId = "";
+        public string DeviceName = "";
         public string ProcessKey = "";
         public string ProcessName = "";
         public string DisplayName = "";
@@ -1147,6 +1151,8 @@ namespace DynamicIslandWin
         public bool IsCapturingNow;
         public bool IsMuted;
         public bool SupportsMute = true;
+        public bool IsSharedOsCaptureBus = false;
+        public int SharedBusAppCount = 1;
         public int SessionCount = 1;
     }
 
