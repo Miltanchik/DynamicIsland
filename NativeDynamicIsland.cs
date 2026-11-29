@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.5.3.0")]
-[assembly: AssemblyFileVersion("3.5.3.0")]
+[assembly: AssemblyVersion("3.5.4.0")]
+[assembly: AssemblyFileVersion("3.5.4.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -5394,6 +5394,7 @@ namespace DynamicIslandWin
         public static extern uint RegisterWindowMessageW(string lpString);
         public static readonly uint WM_DI_SHUTDOWN = RegisterWindowMessageW("DynamicIslandWin_GracefulShutdown_v3");
         public static readonly uint WM_DI_ACTIVATE = RegisterWindowMessageW("DynamicIslandWin_ActivateExpand_v3");
+        public static readonly uint WM_DI_TRIGGER_PLAY = RegisterWindowMessageW("DynamicIslandWin_TriggerPlay_v3");
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOACTIVATE = 0x0010;
@@ -6062,7 +6063,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.5.3";
+        public const string CurrentVersionStr = "3.5.4";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -10245,6 +10246,13 @@ namespace DynamicIslandWin
                 try { Application.Exit(); } catch { }
                 return;
             }
+            if (NativeWin32.WM_DI_TRIGGER_PLAY != 0 && (uint)m.Msg == NativeWin32.WM_DI_TRIGGER_PLAY)
+            {
+                m.Result = new IntPtr(0x504C);
+                ExpandIsland();
+                ExecutePlayButtonAction(new Point(Left + CanvasW / 2, Top + 60));
+                return;
+            }
             if (NativeWin32.WM_DI_ACTIVATE != 0 && (uint)m.Msg == NativeWin32.WM_DI_ACTIVATE)
             {
                 m.Result = new IntPtr(0x4449);
@@ -11463,21 +11471,7 @@ namespace DynamicIslandWin
                 }
                 if (_rcPlayBtn.Contains(pt))
                 {
-                    if (!hasLiveSession)
-                    {
-                        HandleInactiveMediaButtonOrPrompt("play", PointToScreen(new Point((int)_rcPlayBtn.X - 40, (int)_rcPlayBtn.Bottom + 6)), false);
-                        return;
-                    }
-                    MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "play_pause", 0.0, () =>
-                    {
-                        _bgStateDirty = true;
-                        _bgWakeEvent.Set();
-                        WakeRenderLoop();
-                    });
-                    _currentMedia.IsPlaying = !_currentMedia.IsPlaying;
-                    _currentMedia.PositionSec = _currentMedia.GetLivePositionSec();
-                    _currentMedia.SampledAtUtc = DateTime.UtcNow;
-                    RenderLayeredFrame();
+                    ExecutePlayButtonAction(PointToScreen(new Point((int)_rcPlayBtn.X - 40, (int)_rcPlayBtn.Bottom + 6)));
                     return;
                 }
                 if (_rcNextBtn.Contains(pt))
@@ -11775,6 +11769,26 @@ namespace DynamicIslandWin
                 AssertIslandTopMostSafe(false, false);
             };
             menu.Show(screenPt);
+        }
+
+        private void ExecutePlayButtonAction(Point fallbackMenuScreenPt)
+        {
+            bool hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && _currentMedia != null && _currentMedia.NativeSession != null);
+            if (!hasLiveSession)
+            {
+                HandleInactiveMediaButtonOrPrompt("play", fallbackMenuScreenPt, false);
+                return;
+            }
+            MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "play_pause", 0.0, () =>
+            {
+                _bgStateDirty = true;
+                _bgWakeEvent.Set();
+                WakeRenderLoop();
+            });
+            _currentMedia.IsPlaying = !_currentMedia.IsPlaying;
+            _currentMedia.PositionSec = _currentMedia.GetLivePositionSec();
+            _currentMedia.SampledAtUtc = DateTime.UtcNow;
+            RenderLayeredFrame();
         }
 
         private void TriggerFastMediaSessionBurstRefresh()
@@ -14220,6 +14234,7 @@ namespace DynamicIslandWin
         private static void Main(string[] args)
         {
             bool hasProbe = false;
+            bool hasTriggerPlay = false;
             bool hasShutdownOnly = false;
             bool hasReplace = false;
             if (args != null)
@@ -14228,9 +14243,20 @@ namespace DynamicIslandWin
                 {
                     string low = (a ?? "").Trim().ToLowerInvariant();
                     if (low == "--probe-players") hasProbe = true;
+                    else if (low == "--trigger-play") hasTriggerPlay = true;
                     else if (low == "--shutdown" || low == "--quit") hasShutdownOnly = true;
                     else if (low == "--replace" || low == "--restart") hasReplace = true;
                 }
+            }
+
+            if (hasTriggerPlay)
+            {
+                if (NativeWin32.WM_DI_TRIGGER_PLAY != 0)
+                {
+                    IntPtr r;
+                    NativeWin32.SendMessageTimeout(NativeWin32.HWND_BROADCAST, NativeWin32.WM_DI_TRIGGER_PLAY, IntPtr.Zero, IntPtr.Zero, 0x0002, 800, out r);
+                }
+                return;
             }
 
             if (hasProbe)
