@@ -9903,6 +9903,14 @@ namespace DynamicIslandWin
             UpdateScaleAndHeight();
         }
 
+        private bool HasAnySharedOsBus()
+        {
+            if (_apps == null) return false;
+            for (int i = 0; i < _apps.Count; i++)
+                if (_apps[i].IsSharedOsCaptureBus) return true;
+            return false;
+        }
+
         private void UpdateScaleAndHeight()
         {
             float dpi = 96f;
@@ -9916,7 +9924,8 @@ namespace DynamicIslandWin
             int viewH = (_apps.Count == 0) ? 58 : (rows * 44);
             _maxScrollY = Math.Max(0f, contentH - viewH);
             _scrollY = Math.Max(0f, Math.Min(_maxScrollY, _scrollY));
-            _logicalH = 82 + viewH + 12;
+            int sharedNoticeH = HasAnySharedOsBus() ? 40 : 0;
+            _logicalH = 82 + viewH + sharedNoticeH + 12;
 
             int cw = (int)Math.Round(LogicalW * _dpiScale);
             int ch = (int)Math.Round(_logicalH * _dpiScale);
@@ -10068,8 +10077,9 @@ namespace DynamicIslandWin
             }
 
             // Per-App List Viewport
+            bool showSharedNotice = HasAnySharedOsBus();
             float listTop = 80f;
-            float listH = _logicalH - listTop - 10f;
+            float listH = _logicalH - listTop - (showSharedNotice ? 48f : 10f);
             var viewRc = new RectangleF(10f, listTop, LogicalW - 20f, listH);
 
             if (_apps.Count == 0)
@@ -10095,8 +10105,9 @@ namespace DynamicIslandWin
                     float ry = listTop + i * 44f - _scrollY;
                     if (ry + 40f < listTop || ry > viewRc.Bottom) continue;
 
+                    bool canToggleSingle = app.SupportsMute && !app.IsSharedOsCaptureBus;
                     var rowRc = new RectangleF(10f, ry, LogicalW - 20f, 40f);
-                    bool rHov = rowRc.Contains(_mousePt);
+                    bool rHov = canToggleSingle && rowRc.Contains(_mousePt);
                     using (GraphicsPath rp = RoundRect(rowRc, 8f))
                     using (var rb = new SolidBrush(rHov ? colCardHov : colCard))
                     using (var rPen = new Pen(app.IsMuted ? Color.FromArgb(95, 255, 69, 58) : colBorder, 1f))
@@ -10123,14 +10134,33 @@ namespace DynamicIslandWin
                         }
                     }
 
-                    var toggleRc = new RectangleF(rowRc.Right - 86f, rowRc.Y + 7f, 78f, 26f);
+                    var toggleRc = new RectangleF(rowRc.Right - 88f, rowRc.Y + 7f, 80f, 26f);
                     float txtW = Math.Max(60f, toggleRc.Left - (icoRc.Right + 8f) - 6f);
-                    string subTxt = !app.SupportsMute
-                        ? "Мьют сессии недоступен"
-                        : (app.IsMuted ? "● Замучен только здесь" : (app.IsCapturingNow ? "● Микрофон активен" : "○ Сессия готова"));
-                    Color subCol = !app.SupportsMute
-                        ? colMuted
-                        : (app.IsMuted ? Color.FromArgb(255, 95, 86) : (app.IsCapturingNow ? Color.FromArgb(48, 209, 88) : colMuted));
+                    string subTxt;
+                    Color subCol;
+                    if (!app.SupportsMute)
+                    {
+                        subTxt = "Мьют сессии недоступен";
+                        subCol = colMuted;
+                    }
+                    else if (app.IsSharedOsCaptureBus)
+                    {
+                        subTxt = app.IsMuted
+                            ? "● Выкл весь микрофон (ОС)"
+                            : (app.IsCapturingNow ? "● Активен • общий поток ОС" : "○ Готов • общий поток ОС");
+                        subCol = app.IsMuted
+                            ? Color.FromArgb(255, 95, 86)
+                            : (app.IsCapturingNow ? Color.FromArgb(48, 209, 88) : colMuted);
+                    }
+                    else
+                    {
+                        subTxt = app.IsMuted
+                            ? (_apps.Count > 1 ? "● Замучен этот вход" : "● Микрофон отключён")
+                            : (app.IsCapturingNow ? "● Микрофон активен" : "○ Сессия готова");
+                        subCol = app.IsMuted
+                            ? Color.FromArgb(255, 95, 86)
+                            : (app.IsCapturingNow ? Color.FromArgb(48, 209, 88) : colMuted);
+                    }
 
                     using (var nb = new SolidBrush(colWhite))
                     using (var sb = new SolidBrush(subCol))
@@ -10139,34 +10169,50 @@ namespace DynamicIslandWin
                         g.DrawString(subTxt, _fSub, sb, new RectangleF(icoRc.Right + 8f, rowRc.Y + 20f, txtW, 15f), _sfL);
                     }
 
-                    Color tBg = !app.SupportsMute
-                        ? Color.FromArgb(25, 255, 255, 255)
-                        : (app.IsMuted ? Color.FromArgb(55, 255, 69, 58) : Color.FromArgb(42, 48, 209, 88));
-                    Color tBd = !app.SupportsMute
-                        ? colBorder
-                        : (app.IsMuted ? Color.FromArgb(185, 255, 69, 58) : Color.FromArgb(170, 48, 209, 88));
-                    string tLbl = !app.SupportsMute ? "LOCKED" : (app.IsMuted ? "🔇 МЬЮТ" : "🎙 ВКЛ");
+                    Color tBg, tBd, tFg;
+                    string tLbl;
+                    if (!app.SupportsMute)
+                    {
+                        tBg = Color.FromArgb(25, 255, 255, 255);
+                        tBd = colBorder;
+                        tFg = colMuted;
+                        tLbl = "LOCKED";
+                    }
+                    else if (app.IsSharedOsCaptureBus)
+                    {
+                        tBg = app.IsMuted ? Color.FromArgb(38, 255, 69, 58) : Color.FromArgb(32, 245, 158, 11);
+                        tBd = app.IsMuted ? Color.FromArgb(120, 255, 69, 58) : Color.FromArgb(115, 245, 158, 11);
+                        tFg = app.IsMuted ? Color.FromArgb(255, 130, 120) : Color.FromArgb(252, 211, 77);
+                        tLbl = app.IsMuted ? "🔇 ОБЩИЙ" : "ОБЩИЙ ОС";
+                    }
+                    else
+                    {
+                        tBg = app.IsMuted ? Color.FromArgb(55, 255, 69, 58) : Color.FromArgb(42, 48, 209, 88);
+                        tBd = app.IsMuted ? Color.FromArgb(185, 255, 69, 58) : Color.FromArgb(170, 48, 209, 88);
+                        tFg = colWhite;
+                        tLbl = app.IsMuted ? "🔇 МЬЮТ" : "🎙 ВКЛ";
+                    }
 
                     using (GraphicsPath tp = RoundRect(toggleRc, 6f))
                     using (var tb = new SolidBrush(tBg))
                     using (var tPen = new Pen(tBd, 1f))
-                    using (var tt = new SolidBrush(!app.SupportsMute ? colMuted : colWhite))
+                    using (var tt = new SolidBrush(tFg))
                     {
                         g.FillPath(tb, tp);
                         g.DrawPath(tPen, tp);
                         g.DrawString(tLbl, _fBtn, tt, toggleRc, _sfC);
                     }
 
-                    if (app.SupportsMute)
+                    if (canToggleSingle)
                     {
-                        string capKey = app.ProcessKey;
+                        MicCaptureAppItem capturedApp = app;
                         bool nextMute = !app.IsMuted;
                         _hits.Add(new PopupHit
                         {
                             Rect = rowRc,
                             Click = () =>
                             {
-                                _audio.SetAppMicrophoneMute(capKey, nextMute);
+                                _audio.SetAppMicrophoneMute(capturedApp, nextMute);
                                 RefreshAppsList(false);
                                 if (_onChanged != null) _onChanged();
                                 Invalidate();
@@ -10175,6 +10221,21 @@ namespace DynamicIslandWin
                     }
                 }
                 g.Clip = prevClip;
+            }
+
+            if (showSharedNotice)
+            {
+                var noteRc = new RectangleF(10f, _logicalH - 42f, LogicalW - 20f, 34f);
+                using (GraphicsPath np = RoundRect(noteRc, 7f))
+                using (var nb = new SolidBrush(Color.FromArgb(24, 245, 158, 11)))
+                using (var nPen = new Pen(Color.FromArgb(72, 245, 158, 11), 1f))
+                using (var nt = new SolidBrush(Color.FromArgb(236, 205, 130)))
+                {
+                    g.FillPath(nb, np);
+                    g.DrawPath(nPen, np);
+                    g.DrawString("ОС Windows связывает поток одного микрофона для всех программ.", _fSub, nt, new RectangleF(noteRc.X + 6f, noteRc.Y + 3f, noteRc.Width - 12f, 14f), _sfC);
+                    g.DrawString("Раздельный мут: хоткеем в приложении или через вирт. кабель.", _fSub, nt, new RectangleF(noteRc.X + 6f, noteRc.Y + 17f, noteRc.Width - 12f, 14f), _sfC);
+                }
             }
 
             using (GraphicsPath fp = RoundRect(new RectangleF(0.5f, 0.5f, LogicalW - 1f, _logicalH - 1f), 12f))
