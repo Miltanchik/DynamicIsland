@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.4.1.0")]
-[assembly: AssemblyFileVersion("3.4.1.0")]
+[assembly: AssemblyVersion("3.5.0.0")]
+[assembly: AssemblyFileVersion("3.5.0.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -1007,8 +1007,10 @@ namespace DynamicIslandWin
     [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDevice
     {
-        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out IntPtr ppstrId);
+        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out IntPtr ppstrId);
+
     }
 
     [Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -5878,7 +5880,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.4.1";
+        public const string CurrentVersionStr = "3.5.0";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -7073,7 +7075,6 @@ namespace DynamicIslandWin
             {
                 CommitInlineInput(true);
                 _activeTab = tab;
-                _scrollY = 0f;
                 Invalidate();
                 e.Handled = true;
             }
@@ -12231,7 +12232,7 @@ namespace DynamicIslandWin
                         if (_volInputIsMusic)
                         {
                             _displayMusicVolume = parsed;
-                            _audio.SetMusicVolume(_currentMedia.AppId, parsed);
+                            _audio.SetMusicVolume(parsed, _currentMedia.AppId);
                             _displayMusicVolume = -1;
                         }
                         else
@@ -14148,8 +14149,9 @@ namespace DynamicIslandWin
                     g.DrawPath(penBento, vcp1);
                 }
 
+                int shownPcVol = (_displayVolume >= 0) ? _displayVolume : _audio.LastVolume;
                 _rcMuteBtn = new RectangleF(_rcPcVolCard.X + 3f, curY + (row2H - 24f) * 0.5f, 22f, 24f);
-                DrawVectorSpeakerIcon(g, _rcMuteBtn, _audio.LastMuted, _audio.LastVolume, colWhite);
+                DrawVectorSpeakerIcon(g, _rcMuteBtn, _audio.LastMuted, shownPcVol, colWhite);
 
                 float pcLblW = iconOnlyVolLabels ? 0f : (compactVolLabels ? (24f * rs) : (52f * rs));
                 if (pcLblW > 0f)
@@ -14164,7 +14166,7 @@ namespace DynamicIslandWin
                 using (GraphicsPath vp1 = CreateRoundedRectPath(_rcVolSlider, 2.2f))
                     g.FillPath(brControl, vp1);
 
-                float volRatio = _audio.LastMuted ? 0f : (_audio.LastVolume / 100f);
+                float volRatio = _audio.LastMuted ? 0f : (shownPcVol / 100f);
                 float volFillW = Math.Max(4f, _rcVolSlider.Width * volRatio);
                 if (volRatio > 0.01f)
                 {
@@ -14175,8 +14177,9 @@ namespace DynamicIslandWin
                 }
                 g.FillEllipse(brWhite, _rcVolSlider.X + volFillW - 4.2f, _rcVolSlider.Y - 2.1f, 8.6f, 8.6f);
 
-                DrawContrastText(g, _audio.LastMuted ? "Выкл" : (_audio.LastVolume + "%"), _fontMono, colMuted,
-                    new RectangleF(_rcPcVolCard.Right - pctBoxW - 1f, curY, pctBoxW, row2H), _sfCenter);
+                _rcVolPctLabel = new RectangleF(_rcPcVolCard.Right - pctBoxW - 1f, curY, pctBoxW, row2H);
+                DrawContrastText(g, _audio.LastMuted ? "Выкл" : (shownPcVol + "%"), _fontMono, colMuted,
+                    _rcVolPctLabel, _sfCenter);
 
                 // 2) Right Volume Capsule: "Музыка" (Per-App Music Volume)
                 _rcMusicVolCard = new RectangleF(_rcPcVolCard.Right + 6f, curY, singleVolW, row2H);
@@ -14186,6 +14189,7 @@ namespace DynamicIslandWin
                     g.DrawPath(penBento, vcp2);
                 }
 
+                int shownMusicVol = (_displayMusicVolume >= 0) ? _displayMusicVolume : _audio.LastMusicVolume;
                 _rcMusicMuteBtn = new RectangleF(_rcMusicVolCard.X + 3f, curY + (row2H - 24f) * 0.5f, 20f, 24f);
                 DrawVectorMusicNoteIcon(g, _rcMusicMuteBtn, _audio.LastMusicMuted, acc1);
 
@@ -14202,7 +14206,7 @@ namespace DynamicIslandWin
                 using (GraphicsPath vp2 = CreateRoundedRectPath(_rcMusicVolSlider, 2.2f))
                     g.FillPath(brControl, vp2);
 
-                float musRatio = _audio.LastMusicMuted ? 0f : (_audio.LastMusicVolume / 100f);
+                float musRatio = _audio.LastMusicMuted ? 0f : (shownMusicVol / 100f);
                 float musFillW = Math.Max(4f, _rcMusicVolSlider.Width * musRatio);
                 if (musRatio > 0.01f)
                 {
@@ -14213,8 +14217,9 @@ namespace DynamicIslandWin
                 }
                 g.FillEllipse(brWhite, _rcMusicVolSlider.X + musFillW - 4.2f, _rcMusicVolSlider.Y - 2.1f, 8.6f, 8.6f);
 
-                DrawContrastText(g, _audio.LastMusicMuted ? "Выкл" : (_audio.LastMusicVolume + "%"), _fontMono, colMuted,
-                    new RectangleF(_rcMusicVolCard.Right - pctBoxW - 1f, curY, pctBoxW, row2H), _sfCenter);
+                _rcMusicVolPctLabel = new RectangleF(_rcMusicVolCard.Right - pctBoxW - 1f, curY, pctBoxW, row2H);
+                DrawContrastText(g, _audio.LastMusicMuted ? "Выкл" : (shownMusicVol + "%"), _fontMono, colMuted,
+                    _rcMusicVolPctLabel, _sfCenter);
 
                 // 3) Focus Timer & Settings Gear
                 using (GraphicsPath pp = CreateRoundedRectPath(_rcPomoBtn, 11f))

@@ -1,8 +1,8 @@
 {
-  "version": "3.4.1",
+  "version": "3.5.0",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "0cb26eb29c15db9be50e309e6b68fd6d5ad59c70a85182197912fd1ef507c92e",
+  "sha256": "e6c55824d8312f04446f57ffaa4613c23393d9cf3707ce77c27f4441df9fa8df",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-11-29T17:28:40+03:00",
-  "changelog": "Dynamic Island v3.4.1:\n- Исправлена двусторонняя фоновая синхронизация избранного (лайков) с Яндекс Музыкой 5.129+, Spotify и браузерами через IAccessibleAction + CUIAutomation8 без активации окна\n- Переведён захват демонстрации экрана Discord на Windows.Graphics.Capture (Direct3D11) с поддержкой аппаратного видеослоя, автовыбором Discord Popout и мультимониторным анти-окклюженом"
+  "published_at": "2026-11-29T17:31:14+03:00",
+  "changelog": "Dynamic Island v3.5.0: удалена вкладка трансляции экрана, исправлено определение микрофона, плавная громкость + ручной ввод, исправление перемотки без артефактов, корректные метрики при смене разрешения игр, чистые заголовки настроек и хоткеи 1-4, тёмное контекстное меню дока и автоскрытие при видео"
 }
