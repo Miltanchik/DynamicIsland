@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.5.4.0")]
-[assembly: AssemblyFileVersion("3.5.4.0")]
+[assembly: AssemblyVersion("3.6.0.0")]
+[assembly: AssemblyFileVersion("3.6.0.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -3504,7 +3504,18 @@ namespace DynamicIslandWin
             if (snap == null) return "";
             string t = (snap.Title ?? "").Trim();
             string a = (snap.Artist ?? "").Trim();
-            if (string.IsNullOrEmpty(t) || t == "Не воспроизводится") return "";
+            if (string.IsNullOrEmpty(t)) return "";
+            string tLow = t.ToLowerInvariant();
+            string aLow = a.ToLowerInvariant();
+            string appLow = (snap.DisplayAppName ?? "").Trim().ToLowerInvariant();
+            if (tLow == "не воспроизводится" || tLow == "яндекс музыка" || tLow == "yandex music" ||
+                tLow == "spotify" || tLow.StartsWith("запуск ", StringComparison.Ordinal))
+                return "";
+            if (!string.IsNullOrEmpty(appLow) && tLow == appLow &&
+                (string.IsNullOrEmpty(aLow) || aLow == "воспроизведение" || aLow == "на паузе"))
+                return "";
+            if (aLow == "автостарт воспроизведения" || aLow == "запуск воспроизведения...")
+                return "";
             return (t + " — " + a).ToLowerInvariant();
         }
 
@@ -4869,6 +4880,22 @@ namespace DynamicIslandWin
                         _lastLoggedPassiveSync = missWinSig;
                         LogDiagnostic("STAGE:DETECT", "Passive sync: window not found (closed to tray or starting) for AppId='" + (job.Snapshot.AppId ?? "") + "'");
                     }
+                    res.SyncedFromPlayer = false;
+                    if (job.Callback != null) job.Callback(res);
+                    return;
+                }
+                if (NativeWin32.IsIconic(topHwnd) || !NativeWin32.IsWindowVisible(topHwnd))
+                {
+                    // Chromium / Electron (Yandex Music, Spotify) suspends React UI re-renders while minimized/hidden,
+                    // leaving the previous track's Like state frozen in the accessibility tree. Never copy frozen state to a new track!
+                    string minSig = "MIN_SKIP|" + (job.Snapshot.AppId ?? "") + "|" + job.TrackKey;
+                    if (!string.Equals(_lastLoggedPassiveSync, minSig, StringComparison.Ordinal))
+                    {
+                        _lastLoggedPassiveSync = minSig;
+                        LogDiagnostic("STAGE:DETECT", "Passive sync skipped frozen minimized DOM for '" + job.TrackKey + "' (iconic=" + NativeWin32.IsIconic(topHwnd) + ") — using per-track cache.");
+                    }
+                    res.SyncedFromPlayer = false;
+                    if (job.Callback != null) job.Callback(res);
                     return;
                 }
                 bool playerLiked; string dbg;
@@ -4894,6 +4921,8 @@ namespace DynamicIslandWin
                         _lastLoggedPassiveSync = missCtrlSig;
                         LogDiagnostic("STAGE:SCAN", "Passive sync: Like control not matched for AppId='" + (job.Snapshot.AppId ?? "") + "' Title='" + winTitle + "' [" + dbg + "]");
                     }
+                    res.SyncedFromPlayer = false;
+                    if (job.Callback != null) job.Callback(res);
                 }
                 return;
             }
@@ -6395,7 +6424,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.5.4";
+        public const string CurrentVersionStr = "3.6.0";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -10184,9 +10213,8 @@ namespace DynamicIslandWin
         private int _lastLikeSyncTick = 0;
         private int _likeActionGeneration = 0;
         private int _initialLikeSyncAttempts = 0;
-        private volatile bool _livePlayerLikedKnown = false;
-        private string _livePlayerLikedTrackKey = "";
-        private volatile bool _livePlayerLikedValue = false;
+        private readonly object _likeCacheLock = new object();
+        private readonly Dictionary<string, bool> _sessionLikedByTrack = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         private bool _ghostModeActive = false;
         private bool _ghostUnlockedByUser = false;
@@ -11451,20 +11479,47 @@ namespace DynamicIslandWin
                         }
                         InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
 
-                        // Continuous 2-Way Favorite Sync (Single Source of Truth: instant on track change, 1.8s in Expanded, 3.4s in Compact/Idle)
+                        // Continuous 2-Way Favorite Sync (strictly per-track keyed: immediate reset on track change + 450ms DOM settle delay)
                         int nowSync = Environment.TickCount;
                         string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
                         bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
-                        if (trackChangedForLike) _initialLikeSyncAttempts = 0;
-                        bool needsInitialSync = (!_livePlayerLikedKnown || !string.Equals(_livePlayerLikedTrackKey, activeTrackKey, StringComparison.OrdinalIgnoreCase)) && _initialLikeSyncAttempts < 12;
-                        int syncIntervalMs = (_mode == IslandMode.Expanded) ? 1800 : (needsInitialSync ? 2000 : 3400);
-                        bool periodicSync = !_isFullscreenAppActive && unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs;
-                        if ((trackChangedForLike || periodicSync) && !string.IsNullOrEmpty(activeTrackKey))
+                        if (trackChangedForLike)
                         {
                             _lastLikeSyncSig = sig;
+                            _initialLikeSyncAttempts = 0;
+                            int settleGen = Interlocked.Increment(ref _likeActionGeneration);
                             _lastLikeSyncTick = nowSync;
-                            _initialLikeSyncAttempts++;
-                            PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, trackChangedForLike);
+                            _bgStateDirty = true;
+                            WakeRenderLoop();
+
+                            if (!string.IsNullOrEmpty(activeTrackKey) && !_isFullscreenAppActive)
+                            {
+                                string expectedKey = activeTrackKey;
+                                ThreadPool.QueueUserWorkItem(__ =>
+                                {
+                                    Thread.Sleep(450);
+                                    if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
+                                    MediaSessionSnapshot latestSnap;
+                                    lock (_stateLock) { latestSnap = _currentMedia; }
+                                    if (latestSnap != null && string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        PlayerFavoriteEngine.RequestSyncStateAsync(latestSnap, settleGen, ApplySyncedFavoriteResult, true);
+                                    }
+                                });
+                            }
+                        }
+                        else if (!string.IsNullOrEmpty(activeTrackKey))
+                        {
+                            bool knownInSession;
+                            lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
+                            bool needsInitialSync = !knownInSession && _initialLikeSyncAttempts < 8;
+                            int syncIntervalMs = (_mode == IslandMode.Expanded) ? 1800 : (needsInitialSync ? 2000 : 3400);
+                            if (!_isFullscreenAppActive && unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
+                            {
+                                _lastLikeSyncTick = nowSync;
+                                _initialLikeSyncAttempts++;
+                                PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false);
+                            }
                         }
                     }
 
@@ -12554,28 +12609,30 @@ namespace DynamicIslandWin
 
         private string CurrentTrackFavoriteKey()
         {
-            string t = (_currentMedia.Title ?? "").Trim();
-            string a = (_currentMedia.Artist ?? "").Trim();
-            return (t + " — " + a).ToLowerInvariant();
+            MediaSessionSnapshot snap;
+            lock (_stateLock) { snap = _currentMedia; }
+            return PlayerFavoriteEngine.BuildTrackKey(snap);
         }
 
         private bool IsCurrentTrackLiked()
         {
             string key = CurrentTrackFavoriteKey();
-            if (string.IsNullOrWhiteSpace(key) || key == " — " || (_currentMedia.Title ?? "") == "Не воспроизводится")
+            if (string.IsNullOrWhiteSpace(key))
                 return false;
 
-            if (_livePlayerLikedKnown && string.Equals(_livePlayerLikedTrackKey, key, StringComparison.OrdinalIgnoreCase))
-                return _livePlayerLikedValue;
-
-            bool isSpotify, isYandex, isBrowser;
-            PlayerFavoriteSupport sup = PlayerFavoriteEngine.ClassifyPlayerSupport(_currentMedia, out isSpotify, out isYandex, out isBrowser);
-            if (sup != PlayerFavoriteSupport.Unsupported)
-                return false;
+            lock (_likeCacheLock)
+            {
+                bool liveVal;
+                if (_sessionLikedByTrack.TryGetValue(key, out liveVal))
+                    return liveVal;
+            }
 
             if (_config.liked_tracks == null) return false;
-            foreach (string s in _config.liked_tracks)
-                if (string.Equals(s, key, StringComparison.OrdinalIgnoreCase)) return true;
+            for (int i = 0; i < _config.liked_tracks.Count; i++)
+            {
+                if (string.Equals(_config.liked_tracks[i], key, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
             return false;
         }
 
@@ -12591,18 +12648,23 @@ namespace DynamicIslandWin
             }
             if (res.Generation < Volatile.Read(ref _likeActionGeneration)) return;
 
+            // If passive read could not inspect the player (e.g. minimized/tray), keep existing per-track cache / config untouched
+            if (!res.SyncedFromPlayer && res.PlayerSupported)
+                return;
+
+            string activeKey = CurrentTrackFavoriteKey();
+            if (!string.IsNullOrEmpty(activeKey) && !string.Equals(activeKey, res.TrackKey, StringComparison.OrdinalIgnoreCase))
+                return;
+
             bool uiChanged = false;
-            if (res.SyncedFromPlayer || !res.PlayerSupported)
+            lock (_likeCacheLock)
             {
-                if (!_livePlayerLikedKnown ||
-                    !string.Equals(_livePlayerLikedTrackKey, res.TrackKey, StringComparison.OrdinalIgnoreCase) ||
-                    _livePlayerLikedValue != res.IsLiked)
+                bool prevVal;
+                if (!_sessionLikedByTrack.TryGetValue(res.TrackKey, out prevVal) || prevVal != res.IsLiked)
                 {
+                    _sessionLikedByTrack[res.TrackKey] = res.IsLiked;
                     uiChanged = true;
                 }
-                _livePlayerLikedTrackKey = res.TrackKey;
-                _livePlayerLikedValue = res.IsLiked;
-                _livePlayerLikedKnown = true;
             }
 
             if (_config.liked_tracks == null) _config.liked_tracks = new List<string>();
@@ -12628,16 +12690,19 @@ namespace DynamicIslandWin
         private void ToggleCurrentTrackFavorite()
         {
             if (_config.liked_tracks == null) _config.liked_tracks = new List<string>();
-            string key = CurrentTrackFavoriteKey();
-            if (string.IsNullOrWhiteSpace(key) || key == " — " || (_currentMedia.Title ?? "") == "Не воспроизводится") return;
+            MediaSessionSnapshot snapNow;
+            lock (_stateLock) { snapNow = _currentMedia; }
+            string key = PlayerFavoriteEngine.BuildTrackKey(snapNow);
+            if (string.IsNullOrWhiteSpace(key)) return;
 
             bool wasLiked = IsCurrentTrackLiked();
             bool targetLiked = !wasLiked;
             int gen = Interlocked.Increment(ref _likeActionGeneration);
 
-            _livePlayerLikedTrackKey = key;
-            _livePlayerLikedValue = targetLiked;
-            _livePlayerLikedKnown = true;
+            lock (_likeCacheLock)
+            {
+                _sessionLikedByTrack[key] = targetLiked;
+            }
 
             if (!targetLiked)
             {
@@ -12655,7 +12720,7 @@ namespace DynamicIslandWin
 
             ConfigManager.Save(_config);
             RenderLayeredFrame();
-            PlayerFavoriteEngine.RequestToggleFavoriteAsync(_currentMedia, targetLiked, gen, ApplySyncedFavoriteResult);
+            PlayerFavoriteEngine.RequestToggleFavoriteAsync(snapNow, targetLiked, gen, ApplySyncedFavoriteResult);
         }
 
         private void PromptAddAppViaExplorer()
