@@ -1410,23 +1410,25 @@ namespace DynamicIslandWin
             }
         }
 
-        private static readonly HashSet<string> VideoPlayerProcessStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> VideoPlayerProcessStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64",
+            "vlc", "mpv", "mpvnet", "ffplay", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64",
             "potplayer", "potplayermini", "potplayermini64", "kmplayer",
-            "gom", "gom64", "video.ui", "zunevideo", "smplayer", "ACGPlayer"
+            "gom", "gom64", "wmplayer", "video.ui", "zunevideo", "microsoft.media.player",
+            "smplayer", "acgplayer", "screenbox"
         };
 
-        private static readonly HashSet<string> BrowserProcessStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        internal static readonly HashSet<string> BrowserProcessStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "chrome", "msedge", "firefox", "opera", "opera_gx", "yandex",
-            "browser", "brave", "vivaldi", "arc", "zen", "waterfox", "thorium", "librewolf", "floorp"
+            "browser", "brave", "vivaldi", "arc", "zen", "waterfox", "thorium", "librewolf", "floorp", "whale"
         };
 
-        public void CheckActiveVideoAndBrowserAudio(out bool localVideoAudioActive, out bool browserAudioActive)
+        public void CheckActiveVideoAndBrowserAudio(out bool localVideoAudioActive, out bool browserAudioActive, out HashSet<uint> activeAudioPids)
         {
             localVideoAudioActive = false;
             browserAudioActive = false;
+            activeAudioPids = new HashSet<uint>();
             if (_sessionMgr == null) InitializeEndpoint();
             if (_sessionMgr == null) return;
             try
@@ -1449,6 +1451,7 @@ namespace DynamicIslandWin
                     uint pid;
                     ctrl2.GetProcessId(out pid);
                     if (pid == 0) continue;
+                    activeAudioPids.Add(pid);
 
                     string pName = "";
                     try { pName = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { }
@@ -1458,8 +1461,6 @@ namespace DynamicIslandWin
                         localVideoAudioActive = true;
                     else if (BrowserProcessStems.Contains(pName))
                         browserAudioActive = true;
-
-                    if (localVideoAudioActive && browserAudioActive) break;
                 }
             }
             catch { _sessionMgr = null; }
@@ -5321,14 +5322,57 @@ namespace DynamicIslandWin
             catch { return false; }
         }
 
+        private static readonly HashSet<string> MessengerMediaViewerStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "telegram", "ayugram", "kotatogram", "unigram", "64gram", "forkgram", "whatsapp", "viber"
+        };
+
         private static readonly HashSet<string> FullscreenVideoCapableStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "chrome", "msedge", "firefox", "opera", "opera_gx", "yandex", "browser", "brave", "vivaldi",
-            "arc", "zen", "waterfox", "thorium", "librewolf", "floorp",
-            "vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayer", "potplayermini",
+            "arc", "zen", "waterfox", "thorium", "librewolf", "floorp", "whale",
+            "vlc", "mpv", "mpvnet", "ffplay", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayer", "potplayermini",
             "potplayermini64", "kmplayer", "gom", "gom64", "wmplayer", "video.ui", "zunevideo",
-            "microsoft.media.player", "applicationframehost", "telegram", "ayugram", "discord"
+            "microsoft.media.player", "smplayer", "acgplayer", "screenbox", "applicationframehost",
+            "telegram", "ayugram", "kotatogram", "unigram", "64gram", "forkgram", "discord", "vesktop"
         };
+
+        private static int CountVisibleTopWindowsForProcess(uint targetPid)
+        {
+            if (targetPid == 0) return 0;
+            int cnt = 0;
+            try
+            {
+                NativeWin32.EnumWindows((hWnd, lParam) =>
+                {
+                    if (!NativeWin32.IsWindowVisible(hWnd) || NativeWin32.IsIconic(hWnd)) return true;
+                    uint wPid;
+                    NativeWin32.GetWindowThreadProcessId(hWnd, out wPid);
+                    if (wPid != targetPid) return true;
+                    NativeWin32.RECT r;
+                    if (NativeWin32.GetWindowRect(hWnd, out r) && (r.Right - r.Left) >= 200 && (r.Bottom - r.Top) >= 160)
+                        cnt++;
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return cnt;
+        }
+
+        private static bool WindowTitleIndicatesVideo(IntPtr hwnd)
+        {
+            var sb = new StringBuilder(256);
+            NativeWin32.GetWindowText(hwnd, sb, 256);
+            string t = sb.ToString().Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(t)) return false;
+            return t.Contains("youtube") || t.Contains("twitch") || t.Contains("кинопоиск") || t.Contains("kinopoisk") ||
+                   t.Contains("rutube") || t.Contains("vk видео") || t.Contains("vk video") || t.Contains("netflix") ||
+                   t.Contains("plex") || t.Contains("jellyfin") || t.Contains("media viewer") || t.Contains("просмотр медиа") ||
+                   t.Contains("медиаплеер") || t.Contains("кино и тв") || t.Contains("movies & tv") ||
+                   t.EndsWith(".mp4", StringComparison.Ordinal) || t.EndsWith(".mkv", StringComparison.Ordinal) ||
+                   t.EndsWith(".webm", StringComparison.Ordinal) || t.EndsWith(".avi", StringComparison.Ordinal) ||
+                   t.EndsWith(".mov", StringComparison.Ordinal);
+        }
 
         public static bool IsUniversalVideoPlaying(IntPtr ourHwnd, Screen activeScreen, CoreAudioBridge audio)
         {
@@ -5340,23 +5384,51 @@ namespace DynamicIslandWin
 
                 bool localVideoAudio = false;
                 bool browserAudio = false;
+                HashSet<uint> activeAudioPids = null;
                 if (audio != null)
-                    audio.CheckActiveVideoAndBrowserAudio(out localVideoAudio, out browserAudio);
+                    audio.CheckActiveVideoAndBrowserAudio(out localVideoAudio, out browserAudio, out activeAudioPids);
 
-                // 2) Dedicated local video player (VLC, MPV, PotPlayer, MPC-HC/BE, Movies & TV) has an active CoreAudio stream
+                // 2) Dedicated local video player (VLC, MPV, PotPlayer, MPC-HC/BE, WMP, Movies & TV) has an active CoreAudio stream
                 if (localVideoAudio)
                     return true;
 
-                // 3) Fullscreen video fallback (when browser/player is fullscreen & outputting audio or playing SMTC without PlaybackType.Video)
+                // 3) Fullscreen borderless / native video detection on the Island's monitor (Telegram Desktop Media Viewer, Browsers, Discord, Video Players)
                 IntPtr fg = NativeWin32.GetForegroundWindow();
-                if (fg != IntPtr.Zero && fg != ourHwnd && !NativeWin32.IsIconic(fg) && activeScreen != null)
+                if (fg != IntPtr.Zero && fg != ourHwnd && !NativeWin32.IsIconic(fg) && NativeWin32.IsWindowVisible(fg))
                 {
                     NativeWin32.RECT rc;
                     if (NativeWin32.GetWindowRect(fg, out rc))
                     {
-                        Rectangle b = activeScreen.Bounds;
-                        bool covers = (rc.Left <= b.Left + 2 && rc.Top <= b.Top + 2 && rc.Right >= b.Right - 2 && rc.Bottom >= b.Bottom - 2);
-                        if (covers)
+                        IntPtr hMonFg = NativeWin32.MonitorFromWindow(fg, NativeWin32.MONITOR_DEFAULTTONEAREST);
+                        IntPtr hMonIsland = (ourHwnd != IntPtr.Zero) ? NativeWin32.MonitorFromWindow(ourHwnd, NativeWin32.MONITOR_DEFAULTTONEAREST) : IntPtr.Zero;
+                        bool sameMonitor = (hMonIsland == IntPtr.Zero || hMonFg == IntPtr.Zero || hMonFg == hMonIsland);
+
+                        NativeWin32.RECT monRc;
+                        NativeWin32.RECT workRc;
+                        var mi = new NativeWin32.MONITORINFO();
+                        mi.cbSize = (uint)Marshal.SizeOf(typeof(NativeWin32.MONITORINFO));
+                        if (hMonFg != IntPtr.Zero && NativeWin32.GetMonitorInfo(hMonFg, ref mi))
+                        {
+                            monRc = mi.rcMonitor;
+                            workRc = mi.rcWork;
+                        }
+                        else if (activeScreen != null)
+                        {
+                            Rectangle b = activeScreen.Bounds;
+                            Rectangle w = activeScreen.WorkingArea;
+                            monRc = new NativeWin32.RECT { Left = b.Left, Top = b.Top, Right = b.Right, Bottom = b.Bottom };
+                            workRc = new NativeWin32.RECT { Left = w.Left, Top = w.Top, Right = w.Right, Bottom = w.Bottom };
+                        }
+                        else
+                        {
+                            return false;
+                        }
+
+                        bool coversFullMonitor = sameMonitor &&
+                            (rc.Left <= monRc.Left + 2 && rc.Top <= monRc.Top + 2 &&
+                             rc.Right >= monRc.Right - 2 && rc.Bottom >= monRc.Bottom - 2);
+
+                        if (coversFullMonitor)
                         {
                             uint pid;
                             NativeWin32.GetWindowThreadProcessId(fg, out pid);
@@ -5364,9 +5436,58 @@ namespace DynamicIslandWin
                             {
                                 string pName;
                                 TryQueryProcessPathFast(pid, out pName);
+                                if (string.IsNullOrEmpty(pName))
+                                {
+                                    try { pName = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { pName = ""; }
+                                }
+
+                                // Resolve UWP ApplicationFrameHost child process (e.g. Microsoft.Media.Player / Video.UI / Unigram)
+                                uint childUwpPid = 0;
+                                string childUwpName = "";
+                                if (string.Equals(pName, "applicationframehost", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    NativeWin32.EnumChildWindows(fg, (chHwnd, lp) =>
+                                    {
+                                        uint cPid;
+                                        NativeWin32.GetWindowThreadProcessId(chHwnd, out cPid);
+                                        if (cPid != 0 && cPid != pid)
+                                        {
+                                            childUwpPid = cPid;
+                                            TryQueryProcessPathFast(cPid, out childUwpName);
+                                            if (string.IsNullOrEmpty(childUwpName))
+                                            {
+                                                try { childUwpName = Process.GetProcessById((int)cPid).ProcessName ?? ""; } catch { }
+                                            }
+                                            return false;
+                                        }
+                                        return true;
+                                    }, IntPtr.Zero);
+                                    if (!string.IsNullOrEmpty(childUwpName)) pName = childUwpName;
+                                }
+
                                 if (!string.IsNullOrEmpty(pName) && FullscreenVideoCapableStems.Contains(pName))
                                 {
-                                    if (browserAudio || MultiPlayerMediaController.SmtcBrowserPlayingNow || localVideoAudio)
+                                    bool fgPidHasAudio = activeAudioPids != null &&
+                                        (activeAudioPids.Contains(pid) || (childUwpPid != 0 && activeAudioPids.Contains(childUwpPid)));
+
+                                    // A) Dedicated desktop / UWP video players in fullscreen (even if muted or paused)
+                                    if (CoreAudioBridge.VideoPlayerProcessStems.Contains(pName))
+                                        return true;
+
+                                    // B) Telegram Desktop / AyuGram / Unigram fullscreen borderless Media Viewer overlay:
+                                    //    Normal maximized chat covers rcWork (leaving taskbar visible), whereas fullscreen Media Viewer covers rcMonitor!
+                                    //    If taskbar is auto-hidden (rcWork == rcMonitor), check active audio, secondary overlay window, or Media viewer title.
+                                    if (MessengerMediaViewerStems.Contains(pName))
+                                    {
+                                        bool taskbarNormallyVisible =
+                                            (workRc.Bottom < monRc.Bottom - 2) || (workRc.Top > monRc.Top + 2) ||
+                                            (workRc.Left > monRc.Left + 2) || (workRc.Right < monRc.Right - 2);
+                                        if (taskbarNormallyVisible || fgPidHasAudio || CountVisibleTopWindowsForProcess(pid) >= 2 || WindowTitleIndicatesVideo(fg))
+                                            return true;
+                                    }
+
+                                    // C) Fullscreen Browsers & Discord streams/video
+                                    if (fgPidHasAudio || browserAudio || MultiPlayerMediaController.SmtcBrowserPlayingNow || WindowTitleIndicatesVideo(fg))
                                         return true;
                                 }
                             }
@@ -10426,18 +10547,27 @@ namespace DynamicIslandWin
 
                 _bgWakeEvent.Set();
                 WakeRenderLoop();
-                if ((evType == NativeWin32.EVENT_SYSTEM_FOREGROUND || evType == NativeWin32.EVENT_SYSTEM_MINIMIZEEND) &&
-                    hwnd != Handle && !_disposing && IsHandleCreated)
+                if (!_disposing && IsHandleCreated)
                 {
-                    AssertIslandTopMostSafe(false, true);
+                    IntPtr islandHwnd = Handle;
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        Thread.Sleep(95);
-                        if (!_disposing && IsHandleCreated)
+                        try
                         {
-                            try { BeginInvoke((MethodInvoker)delegate { AssertIslandTopMostSafe(false, false); }); } catch { }
+                            EvaluateForegroundVideoAndGameFast(islandHwnd);
+                            Thread.Sleep(95);
+                            if (!_disposing && IsHandleCreated)
+                            {
+                                EvaluateForegroundVideoAndGameFast(islandHwnd);
+                                try { BeginInvoke((MethodInvoker)delegate { AssertIslandTopMostSafe(false, false); WakeRenderLoop(); }); } catch { }
+                            }
                         }
+                        catch { }
                     });
+                    if (evType == NativeWin32.EVENT_SYSTEM_FOREGROUND || evType == NativeWin32.EVENT_SYSTEM_MINIMIZEEND)
+                    {
+                        if (hwnd != Handle) AssertIslandTopMostSafe(false, true);
+                    }
                 }
             };
             try
@@ -10741,9 +10871,49 @@ namespace DynamicIslandWin
             StartSpringTransition(iw, ih, 0.0f, Math.Max(130, (int)(_config.anim_duration_ms * 0.80f)), false);
         }
 
+        private void EvaluateForegroundVideoAndGameFast(IntPtr islandHwnd)
+        {
+            if (_disposing || _isSystemSuspended || islandHwnd == IntPtr.Zero) return;
+            try
+            {
+                Screen[] scrs = Screen.AllScreens;
+                if (scrs.Length == 0) return;
+                Screen monScr = scrs[Math.Max(0, Math.Min(_config.monitor_index, scrs.Length - 1))];
+
+                bool defNonGame;
+                bool fsRaw = SystemSensors.IsForegroundFullscreenGame(islandHwnd, monScr, out defNonGame);
+                if (fsRaw)
+                {
+                    _fsLastTrueTick = Environment.TickCount;
+                    if (!_isFullscreenAppActive) { _isFullscreenAppActive = true; _bgStateDirty = true; WakeRenderLoop(); }
+                }
+                else if (_isFullscreenAppActive && defNonGame && !NativeWin32.IsAltTabHeld() && !SystemSensors.IsTransientShellForeground())
+                {
+                    _isFullscreenAppActive = false;
+                    _bgStateDirty = true;
+                    WakeRenderLoop();
+                }
+
+                bool vidNow = _config.hide_on_video_playback && SystemSensors.IsUniversalVideoPlaying(islandHwnd, monScr, _audio);
+                if (vidNow != _isVideoPlayingActive)
+                {
+                    _isVideoPlayingActive = vidNow;
+                    if (!vidNow) _ghostUnlockedByUser = false;
+                    _bgStateDirty = true;
+                    WakeRenderLoop();
+                }
+            }
+            catch { }
+        }
+
         public void TriggerLiveActivity(string bannerText, int holdMs = 1850)
         {
             if (!_config.enable_live_activities || _mode == IslandMode.Expanded) return;
+            bool hiddenForVideoOrGame =
+                (_config.hide_on_video_playback && _isVideoPlayingActive && !_ghostUnlockedByUser) ||
+                _hiddenByVideo || _hiddenByFullscreen ||
+                (_isFullscreenAppActive && (_config.hide_in_fullscreen || _config.fullscreen_mode == "Авто-скрытие"));
+            if (hiddenForVideoOrGame) return;
             _liveBannerText = bannerText;
             _mode = IslandMode.LiveActivity;
             float actW = Math.Max(340f, _config.idle_width + 100f);
@@ -11335,9 +11505,9 @@ namespace DynamicIslandWin
                         WakeRenderLoop();
                     }
 
-                    // MODULE 6: Unobtrusive main/release/version.json check (4.5s after start, then every 6 hours, deferred during fullscreen games)
+                    // MODULE 6: Unobtrusive main/release/version.json check (4.5s after start, then every 6 hours, deferred during fullscreen games & video)
                     long nowTick = Environment.TickCount;
-                    if (!_isFullscreenAppActive)
+                    if (!_isFullscreenAppActive && !_isVideoPlayingActive)
                     {
                         if (!_initialUpdateCheckDone && (nowTick - _startupTick >= 4500))
                         {
