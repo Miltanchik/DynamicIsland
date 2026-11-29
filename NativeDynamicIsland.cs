@@ -18,17 +18,12 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Windows.Foundation;
-using Windows.Graphics;
-using Windows.Graphics.Capture;
-using Windows.Graphics.DirectX;
-using Windows.Graphics.DirectX.Direct3D11;
 using Windows.Media;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
@@ -790,1313 +785,8 @@ namespace DynamicIslandWin
         }
     }
 
-    // =========================================================================
-    // 1C. LIVE SCREEN-SHARE & VIDEO STREAM CAPTURE ENGINE (WGC D3D11 + DWM Fallback)
-    // =========================================================================
-    [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    internal interface IGraphicsCaptureItemInterop
-    {
-        [PreserveSig] int CreateForWindow(IntPtr window, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object result);
-        [PreserveSig] int CreateForMonitor(IntPtr monitor, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object result);
-    }
 
-    [ComImport, Guid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    internal interface IDirect3DDxgiInterfaceAccess
-    {
-        [PreserveSig] int GetInterface(ref Guid iid, out IntPtr p);
-    }
 
-    public sealed class StreamSourceInfo
-    {
-        public IntPtr Hwnd;
-        public string ProcessName = "";
-        public string CategoryLabel = "Экран";
-        public string WindowTitle = "";
-        public int PriorityScore = 0;
-        public bool IsDiscordPopout = false;
-
-        public string DisplayHeader
-        {
-            get
-            {
-                string t = WindowTitle ?? "";
-                if (t.Length > 34) t = t.Substring(0, 33) + "…";
-                return string.IsNullOrEmpty(t) ? CategoryLabel : (CategoryLabel + " • " + t);
-            }
-        }
-    }
-
-    internal sealed class WgcWindowCaptureBridge : IDisposable
-    {
-        [DllImport("d3d11.dll")]
-        private static extern int D3D11CreateDevice(
-            IntPtr pAdapter, int DriverType, IntPtr Software, uint Flags,
-            IntPtr pFeatureLevels, uint FeatureLevels, uint SDKVersion,
-            out IntPtr ppDevice, out int pFeatureLevel, out IntPtr ppImmediateContext);
-
-        [DllImport("d3d11.dll")]
-        private static extern int CreateDirect3D11DeviceFromDXGIDevice(
-            IntPtr dxgiDevice, [MarshalAs(UnmanagedType.IUnknown)] out object graphicsDevice);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct D3D11_TEXTURE2D_DESC
-        {
-            public uint Width, Height, MipLevels, ArraySize;
-            public uint Format;
-            public uint SampleCount, SampleQuality;
-            public uint Usage, BindFlags, CPUAccessFlags, MiscFlags;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct D3D11_MAPPED_SUBRESOURCE
-        {
-            public IntPtr pData;
-            public uint RowPitch;
-            public uint DepthPitch;
-        }
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int CreateTexture2DDel(IntPtr device, ref D3D11_TEXTURE2D_DESC desc, IntPtr initData, out IntPtr ppTex);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate void GetDescDel(IntPtr tex, out D3D11_TEXTURE2D_DESC desc);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int MapDel(IntPtr ctx, IntPtr res, uint sub, uint mapType, uint mapFlags, out D3D11_MAPPED_SUBRESOURCE mapped);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate void UnmapDel(IntPtr ctx, IntPtr res, uint sub);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate void CopyResourceDel(IntPtr ctx, IntPtr dst, IntPtr src);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int PutBorderRequiredDel(IntPtr session3, byte value);
-
-        private IntPtr _d3dDevice = IntPtr.Zero;
-        private IntPtr _d3dContext = IntPtr.Zero;
-        private IDirect3DDevice _winrtDevice = null;
-        private IntPtr _stagingTex = IntPtr.Zero;
-        private uint _stagingW = 0, _stagingH = 0, _stagingFmt = 0;
-
-        private CreateTexture2DDel _fnCreateTex;
-        private MapDel _fnMap;
-        private UnmapDel _fnUnmap;
-        private CopyResourceDel _fnCopyResource;
-
-        private GraphicsCaptureItem _item;
-        private Direct3D11CaptureFramePool _pool;
-        private GraphicsCaptureSession _session;
-        private SizeInt32 _poolSize;
-        private IntPtr _targetHwnd = IntPtr.Zero;
-
-        private int[] _srcRowA = new int[4096];
-        private int[] _srcRowB = new int[4096];
-        private int[] _dstPixels = new int[0];
-
-        public IntPtr TargetHwnd { get { return _targetHwnd; } }
-        public int SourceWidth { get; private set; }
-        public int SourceHeight { get; private set; }
-        public bool IsActive { get { return _session != null && _pool != null && _targetHwnd != IntPtr.Zero; } }
-        public bool LastCenterRegionUniformDark { get; private set; }
-
-        private bool EnsureD3DDevice()
-        {
-            if (_d3dDevice != IntPtr.Zero && _d3dContext != IntPtr.Zero && _winrtDevice != null) return true;
-            DisposeD3D();
-            try
-            {
-                if (!GraphicsCaptureSession.IsSupported()) return false;
-                int fl;
-                int hr = D3D11CreateDevice(IntPtr.Zero, 1 /* HARDWARE */, IntPtr.Zero, 0x20 /* BGRA_SUPPORT */, IntPtr.Zero, 0, 7, out _d3dDevice, out fl, out _d3dContext);
-                if (hr != 0 || _d3dDevice == IntPtr.Zero || _d3dContext == IntPtr.Zero) return false;
-
-                Guid iidDxgi = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
-                IntPtr dxgiDev;
-                if (Marshal.QueryInterface(_d3dDevice, ref iidDxgi, out dxgiDev) != 0 || dxgiDev == IntPtr.Zero) return false;
-                try
-                {
-                    object winrtObj;
-                    if (CreateDirect3D11DeviceFromDXGIDevice(dxgiDev, out winrtObj) != 0 || winrtObj == null) return false;
-                    _winrtDevice = (IDirect3DDevice)winrtObj;
-                }
-                finally { Marshal.Release(dxgiDev); }
-
-                IntPtr devVtbl = Marshal.ReadIntPtr(_d3dDevice);
-                _fnCreateTex = (CreateTexture2DDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(devVtbl, 5 * IntPtr.Size), typeof(CreateTexture2DDel));
-
-                IntPtr ctxVtbl = Marshal.ReadIntPtr(_d3dContext);
-                _fnMap = (MapDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(ctxVtbl, 14 * IntPtr.Size), typeof(MapDel));
-                _fnUnmap = (UnmapDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(ctxVtbl, 15 * IntPtr.Size), typeof(UnmapDel));
-                _fnCopyResource = (CopyResourceDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(ctxVtbl, 47 * IntPtr.Size), typeof(CopyResourceDel));
-                return true;
-            }
-            catch
-            {
-                DisposeD3D();
-                return false;
-            }
-        }
-
-        private static void TryDisableYellowCaptureBorder(GraphicsCaptureSession session)
-        {
-            if (session == null) return;
-            try
-            {
-                var prop = typeof(GraphicsCaptureSession).GetProperty("IsBorderRequired");
-                if (prop != null) { prop.SetValue(session, false, null); return; }
-            }
-            catch { }
-            IntPtr unk = IntPtr.Zero;
-            IntPtr ses3 = IntPtr.Zero;
-            try
-            {
-                unk = Marshal.GetIUnknownForObject(session);
-                Guid iidSes3 = new Guid("F2CDD966-22AE-5EA1-9596-3A289344C3BE"); // IGraphicsCaptureSession3
-                if (Marshal.QueryInterface(unk, ref iidSes3, out ses3) == 0 && ses3 != IntPtr.Zero)
-                {
-                    IntPtr vtbl = Marshal.ReadIntPtr(ses3);
-                    // IInspectable has 6 base slots (0..5); slot 6 = get_IsBorderRequired, slot 7 = put_IsBorderRequired
-                    var putBorder = (PutBorderRequiredDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtbl, 7 * IntPtr.Size), typeof(PutBorderRequiredDel));
-                    putBorder(ses3, 0);
-                }
-            }
-            catch { }
-            finally
-            {
-                if (ses3 != IntPtr.Zero) Marshal.Release(ses3);
-                if (unk != IntPtr.Zero) Marshal.Release(unk);
-            }
-        }
-
-        public bool StartOrAttach(IntPtr hwnd)
-        {
-            if (hwnd == IntPtr.Zero || !NativeWin32.IsWindow(hwnd)) { StopSession(); return false; }
-            if (_targetHwnd == hwnd && IsActive) return true;
-
-            StopSession();
-            if (!EnsureD3DDevice()) return false;
-
-            try
-            {
-                var factory = WindowsRuntimeMarshal.GetActivationFactory(typeof(GraphicsCaptureItem));
-                var interop = (IGraphicsCaptureItemInterop)factory;
-                Guid iidItem = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
-                object itemObj;
-                if (interop.CreateForWindow(hwnd, ref iidItem, out itemObj) != 0 || itemObj == null)
-                    return false;
-
-                _item = (GraphicsCaptureItem)itemObj;
-                SizeInt32 sz = _item.Size;
-                if (sz.Width < 32 || sz.Height < 32)
-                {
-                    NativeWin32.RECT r;
-                    if (NativeWin32.GetWindowRect(hwnd, out r))
-                    {
-                        sz.Width = Math.Max(128, r.Right - r.Left);
-                        sz.Height = Math.Max(128, r.Bottom - r.Top);
-                    }
-                    else { sz.Width = 1280; sz.Height = 720; }
-                }
-
-                _poolSize = sz;
-                SourceWidth = sz.Width;
-                SourceHeight = sz.Height;
-                _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _poolSize);
-                _session = _pool.CreateCaptureSession(_item);
-                try { _session.IsCursorCaptureEnabled = false; } catch { }
-                TryDisableYellowCaptureBorder(_session);
-                _session.StartCapture();
-                _targetHwnd = hwnd;
-                LastCenterRegionUniformDark = false;
-                return true;
-            }
-            catch
-            {
-                StopSession();
-                return false;
-            }
-        }
-
-        public bool TryRenderLatestFrame(Bitmap targetBmp, StreamSourceInfo srcInfo, int cropModeIndex)
-        {
-            if (!IsActive || targetBmp == null || _pool == null) return false;
-
-            Direct3D11CaptureFrame latest = null;
-            try
-            {
-                // Drain 2-frame ring buffer so we always render the freshest GPU frame with zero latency
-                for (int i = 0; i < 3; i++)
-                {
-                    Direct3D11CaptureFrame next = _pool.TryGetNextFrame();
-                    if (next == null) break;
-                    if (latest != null) latest.Dispose();
-                    latest = next;
-                }
-                if (latest == null) return false;
-
-                SizeInt32 csz = latest.ContentSize;
-                if (csz.Width >= 40 && csz.Height >= 40 &&
-                    (Math.Abs(csz.Width - _poolSize.Width) > 4 || Math.Abs(csz.Height - _poolSize.Height) > 4))
-                {
-                    _poolSize = csz;
-                    try { _pool.Recreate(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _poolSize); } catch { }
-                }
-
-                var access = latest.Surface as IDirect3DDxgiInterfaceAccess;
-                if (access == null) return false;
-                Guid iidTex2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
-                IntPtr srcTex;
-                if (access.GetInterface(ref iidTex2D, out srcTex) != 0 || srcTex == IntPtr.Zero) return false;
-
-                try
-                {
-                    IntPtr texVtbl = Marshal.ReadIntPtr(srcTex);
-                    var getDesc = (GetDescDel)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(texVtbl, 10 * IntPtr.Size), typeof(GetDescDel));
-                    D3D11_TEXTURE2D_DESC desc;
-                    getDesc(srcTex, out desc);
-                    if (desc.Width < 32 || desc.Height < 32) return false;
-
-                    int fullW = (int)desc.Width;
-                    int fullH = (int)desc.Height;
-                    int srcW = (csz.Width >= 32 && csz.Width <= fullW) ? csz.Width : fullW;
-                    int srcH = (csz.Height >= 32 && csz.Height <= fullH) ? csz.Height : fullH;
-                    SourceWidth = srcW;
-                    SourceHeight = srcH;
-
-                    if (_stagingTex == IntPtr.Zero || _stagingW != desc.Width || _stagingH != desc.Height || _stagingFmt != desc.Format)
-                    {
-                        if (_stagingTex != IntPtr.Zero) { Marshal.Release(_stagingTex); _stagingTex = IntPtr.Zero; }
-                        D3D11_TEXTURE2D_DESC stDesc = desc;
-                        stDesc.MipLevels = 1;
-                        stDesc.ArraySize = 1;
-                        stDesc.SampleCount = 1;
-                        stDesc.SampleQuality = 0;
-                        stDesc.Usage = 3; // D3D11_USAGE_STAGING
-                        stDesc.BindFlags = 0;
-                        stDesc.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
-                        stDesc.MiscFlags = 0;
-                        if (_fnCreateTex(_d3dDevice, ref stDesc, IntPtr.Zero, out _stagingTex) != 0 || _stagingTex == IntPtr.Zero)
-                            return false;
-                        _stagingW = desc.Width;
-                        _stagingH = desc.Height;
-                        _stagingFmt = desc.Format;
-                    }
-
-                    _fnCopyResource(_d3dContext, _stagingTex, srcTex);
-
-                    D3D11_MAPPED_SUBRESOURCE mapped;
-                    if (_fnMap(_d3dContext, _stagingTex, 0, 1 /* D3D11_MAP_READ */, 0, out mapped) != 0 || mapped.pData == IntPtr.Zero)
-                        return false;
-
-                    try
-                    {
-                        NativeWin32.RECT rcSrc = DwmStreamOverlayForm.ComputeSourceCropRect(srcW, srcH, srcInfo, cropModeIndex);
-                        int cropX = Math.Max(0, Math.Min(srcW - 8, rcSrc.Left));
-                        int cropY = Math.Max(0, Math.Min(srcH - 8, rcSrc.Top));
-                        int cropW = Math.Max(8, Math.Min(srcW - cropX, rcSrc.Right - cropX));
-                        int cropH = Math.Max(8, Math.Min(srcH - cropY, rcSrc.Bottom - cropY));
-
-                        int viewW = targetBmp.Width;
-                        int viewH = targetBmp.Height;
-                        NativeWin32.RECT rcDst = DwmStreamOverlayForm.ComputeDestViewportRect(viewW, viewH, cropW, cropH, cropModeIndex);
-                        int dstX = Math.Max(0, Math.Min(viewW - 1, rcDst.Left));
-                        int dstY = Math.Max(0, Math.Min(viewH - 1, rcDst.Top));
-                        int dstW = Math.Max(1, Math.Min(viewW - dstX, rcDst.Right - dstX));
-                        int dstH = Math.Max(1, Math.Min(viewH - dstY, rcDst.Bottom - dstY));
-
-                        int totalDst = viewW * viewH;
-                        if (_dstPixels.Length != totalDst) _dstPixels = new int[totalDst];
-                        int bgPixel = unchecked((int)0xFF06070B);
-                        for (int i = 0; i < totalDst; i++) _dstPixels[i] = bgPixel;
-
-                        if (_srcRowA.Length < cropW + 2) _srcRowA = new int[cropW + 64];
-                        if (_srcRowB.Length < cropW + 2) _srcRowB = new int[cropW + 64];
-
-                        int pitch = (int)mapped.RowPitch;
-                        int cachedSyA = -1, cachedSyB = -1;
-
-                        // Sample center 50% of video box to detect pure-black / frozen dark pause surface when 100% occluded
-                        int cx0 = dstW / 4, cx1 = (dstW * 3) / 4;
-                        int cy0 = dstH / 4, cy1 = (dstH * 3) / 4;
-                        int centerSamples = 0, brightOrVariedSamples = 0;
-                        int refCenterRgb = -1;
-
-                        for (int y = 0; y < dstH; y++)
-                        {
-                            int sy0 = cropY + (y * cropH) / dstH;
-                            int sy1 = Math.Min(cropY + cropH - 1, sy0 + Math.Max(1, cropH / (dstH * 2)));
-                            if (sy0 != cachedSyA)
-                            {
-                                IntPtr rowPtrA = IntPtr.Add(mapped.pData, sy0 * pitch + cropX * 4);
-                                Marshal.Copy(rowPtrA, _srcRowA, 0, cropW);
-                                cachedSyA = sy0;
-                            }
-                            if (sy1 != cachedSyB)
-                            {
-                                if (sy1 == cachedSyA)
-                                    Array.Copy(_srcRowA, 0, _srcRowB, 0, cropW);
-                                else
-                                {
-                                    IntPtr rowPtrB = IntPtr.Add(mapped.pData, sy1 * pitch + cropX * 4);
-                                    Marshal.Copy(rowPtrB, _srcRowB, 0, cropW);
-                                }
-                                cachedSyB = sy1;
-                            }
-
-                            int dstRowBase = (dstY + y) * viewW + dstX;
-                            bool inCenterY = (y >= cy0 && y <= cy1 && (y & 3) == 0);
-                            int stepX = Math.Max(1, cropW / (dstW * 2));
-
-                            for (int x = 0; x < dstW; x++)
-                            {
-                                int sx0 = (x * cropW) / dstW;
-                                int sx1 = Math.Min(cropW - 1, sx0 + stepX);
-                                uint p00 = (uint)_srcRowA[sx0];
-                                uint p01 = (uint)_srcRowA[sx1];
-                                uint p10 = (uint)_srcRowB[sx0];
-                                uint p11 = (uint)_srcRowB[sx1];
-
-                                // Fast 2x2 box-filtered BGRA downsample (keeps text & game HUD sharp with zero GDI overhead)
-                                uint avgRB = (((p00 & 0x00FF00FFu) + (p01 & 0x00FF00FFu) + (p10 & 0x00FF00FFu) + (p11 & 0x00FF00FFu) + 0x00020002u) >> 2) & 0x00FF00FFu;
-                                uint avgG  = (((p00 & 0x0000FF00u) + (p01 & 0x0000FF00u) + (p10 & 0x0000FF00u) + (p11 & 0x0000FF00u) + 0x00000200u) >> 2) & 0x0000FF00u;
-                                int outPx = unchecked((int)(0xFF000000u | avgRB | avgG));
-                                _dstPixels[dstRowBase + x] = outPx;
-
-                                if (inCenterY && x >= cx0 && x <= cx1 && (x & 7) == 0)
-                                {
-                                    centerSamples++;
-                                    int rgb = outPx & 0x00FFFFFF;
-                                    int r = (rgb >> 16) & 0xFF;
-                                    int g = (rgb >> 8) & 0xFF;
-                                    int b = rgb & 0xFF;
-                                    if (refCenterRgb == -1) refCenterRgb = rgb;
-                                    int dr = Math.Abs(r - ((refCenterRgb >> 16) & 0xFF));
-                                    int dg = Math.Abs(g - ((refCenterRgb >> 8) & 0xFF));
-                                    int db = Math.Abs(b - (refCenterRgb & 0xFF));
-                                    if (r > 14 || g > 14 || b > 18 || (dr + dg + db) > 10)
-                                        brightOrVariedSamples++;
-                                }
-                            }
-                        }
-
-                        LastCenterRegionUniformDark = (centerSamples >= 12 && brightOrVariedSamples == 0);
-
-                        BitmapData bd = targetBmp.LockBits(new Rectangle(0, 0, viewW, viewH), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-                        try
-                        {
-                            Marshal.Copy(_dstPixels, 0, bd.Scan0, totalDst);
-                        }
-                        finally
-                        {
-                            targetBmp.UnlockBits(bd);
-                        }
-                        return true;
-                    }
-                    finally
-                    {
-                        _fnUnmap(_d3dContext, _stagingTex, 0);
-                    }
-                }
-                finally
-                {
-                    Marshal.Release(srcTex);
-                }
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                if (latest != null) latest.Dispose();
-            }
-        }
-
-        public void StopSession()
-        {
-            _targetHwnd = IntPtr.Zero;
-            if (_session != null) { try { _session.Dispose(); } catch { } _session = null; }
-            if (_pool != null) { try { _pool.Dispose(); } catch { } _pool = null; }
-            _item = null;
-            if (_stagingTex != IntPtr.Zero) { try { Marshal.Release(_stagingTex); } catch { } _stagingTex = IntPtr.Zero; }
-            _stagingW = 0; _stagingH = 0; _stagingFmt = 0;
-        }
-
-        private void DisposeD3D()
-        {
-            StopSession();
-            _winrtDevice = null;
-            if (_d3dContext != IntPtr.Zero) { try { Marshal.Release(_d3dContext); } catch { } _d3dContext = IntPtr.Zero; }
-            if (_d3dDevice != IntPtr.Zero) { try { Marshal.Release(_d3dDevice); } catch { } _d3dDevice = IntPtr.Zero; }
-        }
-
-        public void Dispose()
-        {
-            DisposeD3D();
-        }
-    }
-
-    public sealed class DwmStreamOverlayForm : Form
-    {
-        [DllImport("dwmapi.dll")]
-        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
-
-        private IntPtr _thumbId = IntPtr.Zero;
-        private IntPtr _boundSourceHwnd = IntPtr.Zero;
-        private IntPtr _ownerHwnd = IntPtr.Zero;
-        private int _lastX = -9999, _lastY = -9999, _lastW = -1, _lastH = -1;
-        private int _lastCropMode = -1;
-        private int _lastSrcW = -1, _lastSrcH = -1;
-        private IntPtr _parkedHwnd = IntPtr.Zero;
-        private NativeWin32.RECT _parkedNormalRect;
-        private bool _parkedWasZoomed = false;
-        private int _parkedTick = 0;
-
-        private readonly WgcWindowCaptureBridge _wgc = new WgcWindowCaptureBridge();
-        private readonly System.Windows.Forms.Timer _wgcTimer;
-        private Bitmap _wgcFrameBmp = null;
-        private bool _usingWgc = false;
-        private bool _hasRenderedWgcFrame = false;
-        private StreamSourceInfo _activeSrcInfo = null;
-        private int _consecutiveUniformDarkFrames = 0;
-        private readonly Font _hintFont = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        private readonly StringFormat _hintSf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
-
-        public DwmStreamOverlayForm()
-        {
-            Text = "";
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            TopMost = true;
-            BackColor = Color.FromArgb(6, 7, 11);
-            Size = new Size(10, 10);
-            Location = new Point(-4000, -4000);
-
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-
-            _wgcTimer = new System.Windows.Forms.Timer { Interval = 33 };
-            _wgcTimer.Tick += OnWgcFrameTick;
-        }
-
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST | NativeWin32.WS_EX_TRANSPARENT | NativeWin32.WS_EX_NOACTIVATE;
-                return cp;
-            }
-        }
-
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            if (_usingWgc && _hasRenderedWgcFrame && _wgcFrameBmp != null)
-            {
-                g.CompositingMode = CompositingMode.SourceCopy;
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                g.DrawImageUnscaled(_wgcFrameBmp, 0, 0);
-                g.CompositingMode = CompositingMode.SourceOver;
-
-                // Show non-intrusive Chromium occlusion hint ONLY when user minimized Discord and every monitor is 100% covered
-                if (_parkedHwnd != IntPtr.Zero && _consecutiveUniformDarkFrames >= 45 && ClientSize.Width >= 180 && ClientSize.Height >= 70)
-                {
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    float bw = Math.Min(ClientSize.Width - 16f, 440f);
-                    var pillRc = new RectangleF((ClientSize.Width - bw) * 0.5f, ClientSize.Height - 28f, bw, 22f);
-                    using (var bg = new SolidBrush(Color.FromArgb(215, 14, 16, 24)))
-                    using (var bd = new Pen(Color.FromArgb(130, 245, 158, 11), 1f))
-                    using (var fg = new SolidBrush(Color.FromArgb(245, 252, 211, 77)))
-                    {
-                        g.FillRectangle(bg, pillRc);
-                        g.DrawRectangle(bd, pillRc.X, pillRc.Y, pillRc.Width, pillRc.Height);
-                        g.DrawString("⚠ Chromium поставил видео на паузу (100% перекрыто) • Откройте Popout в Discord", _hintFont, fg, pillRc, _hintSf);
-                    }
-                }
-                return;
-            }
-
-            using (var br = new SolidBrush(Color.FromArgb(6, 7, 11)))
-                g.FillRectangle(br, ClientRectangle);
-        }
-
-        private void OnWgcFrameTick(object sender, EventArgs e)
-        {
-            if (!_usingWgc || !Visible || _activeSrcInfo == null || _lastW < 30 || _lastH < 30) return;
-            IntPtr target = _activeSrcInfo.Hwnd;
-            if (target == IntPtr.Zero || !NativeWin32.IsWindow(target)) return;
-
-            if (NativeWin32.IsIconic(target))
-            {
-                ParkMinimizedWindowForLiveStream(target);
-            }
-
-            if (_wgcFrameBmp == null || _wgcFrameBmp.Width != _lastW || _wgcFrameBmp.Height != _lastH)
-            {
-                if (_wgcFrameBmp != null) { try { _wgcFrameBmp.Dispose(); } catch { } }
-                _wgcFrameBmp = new Bitmap(_lastW, _lastH, PixelFormat.Format32bppPArgb);
-                _hasRenderedWgcFrame = false;
-            }
-
-            if (_wgc.TryRenderLatestFrame(_wgcFrameBmp, _activeSrcInfo, _lastCropMode >= 0 ? _lastCropMode : 0))
-            {
-                _hasRenderedWgcFrame = true;
-                if (_wgc.LastCenterRegionUniformDark && _parkedHwnd != IntPtr.Zero && IsWindowCompletelyOccludedByOthers(target))
-                    _consecutiveUniformDarkFrames = Math.Min(600, _consecutiveUniformDarkFrames + 1);
-                else
-                    _consecutiveUniformDarkFrames = 0;
-                Invalidate();
-            }
-        }
-
-        internal static NativeWin32.RECT ComputeSourceCropRect(int srcW, int srcH, StreamSourceInfo src, int cropModeIndex)
-        {
-            var rcSrc = new NativeWin32.RECT { Left = 0, Top = 0, Right = srcW, Bottom = srcH };
-            if (src == null) return rcSrc;
-
-            if (cropModeIndex == 0) // "Стрим (Авто)"
-            {
-                if (src.IsDiscordPopout && srcW > 240 && srcH > 180)
-                {
-                    int topTrim = Math.Min(36, Math.Max(22, (int)(srcH * 0.045f)));
-                    rcSrc.Left = 2;
-                    rcSrc.Top = topTrim;
-                    rcSrc.Right = Math.Max(120, srcW - 2);
-                    rcSrc.Bottom = Math.Max(topTrim + 80, srcH - 2);
-                }
-                else if (src.CategoryLabel == "Discord" && srcW > 520 && srcH > 360)
-                {
-                    int leftTrim = (int)(srcW * 0.246f);
-                    int rightTrim = (int)(srcW * 0.012f);
-                    int topTrim = (int)(srcH * 0.064f);
-                    int botTrim = (int)(srcH * 0.215f);
-                    rcSrc.Left = leftTrim;
-                    rcSrc.Top = topTrim;
-                    rcSrc.Right = Math.Max(leftTrim + 160, srcW - rightTrim);
-                    rcSrc.Bottom = Math.Max(topTrim + 100, srcH - botTrim);
-                }
-                else if ((src.CategoryLabel == "YouTube" || src.CategoryLabel == "Twitch" ||
-                          src.CategoryLabel == "Браузер" || src.CategoryLabel == "Видеохостинг" ||
-                          src.CategoryLabel == "VK Видео" || src.CategoryLabel == "Кинопоиск" ||
-                          src.CategoryLabel == "Rutube") && srcW > 520 && srcH > 360)
-                {
-                    int topTrim = Math.Min(110, (int)(srcH * 0.115f));
-                    rcSrc.Left = 6;
-                    rcSrc.Top = topTrim;
-                    rcSrc.Right = Math.Max(160, srcW - 6);
-                    rcSrc.Bottom = Math.Max(topTrim + 100, srcH - 6);
-                }
-            }
-            else if (cropModeIndex == 3) // "Крупный план"
-            {
-                int cw = Math.Max(160, (int)(srcW * 0.66f));
-                int ch = Math.Max(100, (int)(srcH * 0.66f));
-                rcSrc.Left = (srcW - cw) / 2;
-                rcSrc.Top = (srcH - ch) / 2;
-                rcSrc.Right = rcSrc.Left + cw;
-                rcSrc.Bottom = rcSrc.Top + ch;
-            }
-            return rcSrc;
-        }
-
-        internal static NativeWin32.RECT ComputeDestViewportRect(int viewW, int viewH, int cropW, int cropH, int cropModeIndex)
-        {
-            var rcDst = new NativeWin32.RECT { Left = 0, Top = 0, Right = viewW, Bottom = viewH };
-            if (cropModeIndex == 0 || cropModeIndex == 2)
-            {
-                float scale = Math.Min(viewW / (float)Math.Max(1, cropW), viewH / (float)Math.Max(1, cropH));
-                int dw = Math.Max(1, (int)Math.Round(cropW * scale));
-                int dh = Math.Max(1, (int)Math.Round(cropH * scale));
-                int dx = (viewW - dw) / 2;
-                int dy = (viewH - dh) / 2;
-                rcDst = new NativeWin32.RECT { Left = dx, Top = dy, Right = dx + dw, Bottom = dy + dh };
-            }
-            return rcDst;
-        }
-
-        private static bool IsCloakedWindow(IntPtr hWnd)
-        {
-            int cloaked = 0;
-            try { if (DwmGetWindowAttribute(hWnd, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0) return cloaked != 0; } catch { }
-            return false;
-        }
-
-        private static Screen PickLeastOccludedMonitor(IntPtr targetHwnd)
-        {
-            Screen fallback = Screen.FromHandle(targetHwnd) ?? Screen.PrimaryScreen;
-            Screen[] screens = Screen.AllScreens;
-            if (screens == null || screens.Length <= 1) return fallback;
-
-            uint selfPid = (uint)Process.GetCurrentProcess().Id;
-            var opaqueRects = new List<Rectangle>();
-            try
-            {
-                NativeWin32.EnumWindows((hWnd, lp) =>
-                {
-                    if (hWnd == IntPtr.Zero || hWnd == targetHwnd) return true;
-                    if (!NativeWin32.IsWindowVisible(hWnd) || NativeWin32.IsIconic(hWnd) || IsCloakedWindow(hWnd)) return true;
-                    uint pid;
-                    NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
-                    if (pid == selfPid) return true;
-
-                    var clsSb = new StringBuilder(96);
-                    NativeWin32.GetClassName(hWnd, clsSb, 96);
-                    string cls = clsSb.ToString();
-                    if (cls == "Progman" || cls == "WorkerW") return true;
-
-                    long ex = NativeWin32.GetWindowLongPtr(hWnd, NativeWin32.GWL_EXSTYLE).ToInt64();
-                    if ((ex & NativeWin32.WS_EX_TRANSPARENT) != 0) return true;
-
-                    NativeWin32.RECT r;
-                    if (NativeWin32.GetWindowRect(hWnd, out r) && (r.Right - r.Left) > 80 && (r.Bottom - r.Top) > 40)
-                        opaqueRects.Add(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom));
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch { return fallback; }
-
-            Screen bestScr = fallback;
-            int bestUnoccludedSamples = -1;
-            for (int s = 0; s < screens.Length; s++)
-            {
-                Rectangle wa = screens[s].WorkingArea;
-                int freePts = 0;
-                for (int gy = 1; gy <= 5; gy++)
-                {
-                    int py = wa.Top + (wa.Height * gy) / 6;
-                    for (int gx = 1; gx <= 6; gx++)
-                    {
-                        int px = wa.Left + (wa.Width * gx) / 7;
-                        bool covered = false;
-                        for (int k = 0; k < opaqueRects.Count; k++)
-                        {
-                            if (opaqueRects[k].Contains(px, py)) { covered = true; break; }
-                        }
-                        if (!covered) freePts++;
-                    }
-                }
-                if (freePts > bestUnoccludedSamples)
-                {
-                    bestUnoccludedSamples = freePts;
-                    bestScr = screens[s];
-                }
-            }
-            return bestScr;
-        }
-
-        private static bool IsWindowCompletelyOccludedByOthers(IntPtr targetHwnd)
-        {
-            if (targetHwnd == IntPtr.Zero || !NativeWin32.IsWindow(targetHwnd)) return false;
-            NativeWin32.RECT tr;
-            if (!NativeWin32.GetWindowRect(targetHwnd, out tr)) return false;
-            int tw = tr.Right - tr.Left, th = tr.Bottom - tr.Top;
-            if (tw < 80 || th < 80) return false;
-
-            uint selfPid = (uint)Process.GetCurrentProcess().Id;
-            var aboveRects = new List<Rectangle>();
-            try
-            {
-                IntPtr cur = NativeWin32.GetWindow(targetHwnd, NativeWin32.GW_HWNDPREV);
-                int guard = 0;
-                while (cur != IntPtr.Zero && guard++ < 96)
-                {
-                    if (NativeWin32.IsWindowVisible(cur) && !NativeWin32.IsIconic(cur) && !IsCloakedWindow(cur))
-                    {
-                        uint pid;
-                        NativeWin32.GetWindowThreadProcessId(cur, out pid);
-                        if (pid != selfPid)
-                        {
-                            long ex = NativeWin32.GetWindowLongPtr(cur, NativeWin32.GWL_EXSTYLE).ToInt64();
-                            if ((ex & NativeWin32.WS_EX_TRANSPARENT) == 0 && (ex & NativeWin32.WS_EX_LAYERED) == 0)
-                            {
-                                NativeWin32.RECT r;
-                                if (NativeWin32.GetWindowRect(cur, out r) && (r.Right - r.Left) > 40 && (r.Bottom - r.Top) > 24)
-                                    aboveRects.Add(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom));
-                            }
-                        }
-                    }
-                    cur = NativeWin32.GetWindow(cur, NativeWin32.GW_HWNDPREV);
-                }
-            }
-            catch { return false; }
-
-            for (int gy = 1; gy <= 4; gy++)
-            {
-                int py = tr.Top + (th * gy) / 5;
-                for (int gx = 1; gx <= 4; gx++)
-                {
-                    int px = tr.Left + (tw * gx) / 5;
-                    bool ptCovered = false;
-                    for (int i = 0; i < aboveRects.Count; i++)
-                    {
-                        if (aboveRects[i].Contains(px, py)) { ptCovered = true; break; }
-                    }
-                    if (!ptCovered) return false;
-                }
-            }
-            return true;
-        }
-
-        public void SyncHardwareStream(IntPtr ownerHwnd, int screenX, int screenY, int viewW, int viewH, StreamSourceInfo src, int cropModeIndex)
-        {
-            if (src == null || src.Hwnd == IntPtr.Zero || viewW < 30 || viewH < 30)
-            {
-                HideStream();
-                return;
-            }
-
-            if (!IsHandleCreated) CreateHandle();
-
-            if (_ownerHwnd != ownerHwnd && ownerHwnd != IntPtr.Zero)
-            {
-                _ownerHwnd = ownerHwnd;
-                NativeWin32.SetWindowLongPtr(Handle, NativeWin32.GWLP_HWNDPARENT, ownerHwnd);
-            }
-
-            _activeSrcInfo = src;
-            IntPtr target = src.Hwnd;
-            if (_parkedHwnd != IntPtr.Zero && _parkedHwnd != target)
-            {
-                RestoreParkedWindow(false);
-            }
-            if (NativeWin32.IsIconic(target))
-            {
-                ParkMinimizedWindowForLiveStream(target);
-            }
-
-            bool geomChanged = (screenX != _lastX || screenY != _lastY || viewW != _lastW || viewH != _lastH);
-            bool sizeChanged = (viewW != _lastW || viewH != _lastH);
-
-            if (sizeChanged)
-            {
-                IntPtr hRgn = NativeWin32.CreateRoundRectRgn(0, 0, viewW + 1, viewH + 1, 22, 22);
-                Region oldRgn = Region;
-                Region = Region.FromHrgn(hRgn);
-                NativeWin32.DeleteObject(hRgn);
-                if (oldRgn != null) oldRgn.Dispose();
-            }
-
-            if (geomChanged || !Visible)
-            {
-                _lastX = screenX; _lastY = screenY; _lastW = viewW; _lastH = viewH;
-                NativeWin32.SetWindowPos(Handle, NativeWin32.HWND_TOPMOST, screenX, screenY, viewW, viewH,
-                    NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_SHOWWINDOW);
-                Visible = true;
-            }
-
-            // Primary path: Windows.Graphics.Capture (captures DirectComposition WebRTC <video> hardware swapchains!)
-            if (_wgc.StartOrAttach(target))
-            {
-                if (_thumbId != IntPtr.Zero) UnregisterThumb();
-                _usingWgc = true;
-                _boundSourceHwnd = target;
-                if (_lastCropMode != cropModeIndex || sizeChanged)
-                {
-                    _lastCropMode = cropModeIndex;
-                    OnWgcFrameTick(this, EventArgs.Empty);
-                }
-                if (!_wgcTimer.Enabled) _wgcTimer.Start();
-                return;
-            }
-
-            // Fallback path: DwmRegisterThumbnail (e.g., if target is an elevated Administrator window blocking WGC)
-            _usingWgc = false;
-            if (_wgcTimer.Enabled) _wgcTimer.Stop();
-
-            bool targetChanged = (_boundSourceHwnd != target || _thumbId == IntPtr.Zero);
-            if (targetChanged)
-            {
-                UnregisterThumb();
-                if (NativeWin32.DwmRegisterThumbnail(Handle, target, out _thumbId) == 0 && _thumbId != IntPtr.Zero)
-                {
-                    _boundSourceHwnd = target;
-                    _lastSrcW = -1;
-                    _lastSrcH = -1;
-                }
-                else
-                {
-                    _thumbId = IntPtr.Zero;
-                    _boundSourceHwnd = IntPtr.Zero;
-                    return;
-                }
-            }
-
-            NativeWin32.SIZE srcSize;
-            if (NativeWin32.DwmQueryThumbnailSourceSize(_thumbId, out srcSize) != 0 || srcSize.cx < 40 || srcSize.cy < 40)
-            {
-                NativeWin32.RECT wrc;
-                if (NativeWin32.GetWindowRect(target, out wrc))
-                {
-                    srcSize.cx = Math.Max(100, wrc.Right - wrc.Left);
-                    srcSize.cy = Math.Max(100, wrc.Bottom - wrc.Top);
-                }
-                else return;
-            }
-
-            int srcW = srcSize.cx;
-            int srcH = srcSize.cy;
-            if (!targetChanged && !geomChanged && cropModeIndex == _lastCropMode && srcW == _lastSrcW && srcH == _lastSrcH)
-                return;
-
-            _lastCropMode = cropModeIndex;
-            _lastSrcW = srcW;
-            _lastSrcH = srcH;
-
-            NativeWin32.RECT rcSrc = ComputeSourceCropRect(srcW, srcH, src, cropModeIndex);
-            int cropW = Math.Max(1, rcSrc.Right - rcSrc.Left);
-            int cropH = Math.Max(1, rcSrc.Bottom - rcSrc.Top);
-            NativeWin32.RECT rcDst = ComputeDestViewportRect(viewW, viewH, cropW, cropH, cropModeIndex);
-
-            var props = new NativeWin32.DWM_THUMBNAIL_PROPERTIES
-            {
-                dwFlags = NativeWin32.DWM_TNP_RECTDESTINATION | NativeWin32.DWM_TNP_RECTSOURCE |
-                          NativeWin32.DWM_TNP_OPACITY | NativeWin32.DWM_TNP_VISIBLE |
-                          NativeWin32.DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination = rcDst,
-                rcSource = rcSrc,
-                opacity = 255,
-                fVisible = 1,
-                fSourceClientAreaOnly = 0
-            };
-            NativeWin32.DwmUpdateThumbnailProperties(_thumbId, ref props);
-            Invalidate();
-        }
-
-        private void ParkMinimizedWindowForLiveStream(IntPtr target)
-        {
-            if (target == IntPtr.Zero || !NativeWin32.IsWindow(target)) return;
-            try
-            {
-                Screen origScr = Screen.FromHandle(target) ?? Screen.PrimaryScreen;
-                Rectangle origWork = origScr.WorkingArea;
-
-                if (_parkedHwnd != target)
-                {
-                    var wp = new NativeWin32.WINDOWPLACEMENT();
-                    wp.length = Marshal.SizeOf(typeof(NativeWin32.WINDOWPLACEMENT));
-                    if (NativeWin32.GetWindowPlacement(target, ref wp))
-                    {
-                        _parkedNormalRect = wp.rcNormalPosition;
-                        _parkedWasZoomed = (wp.flags & NativeWin32.WPF_RESTORETOMAXIMIZED) != 0 || wp.showCmd == NativeWin32.SW_SHOWMAXIMIZED;
-                    }
-                    else
-                    {
-                        NativeWin32.GetWindowRect(target, out _parkedNormalRect);
-                        _parkedWasZoomed = false;
-                    }
-                    if (_parkedNormalRect.Right - _parkedNormalRect.Left < 400 || _parkedNormalRect.Bottom - _parkedNormalRect.Top < 300)
-                    {
-                        _parkedNormalRect = new NativeWin32.RECT
-                        {
-                            Left = origWork.Left + Math.Max(40, (origWork.Width - 1180) / 2),
-                            Top = origWork.Top + Math.Max(30, (origWork.Height - 720) / 2),
-                            Right = origWork.Left + Math.Max(40, (origWork.Width - 1180) / 2) + 1180,
-                            Bottom = origWork.Top + Math.Max(30, (origWork.Height - 720) / 2) + 720
-                        };
-                    }
-                    _parkedHwnd = target;
-                }
-
-                // Choose the monitor with the most unoccluded desktop space so Chromium's NativeWindowOcclusionTrackerWin keeps WebRTC <video> alive!
-                Screen bestScr = PickLeastOccludedMonitor(target);
-                Rectangle work = bestScr.WorkingArea;
-
-                _parkedTick = Environment.TickCount;
-                IntPtr prevFg = NativeWin32.GetForegroundWindow();
-
-                if (NativeWin32.IsIconic(target))
-                    NativeWin32.ShowWindow(target, NativeWin32.SW_SHOWNOACTIVATE);
-                if (NativeWin32.IsIconic(target))
-                    NativeWin32.ShowWindow(target, NativeWin32.SW_RESTORE);
-                if (NativeWin32.IsZoomed(target))
-                    NativeWin32.ShowWindow(target, NativeWin32.SW_SHOWNOACTIVATE);
-
-                int maxParkW = Math.Max(640, work.Width - 24);
-                int maxParkH = Math.Max(480, work.Height - 24);
-                int desiredW = _parkedWasZoomed
-                    ? Math.Min(maxParkW, Math.Max(960, work.Width - 32))
-                    : Math.Min(maxParkW, Math.Max(860, _parkedNormalRect.Right - _parkedNormalRect.Left));
-                int desiredH = _parkedWasZoomed
-                    ? Math.Min(maxParkH, Math.Max(600, work.Height - 28))
-                    : Math.Min(maxParkH, Math.Max(560, _parkedNormalRect.Bottom - _parkedNormalRect.Top));
-
-                int parkX = work.Left + Math.Max(12, (work.Width - desiredW) / 2);
-                int parkY = work.Top + Math.Max(12, (work.Height - desiredH) / 2);
-
-                // Briefly wake window visibility in non-minimized state so Chromium restarts DirectComposition <video> swapchain,
-                // then immediately drop to HWND_BOTTOM without ever stealing keyboard focus!
-                NativeWin32.SetWindowPos(target, NativeWin32.HWND_NOTOPMOST, parkX, parkY, desiredW, desiredH,
-                    NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_SHOWWINDOW);
-                NativeWin32.PostMessage(target, NativeWin32.WM_NCACTIVATE, new IntPtr(1), IntPtr.Zero);
-                NativeWin32.PostMessage(target, NativeWin32.WM_ACTIVATE, new IntPtr(1), IntPtr.Zero);
-
-                if (prevFg != IntPtr.Zero && prevFg != target && NativeWin32.IsWindow(prevFg))
-                    NativeWin32.SetForegroundWindow(prevFg);
-
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    Thread.Sleep(150);
-                    if (_parkedHwnd == target && NativeWin32.IsWindow(target) && NativeWin32.GetForegroundWindow() != target)
-                    {
-                        NativeWin32.SetWindowPos(target, NativeWin32.HWND_BOTTOM, 0, 0, 0, 0,
-                            NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_NOOWNERZORDER);
-                    }
-                });
-
-                _wgc.StopSession();
-                UnregisterThumb();
-                _consecutiveUniformDarkFrames = 0;
-                _lastSrcW = -1;
-                _lastSrcH = -1;
-                _lastCropMode = -1;
-            }
-            catch { }
-        }
-
-        public void RestoreParkedWindow(bool bringToFront)
-        {
-            if (_parkedHwnd == IntPtr.Zero) return;
-            IntPtr h = _parkedHwnd;
-            NativeWin32.RECT orig = _parkedNormalRect;
-            bool wasZoomed = _parkedWasZoomed;
-            _parkedHwnd = IntPtr.Zero;
-            _parkedWasZoomed = false;
-            _consecutiveUniformDarkFrames = 0;
-
-            if (!NativeWin32.IsWindow(h)) return;
-            try
-            {
-                int w = Math.Max(400, orig.Right - orig.Left);
-                int hgt = Math.Max(300, orig.Bottom - orig.Top);
-                if (bringToFront)
-                {
-                    NativeWin32.SetWindowPos(h, IntPtr.Zero, orig.Left, orig.Top, w, hgt, NativeWin32.SWP_SHOWWINDOW);
-                    if (wasZoomed) NativeWin32.ShowWindow(h, NativeWin32.SW_SHOWMAXIMIZED);
-                    else NativeWin32.ShowWindow(h, NativeWin32.SW_RESTORE);
-                }
-                else
-                {
-                    var wp = new NativeWin32.WINDOWPLACEMENT();
-                    wp.length = Marshal.SizeOf(typeof(NativeWin32.WINDOWPLACEMENT));
-                    if (NativeWin32.GetWindowPlacement(h, ref wp))
-                    {
-                        wp.rcNormalPosition = orig;
-                        wp.flags = wasZoomed ? NativeWin32.WPF_RESTORETOMAXIMIZED : 0u;
-                        wp.showCmd = (uint)NativeWin32.SW_SHOWMINNOACTIVE;
-                        NativeWin32.SetWindowPlacement(h, ref wp);
-                    }
-                    else
-                    {
-                        NativeWin32.SetWindowPos(h, NativeWin32.HWND_BOTTOM, orig.Left, orig.Top, w, hgt, NativeWin32.SWP_NOACTIVATE);
-                        NativeWin32.ShowWindow(h, NativeWin32.SW_SHOWMINNOACTIVE);
-                    }
-                }
-            }
-            catch { }
-        }
-
-        public void EnsureStreamSourceAlive(IntPtr ownerHwnd, StreamSourceInfo src, int cropModeIndex)
-        {
-            if (src == null || src.Hwnd == IntPtr.Zero || !NativeWin32.IsWindow(src.Hwnd)) return;
-            IntPtr target = src.Hwnd;
-
-            if (_parkedHwnd == target && !NativeWin32.IsIconic(target))
-            {
-                if (unchecked(Environment.TickCount - _parkedTick) > 650 && NativeWin32.GetForegroundWindow() == target)
-                {
-                    RestoreParkedWindow(true);
-                    _wgc.StopSession();
-                    UnregisterThumb();
-                    if (_lastW > 30 && _lastH > 30)
-                        SyncHardwareStream(ownerHwnd, _lastX, _lastY, _lastW, _lastH, src, cropModeIndex);
-                    return;
-                }
-            }
-
-            if (NativeWin32.IsIconic(target))
-            {
-                ParkMinimizedWindowForLiveStream(target);
-                if (_lastW > 30 && _lastH > 30)
-                    SyncHardwareStream(ownerHwnd, _lastX, _lastY, _lastW, _lastH, src, cropModeIndex);
-            }
-            else if (_lastW > 30 && _lastH > 30)
-            {
-                if (_usingWgc)
-                {
-                    if (!_wgc.IsActive || _wgc.TargetHwnd != target)
-                        SyncHardwareStream(ownerHwnd, _lastX, _lastY, _lastW, _lastH, src, cropModeIndex);
-                }
-                else if (_thumbId == IntPtr.Zero || _boundSourceHwnd != target)
-                {
-                    SyncHardwareStream(ownerHwnd, _lastX, _lastY, _lastW, _lastH, src, cropModeIndex);
-                }
-                else
-                {
-                    NativeWin32.SIZE curSz;
-                    if (NativeWin32.DwmQueryThumbnailSourceSize(_thumbId, out curSz) != 0 ||
-                        curSz.cx < 40 || curSz.cy < 40 ||
-                        curSz.cx != _lastSrcW || curSz.cy != _lastSrcH)
-                    {
-                        if (curSz.cx < 40 || curSz.cy < 40) UnregisterThumb();
-                        SyncHardwareStream(ownerHwnd, _lastX, _lastY, _lastW, _lastH, src, cropModeIndex);
-                    }
-                }
-            }
-        }
-
-        public void RefreshCropOrSource(IntPtr ownerHwnd, StreamSourceInfo src, int cropModeIndex)
-        {
-            _lastCropMode = -1;
-            if (_lastW > 30 && _lastH > 30)
-                SyncHardwareStream(ownerHwnd, _lastX, _lastY, _lastW, _lastH, src, cropModeIndex);
-        }
-
-        public void HideStream()
-        {
-            if (_wgcTimer.Enabled) _wgcTimer.Stop();
-            _wgc.StopSession();
-            _usingWgc = false;
-            _hasRenderedWgcFrame = false;
-            _consecutiveUniformDarkFrames = 0;
-            RestoreParkedWindow(false);
-            UnregisterThumb();
-            _lastX = -9999; _lastY = -9999; _lastW = -1; _lastH = -1;
-            _lastCropMode = -1;
-            if (IsHandleCreated && Visible)
-            {
-                Hide();
-            }
-        }
-
-        private void UnregisterThumb()
-        {
-            if (_thumbId != IntPtr.Zero)
-            {
-                try { NativeWin32.DwmUnregisterThumbnail(_thumbId); } catch { }
-                _thumbId = IntPtr.Zero;
-            }
-            _boundSourceHwnd = IntPtr.Zero;
-        }
-
-        protected override void OnFormClosing(FormClosingEventArgs e)
-        {
-            try { _wgcTimer.Stop(); _wgcTimer.Dispose(); } catch { }
-            try { _wgc.Dispose(); } catch { }
-            if (_wgcFrameBmp != null) { try { _wgcFrameBmp.Dispose(); } catch { } _wgcFrameBmp = null; }
-            try { _hintFont.Dispose(); _hintSf.Dispose(); } catch { }
-            UnregisterThumb();
-            base.OnFormClosing(e);
-        }
-    }
-
-    public sealed class StreamCaptureEngine
-    {
-        private readonly object _frameLock = new object();
-        private IntPtr _selectedHwnd = IntPtr.Zero;
-        private List<StreamSourceInfo> _sources = new List<StreamSourceInfo>();
-        private int _lastScanTick = 0;
-        private int _cropModeIndex = 0;
-        public static readonly string[] CropModeNames = new string[]
-        {
-            "Стрим (Авто)",
-            "На весь остров",
-            "Окно целиком",
-            "Крупный план"
-        };
-
-        public int CropModeIndex
-        {
-            get { return _cropModeIndex; }
-            set { _cropModeIndex = Math.Max(0, value % CropModeNames.Length); }
-        }
-
-        public string CurrentCropLabel { get { return CropModeNames[_cropModeIndex]; } }
-
-        public List<StreamSourceInfo> GetAvailableSources(IntPtr selfHwnd)
-        {
-            var list = new List<StreamSourceInfo>();
-            var discordIndices = new List<int>();
-            try
-            {
-                NativeWin32.EnumWindows((hWnd, lParam) =>
-                {
-                    if (hWnd == IntPtr.Zero || hWnd == selfHwnd) return true;
-                    if (!NativeWin32.IsWindowVisible(hWnd)) return true;
-
-                    var sbTitle = new StringBuilder(256);
-                    NativeWin32.GetWindowText(hWnd, sbTitle, 256);
-                    string title = sbTitle.ToString().Trim();
-                    if (string.IsNullOrEmpty(title) || title == "Program Manager" || title == "Dynamic Island Settings" || title == "Dynamic Island Studio")
-                        return true;
-
-                    var sbCls = new StringBuilder(128);
-                    NativeWin32.GetClassName(hWnd, sbCls, 128);
-                    string cls = sbCls.ToString();
-                    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return true;
-
-                    NativeWin32.RECT rc;
-                    if (!NativeWin32.GetWindowRect(hWnd, out rc)) return true;
-                    int w = rc.Right - rc.Left;
-                    int h = rc.Bottom - rc.Top;
-                    if (!NativeWin32.IsIconic(hWnd) && (w < 200 || h < 140)) return true;
-
-                    uint pid;
-                    NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
-                    string procName = "";
-                    try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { }
-
-                    string lowerProc = (procName ?? "").ToLowerInvariant();
-                    string lowerTitle = title.ToLowerInvariant();
-
-                    int score = 10;
-                    string cat = procName;
-                    bool isPopout = false;
-
-                    if (lowerProc.Contains("discord"))
-                    {
-                        isPopout = lowerTitle.Contains("popout") || string.Equals(title, "Discord", StringComparison.OrdinalIgnoreCase);
-                        cat = isPopout && lowerTitle.Contains("popout") ? "Discord Popout" : "Discord";
-                        score = lowerTitle.Contains("popout") ? 1520 : 1100;
-                        discordIndices.Add(list.Count);
-                    }
-                    else if (lowerTitle.Contains("discord"))
-                    {
-                        cat = "Discord";
-                        score = 1000;
-                    }
-                    else if (lowerTitle.Contains("youtube") || lowerTitle.Contains("twitch") || lowerTitle.Contains("kick") ||
-                             lowerTitle.Contains("vk видео") || lowerTitle.Contains("кинопоиск") || lowerTitle.Contains("rutube") ||
-                             lowerTitle.Contains("netflix") || lowerTitle.Contains("стрим") || lowerTitle.Contains("stream"))
-                    {
-                        if (lowerTitle.Contains("youtube")) cat = "YouTube";
-                        else if (lowerTitle.Contains("twitch")) cat = "Twitch";
-                        else if (lowerTitle.Contains("vk")) cat = "VK Видео";
-                        else if (lowerTitle.Contains("кинопоиск")) cat = "Кинопоиск";
-                        else if (lowerTitle.Contains("rutube")) cat = "Rutube";
-                        else cat = "Видеохостинг";
-                        score = 950;
-                    }
-                    else if (lowerProc.Contains("vlc") || lowerProc.Contains("mpv") || lowerProc.Contains("potplayer") || lowerProc.Contains("obs"))
-                    {
-                        cat = procName.ToUpperInvariant();
-                        score = 880;
-                    }
-                    else if (lowerProc.Contains("chrome") || lowerProc.Contains("msedge") || lowerProc.Contains("firefox") ||
-                             lowerProc.Contains("opera") || lowerProc.Contains("browser") || lowerProc.Contains("brave"))
-                    {
-                        cat = "Браузер";
-                        score = 700;
-                    }
-                    else if (lowerProc.Contains("telegram"))
-                    {
-                        cat = "Telegram";
-                        score = 650;
-                    }
-
-                    list.Add(new StreamSourceInfo
-                    {
-                        Hwnd = hWnd,
-                        ProcessName = procName,
-                        CategoryLabel = cat,
-                        WindowTitle = title,
-                        PriorityScore = score,
-                        IsDiscordPopout = isPopout && lowerTitle.Contains("popout")
-                    });
-                    return true;
-                }, IntPtr.Zero);
-
-                // If multiple Discord windows exist (main chat + detached Popout stream window), prioritize the Popout window automatically!
-                if (discordIndices.Count >= 2)
-                {
-                    for (int i = 0; i < discordIndices.Count; i++)
-                    {
-                        var ds = list[discordIndices[i]];
-                        string tl = (ds.WindowTitle ?? "").ToLowerInvariant();
-                        bool looksLikeMainChat = tl.StartsWith("#") || tl.StartsWith("@") || tl.Contains(" - discord") || tl.Contains(" | ");
-                        if (!looksLikeMainChat || tl.Contains("popout"))
-                        {
-                            ds.IsDiscordPopout = true;
-                            ds.CategoryLabel = "Discord Popout";
-                            ds.PriorityScore = 1520;
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            list.Sort((a, b) => b.PriorityScore.CompareTo(a.PriorityScore));
-            lock (_frameLock)
-            {
-                _sources = list;
-                _lastScanTick = Environment.TickCount;
-            }
-            return list;
-        }
-
-        public StreamSourceInfo GetActiveSource(IntPtr selfHwnd)
-        {
-            List<StreamSourceInfo> list;
-            int now = Environment.TickCount;
-            bool needRefresh;
-            lock (_frameLock)
-            {
-                list = _sources;
-                needRefresh = (list == null || list.Count == 0 || unchecked(now - _lastScanTick) >= 850);
-            }
-            if (needRefresh)
-                list = GetAvailableSources(selfHwnd);
-            if (list == null || list.Count == 0) return null;
-
-            // Auto-upgrade from main Discord chat window ("Stream is popped out") to Discord Popout window as soon as Popout opens
-            if (_selectedHwnd != IntPtr.Zero)
-            {
-                StreamSourceInfo cur = null;
-                StreamSourceInfo popout = null;
-                for (int i = 0; i < list.Count; i++)
-                {
-                    if (list[i].Hwnd == _selectedHwnd) cur = list[i];
-                    if (list[i].IsDiscordPopout && popout == null) popout = list[i];
-                }
-                if (cur != null)
-                {
-                    if (!cur.IsDiscordPopout && cur.CategoryLabel == "Discord" && popout != null)
-                    {
-                        _selectedHwnd = popout.Hwnd;
-                        return popout;
-                    }
-                    return cur;
-                }
-            }
-            _selectedHwnd = list[0].Hwnd;
-            return list[0];
-        }
-
-        public void CycleSource(IntPtr selfHwnd, int dir = 1)
-        {
-            var list = GetAvailableSources(selfHwnd);
-            if (list.Count == 0) return;
-            int idx = 0;
-            for (int i = 0; i < list.Count; i++)
-            {
-                if (list[i].Hwnd == _selectedHwnd) { idx = i; break; }
-            }
-            idx = (idx + dir + list.Count) % list.Count;
-            _selectedHwnd = list[idx].Hwnd;
-        }
-
-        public void SelectSource(IntPtr hwnd)
-        {
-            _selectedHwnd = hwnd;
-        }
-
-        public bool CaptureFrame(IntPtr selfHwnd)
-        {
-            return GetActiveSource(selfHwnd) != null;
-        }
-    }
     public sealed class CustomBackgroundEngine
     {
         private string _loadedPath = "";
@@ -2797,20 +1487,44 @@ namespace DynamicIslandWin
 
         private List<IAudioSessionManager2> GetAllCaptureSessionManagers()
         {
+            // Enumerate ALL active capture devices (not just the default endpoint)
+            // so apps using non-default mics (e.g., game headsets) are detected correctly.
             var list = new List<IAudioSessionManager2>();
+            var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
                 Guid iidSessionMgr2 = new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
-                int[] roles = new int[] { 0, 2, 1 }; // eConsole, eCommunications, eMultimedia
-                for (int r = 0; r < roles.Length; r++)
+                // 1 = eCapture, 1 = DEVICE_STATE_ACTIVE
+                IntPtr ppDevices = IntPtr.Zero;
+                if (enumerator.EnumAudioEndpoints(1, 1, out ppDevices) == 0 && ppDevices != IntPtr.Zero)
                 {
-                    IMMDevice dev;
-                    if (enumerator.GetDefaultAudioEndpoint(1 /* eCapture */, roles[r], out dev) == 0 && dev != null)
+                    var collection = System.Runtime.InteropServices.Marshal.GetObjectForIUnknown(ppDevices) as IMMDeviceCollection;
+                    if (collection != null)
                     {
-                        object oMgr;
-                        if (dev.Activate(ref iidSessionMgr2, 23, IntPtr.Zero, out oMgr) == 0 && oMgr is IAudioSessionManager2)
-                            list.Add((IAudioSessionManager2)oMgr);
+                        uint cnt = 0;
+                        collection.GetCount(out cnt);
+                        for (uint i = 0; i < cnt; i++)
+                        {
+                            IMMDevice dev;
+                            if (collection.Item(i, out dev) != 0 || dev == null) continue;
+                            // De-duplicate by device ID
+                            IntPtr pId = IntPtr.Zero;
+                            string devId = "";
+                            try
+                            {
+                                if (dev.GetId(out pId) == 0 && pId != IntPtr.Zero)
+                                {
+                                    devId = System.Runtime.InteropServices.Marshal.PtrToStringUni(pId);
+                                    System.Runtime.InteropServices.Marshal.FreeCoTaskMem(pId);
+                                }
+                            }
+                            catch { }
+                            if (!string.IsNullOrEmpty(devId) && !seen.Add(devId)) continue;
+                            object oMgr;
+                            if (dev.Activate(ref iidSessionMgr2, 23, IntPtr.Zero, out oMgr) == 0 && oMgr is IAudioSessionManager2)
+                                list.Add((IAudioSessionManager2)oMgr);
+                        }
                     }
                 }
             }
@@ -2843,7 +1557,8 @@ namespace DynamicIslandWin
                         if (ctrl2.IsSystemSoundsSession() == 0) continue;
 
                         int state;
-                        if (ctrl2.GetState(out state) != 0 || state != 1) continue; // Only actively capturing sessions (AudioSessionStateActive == 1)
+                        if (ctrl2.GetState(out state) != 0) continue; // Accept Active (1) and Inactive (0) sessions
+                        if (state == 2) continue; // Skip Expired sessions
 
                         uint pid;
                         ctrl2.GetProcessId(out pid);
@@ -6182,10 +4897,23 @@ namespace DynamicIslandWin
 
                 NativeWin32.RECT rc;
                 bool coversMonitor = false;
-                if (NativeWin32.GetWindowRect(fg, out rc) && activeScreen != null)
+                if (NativeWin32.GetWindowRect(fg, out rc))
                 {
-                    Rectangle b = activeScreen.Bounds;
-                    coversMonitor = (rc.Left <= b.Left + 2 && rc.Top <= b.Top + 2 && rc.Right >= b.Right - 2 && rc.Bottom >= b.Bottom - 2);
+                    // Use MonitorFromWindow + GetMonitorInfo to get actual current display resolution
+                    // (Screen.Bounds is cached at startup and wrong after game resolution changes)
+                    IntPtr hMon = NativeWin32.MonitorFromWindow(fg, NativeWin32.MONITOR_DEFAULTTONEAREST);
+                    NativeWin32.MONITORINFO mi = new NativeWin32.MONITORINFO();
+                    mi.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(NativeWin32.MONITORINFO));
+                    if (hMon != IntPtr.Zero && NativeWin32.GetMonitorInfo(hMon, ref mi))
+                    {
+                        NativeWin32.RECT b = mi.rcMonitor;
+                        coversMonitor = (rc.Left <= b.Left + 2 && rc.Top <= b.Top + 2 && rc.Right >= b.Right - 2 && rc.Bottom >= b.Bottom - 2);
+                    }
+                    else if (activeScreen != null)
+                    {
+                        Rectangle b = activeScreen.Bounds;
+                        coversMonitor = (rc.Left <= b.Left + 2 && rc.Top <= b.Top + 2 && rc.Right >= b.Right - 2 && rc.Bottom >= b.Bottom - 2);
+                    }
                 }
 
                 if (!coversMonitor && !isExclusiveD3d)
@@ -11118,9 +9846,7 @@ namespace DynamicIslandWin
         private readonly StringFormat _sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
 
         private IslandMode _mode = IslandMode.Idle;
-        private int _expandedPage = 0; // 0 = Main Dashboard, 1 = Live Screen-Share (DWM), 2 = Screenshot Vault & Download Watchdog
-        private readonly StreamCaptureEngine _streamEngine = new StreamCaptureEngine();
-        private readonly DwmStreamOverlayForm _dwmOverlay = new DwmStreamOverlayForm();
+        private int _expandedPage = 0; // 0 = Main Dashboard, 1 = Screenshot Vault & Download Watchdog
         private readonly MicroTelemetryService _microTelemetry = new MicroTelemetryService();
         private readonly ScreenshotVaultManager _screenshotVault = new ScreenshotVaultManager();
         private readonly DownloadWatchdogService _watchdog = new DownloadWatchdogService();
@@ -11154,7 +9880,6 @@ namespace DynamicIslandWin
         private bool _initialUpdateCheckDone = false;
 
         private RectangleF _rcPageLeftArrow, _rcPageRightArrow;
-        private RectangleF _rcStreamSourceBtn, _rcStreamCropBtn, _rcStreamOpenBtn, _rcStreamViewport;
         private RectangleF _rcCompactMicBtn, _rcExpandedMicBtn, _rcExpandedVaultBtn, _rcExpandedWatchdogBtn;
         private RectangleF _rcVaultDeleteSelectedBtn, _rcVaultClearAllBtn;
         private RectangleF _rcWatchdogToggleBtn, _rcWatchdogActionBtn, _rcWatchdogCancelCountdownBtn;
@@ -11251,6 +9976,10 @@ namespace DynamicIslandWin
         private bool _draggingMusicVolume = false;
         private bool _draggingSeek = false;
 
+        private int _displayVolume = -1;    // Instant display value during drag, -1 = use _audio.LastVolume
+
+        private int _pendingVolumeSetMs = 0; // Last tick when volume was queued to WASAPI
+
         public DynamicIslandOverlayForm()
         {
             _config = ConfigManager.Load();
@@ -11274,7 +10003,7 @@ namespace DynamicIslandWin
             _collapseTimer = new System.Windows.Forms.Timer { Interval = _config.collapse_delay_ms };
             _collapseTimer.Tick += (s, e) =>
             {
-                if (_lctrlHeld || _isResizingWithLCtrl || _expandedPage == 1 || _isDraggingDockApp || Volatile.Read(ref _ownDialogOrMenuDepth) > 0) return;
+                if (_lctrlHeld || _isResizingWithLCtrl || _isDraggingDockApp || Volatile.Read(ref _ownDialogOrMenuDepth) > 0) return;
                 _collapseTimer.Stop();
                 if (!_isHovered) CollapseToIdle();
             };
@@ -11430,7 +10159,6 @@ namespace DynamicIslandWin
             try { if (IsHandleCreated) NativeWin32.UnregisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND); } catch { }
             try { _screenshotVault.Dispose(); } catch { }
             try { _audio.Dispose(); } catch { }
-            try { _dwmOverlay.HideStream(); _dwmOverlay.Close(); } catch { }
             foreach (var kv in _iconCache)
             {
                 if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
@@ -11597,8 +10325,7 @@ namespace DynamicIslandWin
                     wp.flags |= NativeWin32.SWP_NOACTIVATE;
                     if (!ShouldSuppressTopMostAssertion() && (wp.flags & NativeWin32.SWP_NOZORDER) == 0)
                     {
-                        bool allowAboveStream = (_expandedPage == 1 && _dwmOverlay != null && _dwmOverlay.IsHandleCreated && wp.hwndInsertAfter == _dwmOverlay.Handle);
-                        if (!allowAboveStream && wp.hwndInsertAfter != NativeWin32.HWND_TOPMOST)
+                                    if (!allowAboveStream && wp.hwndInsertAfter != NativeWin32.HWND_TOPMOST)
                         {
                             wp.hwndInsertAfter = NativeWin32.HWND_TOPMOST;
                         }
@@ -11665,8 +10392,8 @@ namespace DynamicIslandWin
             if (_updateDialog != null && !_updateDialog.IsDisposed && _updateDialog.Visible) return true;
             if (NativeWin32.IsAltTabHeld() || SystemSensors.IsTransientShellForeground()) return true;
             if (_hiddenByFullscreen || _hiddenByVideo) return true;
-            if (_config.hide_on_video_playback && _isVideoPlayingActive && _expandedPage != 1 && !_ghostUnlockedByUser) return true;
-            if (_isFullscreenAppActive && _expandedPage != 1)
+            if (_config.hide_on_video_playback && _isVideoPlayingActive && !_ghostUnlockedByUser) return true;
+            if (_isFullscreenAppActive)
             {
                 // Respect fullscreen game exceptions: never pop above game in Auto-Hide or Click-Only modes
                 if (_config.hide_in_fullscreen || _config.fullscreen_mode == "Авто-скрытие" || _config.fullscreen_mode == "Только по клику")
@@ -11712,10 +10439,6 @@ namespace DynamicIslandWin
             if (asyncCrossThread) flags |= NativeWin32.SWP_ASYNCWINDOWPOS;
 
             NativeWin32.SetWindowPos(Handle, NativeWin32.HWND_TOPMOST, 0, 0, 0, 0, flags);
-            if (_expandedPage == 1 && _dwmOverlay != null && _dwmOverlay.IsHandleCreated && _dwmOverlay.Visible)
-            {
-                NativeWin32.SetWindowPos(_dwmOverlay.Handle, NativeWin32.HWND_TOPMOST, 0, 0, 0, 0, flags);
-            }
         }
 
         public void PositionOnMonitor(int monitorIdx)
@@ -12053,7 +10776,7 @@ namespace DynamicIslandWin
 
             bool wantCompactEq = (_config.eq_style != "Выкл" && _config.eq_style != "Off");
             bool wantExpEq = (_config.exp_eq_style != "Выкл" && _config.exp_eq_style != "Off");
-            if (!gameThrottle && (_mode != IslandMode.Expanded || _expandedPage != 1) && (wantCompactEq || wantExpEq))
+            if (!gameThrottle && (wantCompactEq || wantExpEq))
             {
                 float masterPeak, leftPeak, rightPeak;
                 _audio.SampleAudioPeaks(out masterPeak, out leftPeak, out rightPeak);
@@ -12186,17 +10909,6 @@ namespace DynamicIslandWin
                 {
                     _lastExpandedProgressRedrawTick = nowTick;
                     needsRedraw = true;
-                }
-            }
-            else if (_mode == IslandMode.Expanded && _expandedPage == 1 && !_isAnimating && IsHandleCreated)
-            {
-                long nowTick = Environment.TickCount;
-                if (nowTick - _lastExpandedProgressRedrawTick >= 200)
-                {
-                    _lastExpandedProgressRedrawTick = nowTick;
-                    var activeSrc = _streamEngine.GetActiveSource(Handle);
-                    if (activeSrc != null)
-                        _dwmOverlay.EnsureStreamSourceAlive(Handle, activeSrc, _streamEngine.CropModeIndex);
                 }
             }
 
@@ -12371,7 +11083,7 @@ namespace DynamicIslandWin
                         bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
                         if (trackChangedForLike) _initialLikeSyncAttempts = 0;
                         bool needsInitialSync = (!_livePlayerLikedKnown || !string.Equals(_livePlayerLikedTrackKey, activeTrackKey, StringComparison.OrdinalIgnoreCase)) && _initialLikeSyncAttempts < 12;
-                        int syncIntervalMs = (_mode == IslandMode.Expanded && _expandedPage == 0) ? 1800 : (needsInitialSync ? 2000 : 3400);
+                        int syncIntervalMs = (_mode == IslandMode.Expanded) ? 1800 : (needsInitialSync ? 2000 : 3400);
                         bool periodicSync = !_isFullscreenAppActive && unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs;
                         if ((trackChangedForLike || periodicSync) && !string.IsNullOrEmpty(activeTrackKey))
                         {
@@ -12486,7 +11198,7 @@ namespace DynamicIslandWin
                         _ramUsage = ramVal;
                         _netSpeedText = netTxt;
                     }
-                    if (stateActuallyChanged && (_mode != IslandMode.Expanded || _expandedPage != 1))
+                    if (stateActuallyChanged)
                     {
                         _bgStateDirty = true;
                     }
@@ -13151,18 +11863,11 @@ namespace DynamicIslandWin
 
         private void CycleExpandedPage(int dir)
         {
-            const int totalPages = 3;
+            const int totalPages = 2;
             _expandedPage = (_expandedPage + dir + totalPages) % totalPages;
             _collapseTimer.Stop();
             if (_mode != IslandMode.Expanded)
                 ExpandIsland();
-
-            if (_expandedPage == 1 && IsHandleCreated)
-            {
-                _hiddenByFullscreen = false;
-                _streamEngine.GetAvailableSources(Handle);
-                _streamEngine.CaptureFrame(Handle);
-            }
             RenderLayeredFrame();
         }
 
@@ -13218,7 +11923,7 @@ namespace DynamicIslandWin
             {
                 if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
                     Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
-                if (!_isHovered && _mode == IslandMode.Expanded && _expandedPage != 1)
+                if (!_isHovered && _mode == IslandMode.Expanded)
                 {
                     _collapseTimer.Interval = Math.Max(180, _config.collapse_delay_ms);
                     _collapseTimer.Start();
@@ -13351,8 +12056,17 @@ namespace DynamicIslandWin
         {
             if (_rcVolSlider.Width <= 0) return;
             float ratio = Math.Max(0f, Math.Min(1f, (x - _rcVolSlider.X) / _rcVolSlider.Width));
-            _audio.SetVolume((int)Math.Round(ratio * 100f));
+            int newVol = (int)Math.Round(ratio * 100f);
+            _displayVolume = newVol;  // Instant visual feedback
             RenderLayeredFrame();
+            // Coalesce WASAPI calls to max 1 per 20ms to avoid lag
+            int now = Environment.TickCount;
+            if (unchecked(now - _pendingVolumeSetMs) >= 20)
+            {
+                _pendingVolumeSetMs = now;
+                int volSnap = newVol;
+                ThreadPool.QueueUserWorkItem(_ => { try { _audio.SetVolume(volSnap); } catch { } });
+            }
         }
 
         protected override void OnDragEnter(DragEventArgs drgevent)
@@ -13735,7 +12449,7 @@ namespace DynamicIslandWin
                 if (ReferenceEquals(_micPopup, pop)) _micPopup = null;
                 if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
                     Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
-                if (!_isHovered && _mode == IslandMode.Expanded && _expandedPage != 1)
+                if (!_isHovered && _mode == IslandMode.Expanded)
                 {
                     _collapseTimer.Interval = Math.Max(180, _config.collapse_delay_ms);
                     _collapseTimer.Start();
@@ -15093,12 +13807,6 @@ namespace DynamicIslandWin
             }
 
             if (_expandedPage == 1)
-            {
-                PaintExpandedStreamPage(g, pill, alpha, acc1, acc2, hasCustomBg);
-                DrawSubtleEdgePageArrows(g, pill, alpha);
-                return;
-            }
-            if (_expandedPage == 2)
             {
                 PaintExpandedVaultAndWatchdogPage(g, pill, alpha, acc1, acc2, hasCustomBg);
                 DrawSubtleEdgePageArrows(g, pill, alpha);
