@@ -785,8 +785,6 @@ namespace DynamicIslandWin
         }
     }
 
-
-
     public sealed class CustomBackgroundEngine
     {
         private string _loadedPath = "";
@@ -1002,7 +1000,8 @@ namespace DynamicIslandWin
     [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDevice
     {
-        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out IntPtr ppstrId);
     }
 
     [Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -10226,10 +10225,8 @@ namespace DynamicIslandWin
                 {
                     try
                     {
-                        var src = _streamEngine.GetActiveSource(Handle);
                         if (src != null && hwnd == src.Hwnd)
                         {
-                            _dwmOverlay.EnsureStreamSourceAlive(Handle, src, _streamEngine.CropModeIndex);
                             if (evType == NativeWin32.EVENT_SYSTEM_MINIMIZESTART)
                             {
                                 ThreadPool.QueueUserWorkItem(_ =>
@@ -10239,7 +10236,6 @@ namespace DynamicIslandWin
                                     {
                                         try { BeginInvoke((MethodInvoker)delegate {
                                             if (_mode == IslandMode.Expanded && _expandedPage == 1)
-                                                _dwmOverlay.EnsureStreamSourceAlive(Handle, _streamEngine.GetActiveSource(Handle), _streamEngine.CropModeIndex);
                                         }); } catch { }
                                     }
                                 });
@@ -10325,11 +10321,7 @@ namespace DynamicIslandWin
                     wp.flags |= NativeWin32.SWP_NOACTIVATE;
                     if (!ShouldSuppressTopMostAssertion() && (wp.flags & NativeWin32.SWP_NOZORDER) == 0)
                     {
-                                    if (!allowAboveStream && wp.hwndInsertAfter != NativeWin32.HWND_TOPMOST)
-                        {
-                            wp.hwndInsertAfter = NativeWin32.HWND_TOPMOST;
-                        }
-                    }
+                                                        }
                     Marshal.StructureToPtr(wp, m.LParam, false);
                 }
                 catch { }
@@ -11498,34 +11490,23 @@ namespace DynamicIslandWin
                 // If Page 2 (Live Screen-Share / Stream Viewer) is active, handle Page 2 controls
                 if (_expandedPage == 1)
                 {
-                    if (_rcStreamSourceBtn.Contains(pt))
                     {
-                        _streamEngine.CycleSource(Handle, 1);
-                        _streamEngine.CaptureFrame(Handle);
                         RenderLayeredFrame();
                         return;
                     }
-                    if (_rcStreamCropBtn.Contains(pt))
                     {
-                        _streamEngine.CropModeIndex = _streamEngine.CropModeIndex + 1;
-                        _dwmOverlay.RefreshCropOrSource(Handle, _streamEngine.GetActiveSource(Handle), _streamEngine.CropModeIndex);
                         RenderLayeredFrame();
                         return;
                     }
-                    if (_rcStreamOpenBtn.Contains(pt))
                     {
-                        var src = _streamEngine.GetActiveSource(Handle);
                         if (src != null && src.Hwnd != IntPtr.Zero)
                         {
-                            _dwmOverlay.RestoreParkedWindow(true);
                             NativeWin32.ForceForegroundWindow(src.Hwnd);
                         }
                         return;
                     }
-                    if (_rcStreamViewport.Contains(pt))
                     {
                         // Single click on viewport refreshes / cycles crop if no source, or brings stream audio/window
-                        _streamEngine.CaptureFrame(Handle);
                         RenderLayeredFrame();
                         return;
                     }
@@ -11648,7 +11629,6 @@ namespace DynamicIslandWin
                 if (_rcExpandedVaultBtn.Width > 0 && _rcExpandedVaultBtn.Contains(pt))
                 {
                     _expandedPage = 2;
-                    _dwmOverlay.HideStream();
                     RenderLayeredFrame();
                     return;
                 }
@@ -11871,48 +11851,6 @@ namespace DynamicIslandWin
             RenderLayeredFrame();
         }
 
-        private void ShowStreamSourceMenu(Point screenPt)
-        {
-            var menu = new ContextMenuStrip();
-            var list = _streamEngine.GetAvailableSources(Handle);
-            var active = _streamEngine.GetActiveSource(Handle);
-
-            menu.Items.Add("📺 Выбор окна трансляции (Discord / YouTube / Видео):", null, null).Enabled = false;
-            menu.Items.Add(new ToolStripSeparator());
-
-            if (list.Count == 0)
-            {
-                menu.Items.Add("Нет открытых окон для захвата").Enabled = false;
-            }
-            else
-            {
-                foreach (var s in list)
-                {
-                    var itemSnap = s;
-                    string lbl = "[" + itemSnap.CategoryLabel + "]  " + itemSnap.WindowTitle;
-                    if (lbl.Length > 68) lbl = lbl.Substring(0, 67) + "…";
-                    var mi = menu.Items.Add(lbl, null, (sender, args) =>
-                    {
-                        _streamEngine.SelectSource(itemSnap.Hwnd);
-                        _streamEngine.CaptureFrame(Handle);
-                        RenderLayeredFrame();
-                    });
-                    if (active != null && active.Hwnd == itemSnap.Hwnd)
-                        mi.Font = new Font(menu.Font, FontStyle.Bold);
-                }
-            }
-
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Кадрирование: " + _streamEngine.CurrentCropLabel + " (Сменить)", null, (s, e) =>
-            {
-                _streamEngine.CropModeIndex = _streamEngine.CropModeIndex + 1;
-                _streamEngine.CaptureFrame(Handle);
-                RenderLayeredFrame();
-            });
-            menu.Items.Add("← Вернуться на страницу плеера (Страница 1)", null, (s, e) => CycleExpandedPage(-1));
-            menu.Items.Add("Открыть пульт Kinetic Stage & Deck...", null, (s, e) => OpenSettingsDialog());
-            ShowTrackedContextMenu(menu, screenPt);
-        }
 
         private void ShowTrackedContextMenu(ContextMenuStrip menu, Point screenPt)
         {
@@ -12985,23 +12923,14 @@ namespace DynamicIslandWin
             // Sync hardware DWM 60/144 FPS thumbnail overlay for Page 2
             if (!_hiddenByFullscreen && !_hiddenByVideo && _mode == IslandMode.Expanded && _expandedPage == 1 && _curProg > 0.72f)
             {
-                var activeSrc = _streamEngine.GetActiveSource(Handle);
-                if (activeSrc != null && _rcStreamViewport.Width > 30 && _rcStreamViewport.Height > 30)
                 {
-                    int sx = Left + (int)Math.Round(_rcStreamViewport.X) + 2;
-                    int sy = Top + (int)Math.Round(_rcStreamViewport.Y) + 2;
-                    int sw = Math.Max(30, (int)Math.Round(_rcStreamViewport.Width) - 4);
-                    int sh = Math.Max(30, (int)Math.Round(_rcStreamViewport.Height) - 4);
-                    _dwmOverlay.SyncHardwareStream(Handle, sx, sy, sw, sh, activeSrc, _streamEngine.CropModeIndex);
                 }
                 else
                 {
-                    _dwmOverlay.HideStream();
                 }
             }
             else
             {
-                _dwmOverlay.HideStream();
             }
         }
 
@@ -13312,86 +13241,6 @@ namespace DynamicIslandWin
             }
         }
 
-        private void PaintExpandedStreamPage(Graphics g, RectangleF pill, int alpha, Color acc1, Color acc2, bool hasCustomBg)
-        {
-            float padX = pill.Left + 20f;
-            float rightX = pill.Right - 20f;
-            float innerW = rightX - padX;
-            float topY = pill.Top + 10f;
-
-            Color colWhite = Color.FromArgb(alpha, 252, 252, 255);
-            Color colMuted = Color.FromArgb((int)(alpha * 0.85f), 210, 215, 232);
-            Color barFill = hasCustomBg
-                ? Color.FromArgb((int)(alpha * 0.68f), 10, 12, 18)
-                : Color.FromArgb((int)(alpha * 0.14f), 255, 255, 255);
-            Color barBorder = Color.FromArgb((int)(alpha * 0.18f), 255, 255, 255);
-
-            var activeSrc = _streamEngine.GetActiveSource(Handle);
-
-            // Top Control Strip (Right-Anchored Priority Buttons): [ ● LIVE • Discord / YouTube ▾ ]   [ 16:9 Видео ] [ ↗ Окно ]
-            float rs2 = Math.Max(0.90f, Math.Min(1.28f, _layoutScale));
-            float topBarH = Math.Max(24f, 24f * rs2);
-            float openBtnW = Math.Max(56f, 62f * rs2);
-            float cropBtnW = Math.Max(80f, 88f * rs2);
-            _rcStreamOpenBtn = new RectangleF(rightX - openBtnW, topY, openBtnW, topBarH);
-            _rcStreamCropBtn = new RectangleF(_rcStreamOpenBtn.Left - 6f - cropBtnW, topY, cropBtnW, topBarH);
-            float srcBtnW = Math.Max(84f, _rcStreamCropBtn.Left - 6f - padX);
-            _rcStreamSourceBtn = new RectangleF(padX, topY, srcBtnW, topBarH);
-
-            using (var brBar = new SolidBrush(barFill))
-            using (var penBar = new Pen(barBorder, 1f))
-            {
-                using (GraphicsPath p1 = CreateRoundedRectPath(_rcStreamSourceBtn, 8f))
-                using (GraphicsPath p2 = CreateRoundedRectPath(_rcStreamCropBtn, 8f))
-                using (GraphicsPath p3 = CreateRoundedRectPath(_rcStreamOpenBtn, 8f))
-                {
-                    g.FillPath(brBar, p1); g.DrawPath(penBar, p1);
-                    g.FillPath(brBar, p2); g.DrawPath(penBar, p2);
-                    g.FillPath(brBar, p3); g.DrawPath(penBar, p3);
-                }
-            }
-
-            // Red/Purple LIVE dot inside source button
-            using (var liveBr = new SolidBrush(Color.FromArgb(alpha, 255, 55, 95)))
-                g.FillEllipse(liveBr, _rcStreamSourceBtn.X + 8f, topY + 8f, 8f, 8f);
-
-            string srcTitle = (activeSrc != null)
-                ? (activeSrc.DisplayHeader + "  ▾")
-                : "Нет активного окна (Клик для поиска) ▾";
-            DrawContrastText(g, srcTitle, _fontSmall, colWhite,
-                new RectangleF(_rcStreamSourceBtn.X + 20f, topY, _rcStreamSourceBtn.Width - 24f, 24f), _sfLeft);
-
-            DrawContrastText(g, _streamEngine.CurrentCropLabel, _fontSmall, acc1, _rcStreamCropBtn, _sfCenter);
-            DrawContrastText(g, "↗ Окно", _fontSmall, colMuted, _rcStreamOpenBtn, _sfCenter);
-
-            // Live Video Stream Viewport (fills remaining height of expanded island)
-            float viewY = _rcStreamSourceBtn.Bottom + 5f;
-            float viewH = Math.Max(80f, pill.Bottom - viewY - 10f);
-            _rcStreamViewport = new RectangleF(padX, viewY, innerW, viewH);
-
-            using (GraphicsPath vpPath = CreateRoundedRectPath(_rcStreamViewport, 13f))
-            using (var vpBg = new SolidBrush(Color.FromArgb((int)(alpha * 0.78f), 6, 7, 11)))
-            using (var vpPen = new Pen(Color.FromArgb((int)(alpha * 0.22f), acc1.R, acc1.G, acc1.B), 1.1f))
-            {
-                g.FillPath(vpBg, vpPath);
-                if (activeSrc == null)
-                {
-                    _dwmOverlay.HideStream();
-                    DrawContrastText(g, "Откройте Discord, YouTube или видео в браузере — кликните сверху или ПКМ для выбора окна",
-                        _fontSub, colMuted, _rcStreamViewport, _sfCenter);
-                }
-                g.DrawPath(vpPen, vpPath);
-            }
-
-            // Subtle page indicator pill at bottom-right of viewport ("2/2 • Pinned")
-            var tagRc = new RectangleF(_rcStreamViewport.Right - 96f, _rcStreamViewport.Bottom - 20f, 90f, 16f);
-            using (GraphicsPath tp = CreateRoundedRectPath(tagRc, 6f))
-            using (var tb = new SolidBrush(Color.FromArgb((int)(alpha * 0.62f), 8, 10, 16)))
-            {
-                g.FillPath(tb, tp);
-                DrawContrastText(g, "LIVE 2/2 • Закреп", _fontSmall, Color.FromArgb((int)(alpha * 0.85f), 200, 210, 230), tagRc, _sfCenter);
-            }
-        }
 
         private void PaintExpandedVaultAndWatchdogPage(Graphics g, RectangleF pill, int alpha, Color acc1, Color acc2, bool hasCustomBg)
         {
