@@ -7008,6 +7008,7 @@ namespace DynamicIslandWin
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
             DoubleBuffered = true;
+            KeyPreview = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             BackColor = ColChassis;
             ForeColor = ColTextMain;
@@ -7057,6 +7058,25 @@ namespace DynamicIslandWin
             _stageTimer = new System.Windows.Forms.Timer { Interval = 15 };
             _stageTimer.Tick += OnStageTick;
             _stageTimer.Start();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_inlineBox != null && _inlineBox.Visible) return;
+            int tab = -1;
+            if (e.KeyCode == Keys.D1 || e.KeyCode == Keys.NumPad1) tab = 0;
+            else if (e.KeyCode == Keys.D2 || e.KeyCode == Keys.NumPad2) tab = 1;
+            else if (e.KeyCode == Keys.D3 || e.KeyCode == Keys.NumPad3) tab = 2;
+            else if (e.KeyCode == Keys.D4 || e.KeyCode == Keys.NumPad4) tab = 3;
+            if (tab >= 0 && tab != _activeTab)
+            {
+                CommitInlineInput(true);
+                _activeTab = tab;
+                _scrollY = 0f;
+                Invalidate();
+                e.Handled = true;
+            }
         }
 
         private void RouteFilterQuery(string q)
