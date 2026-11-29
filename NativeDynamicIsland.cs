@@ -1521,50 +1521,167 @@ namespace DynamicIslandWin
             return friendly;
         }
 
-        private List<IAudioSessionManager2> GetAllCaptureSessionManagers()
+        [DllImport("ole32.dll")]
+        private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+        [DllImport("ole32.dll")]
+        private static extern int PropVariantClear(ref PROPVARIANT_RAW pvar);
+
+        private string _lastMicDebugSnapshot = "";
+        private int _lastMicDebugTick = 0;
+
+        private static void WriteMicDebugLog(string snapshot, ref string lastSnap, ref int lastTick)
         {
-            // Enumerate ALL active capture devices (not just the default endpoint)
-            // so apps using non-default mics (e.g., game headsets) are detected correctly.
-            var list = new List<IAudioSessionManager2>();
-            var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int now = Environment.TickCount;
+            if (snapshot == lastSnap && unchecked(now - lastTick) < 15000) return;
+            lastSnap = snapshot;
+            lastTick = now;
             try
             {
-                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                Guid iidSessionMgr2 = new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
-                // 1 = eCapture, 1 = DEVICE_STATE_ACTIVE
-                IntPtr ppDevices = IntPtr.Zero;
-                if (enumerator.EnumAudioEndpoints(1, 1, out ppDevices) == 0 && ppDevices != IntPtr.Zero)
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DynamicIslandWin");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string logPath = Path.Combine(dir, "mic_debug.log");
+                string entry = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + snapshot + Environment.NewLine;
+                var fi = new FileInfo(logPath);
+                if (fi.Exists && fi.Length > 256 * 1024)
+                    File.WriteAllText(logPath, entry, Encoding.UTF8);
+                else
+                    File.AppendAllText(logPath, entry, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static string TryGetDeviceFriendlyName(IMMDevice dev)
+        {
+            if (dev == null) return "UnknownEndpoint";
+            try
+            {
+                IPropertyStore store;
+                if (dev.OpenPropertyStore(0 /* STGM_READ */, out store) == 0 && store != null)
                 {
-                    var collection = System.Runtime.InteropServices.Marshal.GetObjectForIUnknown(ppDevices) as IMMDeviceCollection;
-                    if (collection != null)
+                    var pkey = new PROPERTYKEY
                     {
-                        uint cnt = 0;
-                        collection.GetCount(out cnt);
-                        for (uint i = 0; i < cnt; i++)
+                        fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
+                        pid = 14 // PKEY_Device_FriendlyName
+                    };
+                    PROPVARIANT_RAW pv;
+                    if (store.GetValue(ref pkey, out pv) == 0)
+                    {
+                        try
                         {
-                            IMMDevice dev;
-                            if (collection.Item(i, out dev) != 0 || dev == null) continue;
-                            // De-duplicate by device ID
-                            IntPtr pId = IntPtr.Zero;
-                            string devId = "";
-                            try
-                            {
-                                if (dev.GetId(out pId) == 0 && pId != IntPtr.Zero)
-                                {
-                                    devId = System.Runtime.InteropServices.Marshal.PtrToStringUni(pId);
-                                    System.Runtime.InteropServices.Marshal.FreeCoTaskMem(pId);
-                                }
-                            }
-                            catch { }
-                            if (!string.IsNullOrEmpty(devId) && !seen.Add(devId)) continue;
-                            object oMgr;
-                            if (dev.Activate(ref iidSessionMgr2, 23, IntPtr.Zero, out oMgr) == 0 && oMgr is IAudioSessionManager2)
-                                list.Add((IAudioSessionManager2)oMgr);
+                            if (pv.vt == 31 && pv.p != IntPtr.Zero) // VT_LPWSTR
+                                return Marshal.PtrToStringUni(pv.p) ?? "Endpoint";
+                        }
+                        finally
+                        {
+                            try { PropVariantClear(ref pv); } catch { }
                         }
                     }
                 }
             }
             catch { }
+            return "CaptureEndpoint";
+        }
+
+        private static bool IsProcessAliveOrProtected(uint pid)
+        {
+            if (pid == 0) return false;
+            IntPtr h = NativeWin32.OpenProcessLimited(pid);
+            if (h != IntPtr.Zero)
+            {
+                uint code;
+                bool ok = NativeWin32.GetExitCodeProcess(h, out code);
+                NativeWin32.CloseHandleNative(h);
+                return !ok || code == 259; // STILL_ACTIVE = 259
+            }
+            int err = Marshal.GetLastWin32Error();
+            return err == 5; // ERROR_ACCESS_DENIED -> elevated/anti-cheat process IS alive!
+        }
+
+        private static string ExtractSessionFallbackName(IAudioSessionControl2 ctrl2, uint pid)
+        {
+            if (ctrl2 != null)
+            {
+                try
+                {
+                    string disp;
+                    if (ctrl2.GetDisplayName(out disp) == 0 && !string.IsNullOrWhiteSpace(disp) && !disp.StartsWith("@", StringComparison.Ordinal))
+                        return disp.Trim();
+                }
+                catch { }
+                try
+                {
+                    string sid;
+                    if (ctrl2.GetSessionIdentifier(out sid) == 0 && !string.IsNullOrWhiteSpace(sid))
+                    {
+                        int exeIdx = sid.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                        if (exeIdx > 0)
+                        {
+                            int slash = sid.LastIndexOf('\\', exeIdx);
+                            if (slash >= 0 && exeIdx > slash + 1)
+                                return sid.Substring(slash + 1, exeIdx - slash - 1);
+                        }
+                    }
+                }
+                catch { }
+            }
+            return "PID_" + pid;
+        }
+
+        private List<KeyValuePair<string, IAudioSessionManager2>> GetAllCaptureSessionManagers()
+        {
+            try { CoInitializeEx(IntPtr.Zero, 0); } catch { }
+            var list = new List<KeyValuePair<string, IAudioSessionManager2>>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                Guid iidSessionMgr2 = typeof(IAudioSessionManager2).GUID;
+
+                IMMDeviceCollection collection;
+                int hrEnum = enumerator.EnumAudioEndpoints(1 /* eCapture */, 1 /* DEVICE_STATE_ACTIVE */, out collection);
+                if (hrEnum == 0 && collection != null)
+                {
+                    uint cnt = 0;
+                    collection.GetCount(out cnt);
+                    for (uint i = 0; i < cnt; i++)
+                    {
+                        IMMDevice dev;
+                        if (collection.Item(i, out dev) != 0 || dev == null) continue;
+                        string devId = "";
+                        try { dev.GetId(out devId); } catch { devId = ""; }
+                        if (!string.IsNullOrEmpty(devId) && !seen.Add(devId)) continue;
+
+                        string friendly = TryGetDeviceFriendlyName(dev);
+                        object oMgr;
+                        int hrAct = dev.Activate(ref iidSessionMgr2, 23 /* CLSCTX_ALL */, IntPtr.Zero, out oMgr);
+                        var mgr = oMgr as IAudioSessionManager2;
+                        if (hrAct == 0 && mgr != null)
+                            list.Add(new KeyValuePair<string, IAudioSessionManager2>(friendly, mgr));
+                    }
+                }
+
+                // Fallback: also probe default eCapture roles (eConsole=0, eMultimedia=1, eCommunications=2) if unseen
+                int[] roles = new int[] { 0, 2, 1 };
+                for (int r = 0; r < roles.Length; r++)
+                {
+                    IMMDevice defDev;
+                    if (enumerator.GetDefaultAudioEndpoint(1, roles[r], out defDev) == 0 && defDev != null)
+                    {
+                        string devId = "";
+                        try { defDev.GetId(out devId); } catch { devId = ""; }
+                        if (!string.IsNullOrEmpty(devId) && !seen.Add(devId)) continue;
+                        string friendly = TryGetDeviceFriendlyName(defDev);
+                        object oMgr;
+                        if (defDev.Activate(ref iidSessionMgr2, 23, IntPtr.Zero, out oMgr) == 0 && oMgr is IAudioSessionManager2)
+                            list.Add(new KeyValuePair<string, IAudioSessionManager2>(friendly + " [Role" + roles[r] + "]", (IAudioSessionManager2)oMgr));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteMicDebugLog("ENUM_ERROR: " + ex.GetType().Name + ": " + ex.Message, ref _lastMicDebugSnapshot, ref _lastMicDebugTick);
+            }
             return list;
         }
 
@@ -1575,14 +1692,25 @@ namespace DynamicIslandWin
             uint selfPid = (uint)Process.GetCurrentProcess().Id;
 
             var mgrs = GetAllCaptureSessionManagers();
+            var dbg = new StringBuilder();
+            dbg.Append("eCaptureDevices=").Append(mgrs.Count);
+
             for (int m = 0; m < mgrs.Count; m++)
             {
+                string devName = mgrs[m].Key;
+                IAudioSessionManager2 mgr = mgrs[m].Value;
                 try
                 {
                     IAudioSessionEnumerator sesEnum;
-                    if (mgrs[m].GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
+                    int hrEnum = mgr.GetSessionEnumerator(out sesEnum);
+                    if (hrEnum != 0 || sesEnum == null)
+                    {
+                        dbg.Append(" | [").Append(devName).Append(": enumHr=0x").Append(hrEnum.ToString("X8")).Append("]");
+                        continue;
+                    }
                     int count;
                     if (sesEnum.GetCount(out count) != 0) continue;
+                    dbg.Append(" | [").Append(devName).Append(": sessions=").Append(count);
 
                     for (int i = 0; i < count; i++)
                     {
@@ -1590,22 +1718,30 @@ namespace DynamicIslandWin
                         if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
                         var ctrl2 = raw as IAudioSessionControl2;
                         if (ctrl2 == null) continue;
-                        if (ctrl2.IsSystemSoundsSession() == 0) continue;
+                        int hrSys = ctrl2.IsSystemSoundsSession();
+                        if (hrSys == 0) continue; // S_OK (0) == System Sounds Session -> skip
 
                         int state;
-                        if (ctrl2.GetState(out state) != 0) continue; // Accept Active (1) and Inactive (0) sessions
-                        if (state == 2) continue; // Skip Expired sessions
+                        if (ctrl2.GetState(out state) != 0) continue;
+                        if (state == 2) continue; // Skip AudioSessionStateExpired (2)
 
                         uint pid;
                         ctrl2.GetProcessId(out pid);
                         if (pid == 0 || pid == selfPid) continue;
 
+                        // For inactive (0) sessions, skip if process already exited so dead apps don't linger
+                        if (state == 0 && !IsProcessAliveOrProtected(pid)) continue;
+
                         string procName;
                         string exePath = SystemSensors.TryQueryProcessPathFast(pid, out procName);
                         if (string.IsNullOrWhiteSpace(procName))
                         {
-                            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = "App_" + pid; }
+                            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = ""; }
                         }
+                        string sesFallback = ExtractSessionFallbackName(ctrl2, pid);
+                        if (string.IsNullOrWhiteSpace(procName))
+                            procName = sesFallback;
+
                         string procKey = procName.Trim().ToLowerInvariant();
                         if (procKey == "audiodg" || procKey == "svchost") continue;
 
@@ -1632,17 +1768,26 @@ namespace DynamicIslandWin
                             catch { supportsMute = false; }
                         }
 
+                        dbg.AppendFormat(" {{pid={0},st={1},app={2},mute={3}}}", pid, state, procName, sesMuted ? 1 : 0);
+
+                        bool isActNow = (state == 1);
                         MicCaptureAppItem item;
                         if (!grouped.TryGetValue(procKey, out item))
                         {
+                            string disp = ResolveFriendlyMicAppName(pid, procName, exePath);
+                            if ((disp == procName || disp.StartsWith("PID_", StringComparison.Ordinal)) &&
+                                !string.IsNullOrEmpty(sesFallback) && !sesFallback.StartsWith("PID_", StringComparison.Ordinal))
+                            {
+                                disp = sesFallback;
+                            }
                             item = new MicCaptureAppItem
                             {
                                 ProcessId = pid,
                                 ProcessKey = procKey,
                                 ProcessName = procName,
-                                DisplayName = ResolveFriendlyMicAppName(pid, procName, exePath),
+                                DisplayName = disp,
                                 ExecutablePath = exePath ?? "",
-                                IsCapturingNow = true,
+                                IsCapturingNow = isActNow,
                                 IsMuted = sesMuted,
                                 SupportsMute = supportsMute,
                                 SessionCount = 1
@@ -1652,47 +1797,66 @@ namespace DynamicIslandWin
                         else
                         {
                             item.SessionCount++;
+                            if (isActNow) item.IsCapturingNow = true;
                             if (string.IsNullOrEmpty(item.ExecutablePath) && !string.IsNullOrEmpty(exePath))
                                 item.ExecutablePath = exePath;
                             if (supportsMute) item.SupportsMute = true;
-                            // Group is considered muted only when all its active capture streams are muted
                             item.IsMuted = item.IsMuted && sesMuted;
                         }
                     }
+                    dbg.Append("]");
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    dbg.Append(" ERR:").Append(ex.Message).Append("]");
+                }
             }
 
             var resultList = new List<MicCaptureAppItem>(grouped.Values);
-            resultList.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase));
+            resultList.Sort((a, b) =>
+            {
+                if (a.IsCapturingNow != b.IsCapturingNow) return a.IsCapturingNow ? -1 : 1;
+                return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+            });
 
-            int activeCnt = resultList.Count;
+            int totalSessionsApps = resultList.Count;
+            int activelyCapturingCnt = 0;
             int mutedCnt = 0;
             string primaryApp = "";
             for (int i = 0; i < resultList.Count; i++)
             {
-                if (string.IsNullOrEmpty(primaryApp)) primaryApp = resultList[i].DisplayName;
+                if (resultList[i].IsCapturingNow)
+                {
+                    activelyCapturingCnt++;
+                    if (string.IsNullOrEmpty(primaryApp)) primaryApp = resultList[i].DisplayName;
+                }
                 if (resultList[i].IsMuted) mutedCnt++;
             }
+            if (string.IsNullOrEmpty(primaryApp) && resultList.Count > 0)
+                primaryApp = resultList[0].DisplayName;
 
             MicCaptureSummaryState summary;
-            if (activeCnt == 0) summary = MicCaptureSummaryState.Idle;
-            else if (mutedCnt == 0) summary = MicCaptureSummaryState.ActiveUnmuted;
-            else if (mutedCnt < activeCnt) summary = MicCaptureSummaryState.PartiallyMuted;
-            else summary = MicCaptureSummaryState.AllMuted;
+            if (totalSessionsApps == 0) summary = MicCaptureSummaryState.Idle;
+            else if (mutedCnt >= totalSessionsApps) summary = MicCaptureSummaryState.AllMuted;
+            else if (mutedCnt > 0) summary = MicCaptureSummaryState.PartiallyMuted;
+            else if (activelyCapturingCnt > 0) summary = MicCaptureSummaryState.ActiveUnmuted;
+            else summary = MicCaptureSummaryState.Idle;
 
             lock (_micLock)
             {
                 _cachedMicApps = resultList;
             }
 
-            ActiveMicAppCount = activeCnt;
+            ActiveMicAppCount = totalSessionsApps;
             MutedMicAppCount = mutedCnt;
             MicSummaryState = summary;
-            IsMicActive = activeCnt > 0;
+            IsMicActive = activelyCapturingCnt > 0 || mutedCnt > 0;
             IsMicPartiallyMuted = (summary == MicCaptureSummaryState.PartiallyMuted);
             IsMicMuted = (summary == MicCaptureSummaryState.AllMuted);
             ActiveMicAppName = primaryApp;
+
+            dbg.AppendFormat(" => apps={0}, activeNow={1}, muted={2}", totalSessionsApps, activelyCapturingCnt, mutedCnt);
+            WriteMicDebugLog(dbg.ToString(), ref _lastMicDebugSnapshot, ref _lastMicDebugTick);
         }
 
         public List<MicCaptureAppItem> GetActiveMicCaptureApps(bool refreshNow = true)
