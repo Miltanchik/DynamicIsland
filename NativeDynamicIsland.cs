@@ -12761,11 +12761,16 @@ namespace DynamicIslandWin
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button == MouseButtons.Left) { _isMousePressed = true; if (_mode == IslandMode.Expanded) RenderLayeredFrame(); }
+            bool pressStateChanged = false;
+            if (e.Button == MouseButtons.Left && !_isMousePressed) { _isMousePressed = true; pressStateChanged = true; }
             PointF pt = new PointF(e.X, e.Y);
             RectangleF pill = CurrentPillRect();
             RectangleF hitPill = RectangleF.Inflate(pill, _lctrlHeld ? 12f : 2f, _lctrlHeld ? 12f : 2f);
-            if (!hitPill.Contains(pt)) return;
+            if (!hitPill.Contains(pt))
+            {
+                if (pressStateChanged && _mode == IslandMode.Expanded) RenderLayeredFrame();
+                return;
+            }
 
             if (_lctrlHeld && _config.enable_lctrl_resize)
             {
@@ -12858,13 +12863,23 @@ namespace DynamicIslandWin
                     }
                     if (_rcVaultDeleteSelectedBtn.Contains(pt) && _screenshotVault.SelectedCount > 0)
                     {
-                        _screenshotVault.DeleteSelected();
+                        ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            try { _screenshotVault.DeleteSelected(); } catch { }
+                            _bgStateDirty = true;
+                            WakeRenderLoop();
+                        });
                         RenderLayeredFrame();
                         return;
                     }
                     if (_rcVaultClearAllBtn.Contains(pt) && _screenshotVault.Count > 0)
                     {
-                        _screenshotVault.CleanVaultDirectory();
+                        ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            try { _screenshotVault.CleanVaultDirectory(); } catch { }
+                            _bgStateDirty = true;
+                            WakeRenderLoop();
+                        });
                         RenderLayeredFrame();
                         return;
                     }
@@ -12951,7 +12966,7 @@ namespace DynamicIslandWin
                         HandleInactiveMediaButtonOrPrompt("prev", PointToScreen(new Point((int)_rcPrevBtn.X, (int)_rcPrevBtn.Bottom + 6)), false);
                         return;
                     }
-                    MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "prev");
+                    ExecuteSkipButtonAction("prev");
                     return;
                 }
                 if (_rcPlayBtn.Contains(pt))
@@ -12966,7 +12981,7 @@ namespace DynamicIslandWin
                         HandleInactiveMediaButtonOrPrompt("next", PointToScreen(new Point((int)_rcNextBtn.X - 80, (int)_rcNextBtn.Bottom + 6)), false);
                         return;
                     }
-                    MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "next");
+                    ExecuteSkipButtonAction("next");
                     return;
                 }
 
@@ -13058,9 +13073,13 @@ namespace DynamicIslandWin
                 {
                     foreach (var kv in _vaultThumbRects)
                     {
-                        if (kv.Key.Contains(pt) && kv.Value != null && File.Exists(kv.Value.FilePath))
+                        if (kv.Key.Contains(pt) && kv.Value != null)
                         {
-                            try { Process.Start(new ProcessStartInfo(kv.Value.FilePath) { UseShellExecute = true }); } catch { }
+                            string openPath = kv.Value.FilePath;
+                            ThreadPool.QueueUserWorkItem(_ =>
+                            {
+                                try { if (File.Exists(openPath)) { using (Process.Start(new ProcessStartInfo(openPath) { UseShellExecute = true })) { } } } catch { }
+                            });
                             return;
                         }
                     }
