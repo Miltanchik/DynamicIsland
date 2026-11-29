@@ -1960,17 +1960,90 @@ namespace DynamicIslandWin
             "yandex", "arc", "zen", "waterfox", "thorium", "librewolf", "floorp", "whale"
         };
 
-        private static T WaitWinRt<T>(IAsyncOperation<T> op, int timeoutMs = 550)
+        public static event Action OnSmtcSessionOrMediaChanged;
+        public static event Action OnAsyncCoverArtReady;
+
+        private static readonly object _smtcLock = new object();
+        private static GlobalSystemMediaTransportControlsSessionManager _cachedMgr = null;
+        private static bool _mgrEventsWired = false;
+        private static int _lastSessionListRebuildTick = 0;
+        private static volatile bool _sessionsListDirty = true;
+
+        private sealed class CachedSmtcSession
+        {
+            public GlobalSystemMediaTransportControlsSession Session;
+            public string AppId;
+            public string Title = "";
+            public string Artist = "";
+            public bool SmtcTypeVideo = false;
+            public bool SmtcTypeMusic = false;
+            public IRandomAccessStreamReference ThumbnailRef = null;
+            public volatile bool PropsDirty = true;
+            public int LastPropsFetchTick = 0;
+            public bool EventsWired = false;
+        }
+
+        private static readonly Dictionary<string, CachedSmtcSession> _sessionCache = new Dictionary<string, CachedSmtcSession>(StringComparer.OrdinalIgnoreCase);
+
+        private sealed class TransportCmdItem
+        {
+            public object NativeSession;
+            public string Command;
+            public bool WasPlayingBeforeClick;
+            public double DurationSec;
+            public double SeekRatio;
+            public Action OnAfter;
+        }
+
+        private static readonly object _transportQueueLock = new object();
+        private static readonly Queue<TransportCmdItem> _transportQueue = new Queue<TransportCmdItem>();
+        private static readonly AutoResetEvent _transportWake = new AutoResetEvent(false);
+        private static Thread _transportThread = null;
+        private static int _coverLoadGen = 0;
+
+        private sealed class CachedPlayerHwndEntry
+        {
+            public IntPtr TopHwnd;
+            public IntPtr RenderHwnd;
+            public string Title;
+            public int CachedTick;
+        }
+        private static readonly object _hwndCacheLock = new object();
+        private static readonly Dictionary<string, CachedPlayerHwndEntry> _playerHwndCache = new Dictionary<string, CachedPlayerHwndEntry>(StringComparer.OrdinalIgnoreCase);
+
+        internal static void DisposeProcessArray(Process[] procs)
+        {
+            if (procs == null) return;
+            for (int i = 0; i < procs.Length; i++)
+            {
+                if (procs[i] != null) { try { procs[i].Dispose(); } catch { } }
+            }
+        }
+
+        private static void RaiseSmtcChanged()
+        {
+            Action ev = OnSmtcSessionOrMediaChanged;
+            if (ev != null) { try { ev(); } catch { } }
+        }
+
+        private static T WaitWinRt<T>(IAsyncOperation<T> op, int timeoutMs = 450)
         {
             if (op == null) return default(T);
             try
             {
                 IAsyncInfo info = (IAsyncInfo)op;
-                int waited = 0;
-                while (info.Status == AsyncStatus.Started && waited < timeoutMs)
+                if (info.Status == AsyncStatus.Completed)
+                    return op.GetResults();
+
+                using (var mres = new ManualResetEventSlim(false))
                 {
-                    Thread.Sleep(4);
-                    waited += 4;
+                    op.Completed = (asyncOp, status) =>
+                    {
+                        try { mres.Set(); } catch { }
+                    };
+                    if (info.Status != AsyncStatus.Started)
+                        mres.Set();
+                    mres.Wait(timeoutMs);
                 }
                 if (info.Status == AsyncStatus.Completed)
                     return op.GetResults();
@@ -2017,14 +2090,65 @@ namespace DynamicIslandWin
             return clean;
         }
 
+        private static GlobalSystemMediaTransportControlsSessionManager EnsureSmtcManager()
+        {
+            if (_cachedMgr != null) return _cachedMgr;
+            lock (_smtcLock)
+            {
+                if (_cachedMgr != null) return _cachedMgr;
+                var mgr = WaitWinRt(GlobalSystemMediaTransportControlsSessionManager.RequestAsync(), 500);
+                if (mgr != null)
+                {
+                    _cachedMgr = mgr;
+                    if (!_mgrEventsWired)
+                    {
+                        _mgrEventsWired = true;
+                        try
+                        {
+                            mgr.SessionsChanged += (s, e) => { _sessionsListDirty = true; RaiseSmtcChanged(); };
+                            mgr.CurrentSessionChanged += (s, e) => { _sessionsListDirty = true; RaiseSmtcChanged(); };
+                        }
+                        catch { }
+                    }
+                }
+                return _cachedMgr;
+            }
+        }
+
+        private static void WireSessionEventsOnce(CachedSmtcSession entry)
+        {
+            if (entry == null || entry.EventsWired || entry.Session == null) return;
+            entry.EventsWired = true;
+            try
+            {
+                entry.Session.MediaPropertiesChanged += (s, e) =>
+                {
+                    entry.PropsDirty = true;
+                    RaiseSmtcChanged();
+                };
+                entry.Session.PlaybackInfoChanged += (s, e) =>
+                {
+                    RaiseSmtcChanged();
+                };
+                entry.Session.TimelinePropertiesChanged += (s, e) =>
+                {
+                    // Timeline updates locally via GetLivePositionSec(); only wake on jumps/seeks
+                    RaiseSmtcChanged();
+                };
+            }
+            catch { }
+        }
+
         public static List<MediaSessionSnapshot> QueryAllPlayers(bool preferDedicatedPlayers, out MediaSessionSnapshot activeSession, out int activeIndex)
         {
             var list = new List<MediaSessionSnapshot>();
             bool foundSmtcVideoPlaying = false;
             bool foundBrowserSmtcPlaying = false;
+            int nowTick = Environment.TickCount;
+
             try
             {
-                var mgr = WaitWinRt(GlobalSystemMediaTransportControlsSessionManager.RequestAsync(), 550);
+                var mgr = EnsureSmtcManager();
                 if (mgr != null)
                 {
                     var allRawSessions = new List<GlobalSystemMediaTransportControlsSession>();
@@ -2035,120 +2159,171 @@ namespace DynamicIslandWin
                         foreach (var s in sessions)
                         {
                             if (s == null) continue;
-                            allRawSessions.Add(s);
-                            seenAppIds.Add(s.SourceAppUserModelId ?? "");
+                            string aid = s.SourceAppUserModelId ?? "";
+                            if (seenAppIds.Add(aid))
+                                allRawSessions.Add(s);
                         }
                     }
                     try
                     {
                         var curSes = mgr.GetCurrentSession();
-                        if (curSes != null && !seenAppIds.Contains(curSes.SourceAppUserModelId ?? ""))
+                        if (curSes != null && seenAppIds.Add(curSes.SourceAppUserModelId ?? ""))
                             allRawSessions.Add(curSes);
                     }
                     catch { }
 
-                    if (allRawSessions.Count > 0)
+                    _sessionsListDirty = false;
+                    _lastSessionListRebuildTick = nowTick;
+
+                    // Prune closed sessions from cache
+                    lock (_smtcLock)
                     {
-                        foreach (var s in allRawSessions)
+                        if (_sessionCache.Count > seenAppIds.Count + 2)
                         {
-                            if (s == null) continue;
-                            string appId = s.SourceAppUserModelId ?? "SystemPlayer";
-                            var pb = s.GetPlaybackInfo();
-                            bool isPlaying = pb != null && pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                            var deadKeys = new List<string>();
+                            foreach (var kv in _sessionCache)
+                                if (!seenAppIds.Contains(kv.Key)) deadKeys.Add(kv.Key);
+                            for (int d = 0; d < deadKeys.Count; d++) _sessionCache.Remove(deadKeys[d]);
+                        }
+                    }
 
-                            var props = WaitWinRt(s.TryGetMediaPropertiesAsync(), 450);
-                            string title = (props != null && !string.IsNullOrWhiteSpace(props.Title)) ? props.Title.Trim() : "";
-                            string artist = (props != null && !string.IsNullOrWhiteSpace(props.Artist)) ? props.Artist.Trim() : "";
+                    for (int sIdx = 0; sIdx < allRawSessions.Count; sIdx++)
+                    {
+                        var s = allRawSessions[sIdx];
+                        if (s == null) continue;
+                        string appId = s.SourceAppUserModelId ?? "SystemPlayer";
 
-                            if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(artist))
+                        CachedSmtcSession entry;
+                        lock (_smtcLock)
+                        {
+                            if (!_sessionCache.TryGetValue(appId, out entry) || !ReferenceEquals(entry.Session, s))
                             {
-                                title = FormatFriendlyAppName(appId);
-                                artist = isPlaying ? "Воспроизведение" : "На паузе";
+                                entry = new CachedSmtcSession { Session = s, AppId = appId, PropsDirty = true };
+                                _sessionCache[appId] = entry;
+                                WireSessionEventsOnce(entry);
                             }
-                            else if (string.IsNullOrEmpty(artist))
-                            {
-                                artist = FormatFriendlyAppName(appId);
-                            }
+                        }
 
-                            double posSec = 0.0, durSec = 0.0;
-                            try
+                        var pb = s.GetPlaybackInfo();
+                        bool isPlaying = pb != null && pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+
+                        // Fetch cross-process MediaProperties ONLY when event flagged dirty, empty title, or rare 8s reconciliation
+                        bool needPropsFetch = entry.PropsDirty ||
+                                              string.IsNullOrEmpty(entry.Title) ||
+                                              (isPlaying && unchecked(nowTick - entry.LastPropsFetchTick) >= 8000);
+                        if (needPropsFetch)
+                        {
+                            entry.PropsDirty = false;
+                            entry.LastPropsFetchTick = nowTick;
+                            var props = WaitWinRt(s.TryGetMediaPropertiesAsync(), 320);
+                            if (props != null)
                             {
-                                var tl = s.GetTimelineProperties();
-                                if (tl != null)
+                                entry.Title = !string.IsNullOrWhiteSpace(props.Title) ? props.Title.Trim() : "";
+                                entry.Artist = !string.IsNullOrWhiteSpace(props.Artist) ? props.Artist.Trim() : "";
+                                entry.ThumbnailRef = props.Thumbnail;
+                                entry.SmtcTypeVideo = false;
+                                entry.SmtcTypeMusic = false;
+                                try
                                 {
-                                    posSec = Math.Max(0.0, tl.Position.TotalSeconds);
-                                    durSec = Math.Max(0.0, tl.EndTime.TotalSeconds);
-                                    if (isPlaying && durSec > 0 && tl.LastUpdatedTime.Year > 2000)
+                                    if (props.PlaybackType.HasValue)
                                     {
-                                        double elapsedSinceUpdate = (DateTimeOffset.UtcNow - tl.LastUpdatedTime).TotalSeconds;
-                                        if (elapsedSinceUpdate > 0.0 && elapsedSinceUpdate <= durSec + 10.0)
-                                            posSec = Math.Min(durSec, posSec + elapsedSinceUpdate);
+                                        if (props.PlaybackType.Value == MediaPlaybackType.Video) entry.SmtcTypeVideo = true;
+                                        else if (props.PlaybackType.Value == MediaPlaybackType.Music) entry.SmtcTypeMusic = true;
                                     }
                                 }
+                                catch { }
                             }
-                            catch { }
-
-                            bool isPureMusic = IsPureMusicOnlyApp(appId);
-                            bool isDedVideo = IsDedicatedVideoApp(appId);
-                            bool smtcTypeVideo = false;
-                            bool smtcTypeMusic = false;
-                            try
-                            {
-                                if (pb != null && pb.PlaybackType.HasValue)
-                                {
-                                    if (pb.PlaybackType.Value == MediaPlaybackType.Video) smtcTypeVideo = true;
-                                    else if (pb.PlaybackType.Value == MediaPlaybackType.Music) smtcTypeMusic = true;
-                                }
-                                if (props != null && props.PlaybackType.HasValue)
-                                {
-                                    if (props.PlaybackType.Value == MediaPlaybackType.Video) smtcTypeVideo = true;
-                                    else if (props.PlaybackType.Value == MediaPlaybackType.Music) smtcTypeMusic = true;
-                                }
-                            }
-                            catch { }
-
-                            string appLower = appId.ToLowerInvariant();
-                            bool isBrowserSession = false;
-                            foreach (string bkw in BrowserKeywords)
-                                if (appLower.Contains(bkw)) { isBrowserSession = true; break; }
-
-                            bool titleLooksVideoExt = false;
-                            if (!smtcTypeMusic && !isPureMusic && !string.IsNullOrEmpty(title))
-                            {
-                                string tlLow = title.ToLowerInvariant();
-                                if (tlLow.EndsWith(".mp4") || tlLow.EndsWith(".mkv") || tlLow.EndsWith(".avi") ||
-                                    tlLow.EndsWith(".webm") || tlLow.EndsWith(".mov") || tlLow.EndsWith(".wmv") || tlLow.EndsWith(".m4v"))
-                                    titleLooksVideoExt = true;
-                            }
-
-                            bool isVideoSession = !isPureMusic && (smtcTypeVideo || isDedVideo || titleLooksVideoExt);
-                            if (isPlaying && isVideoSession)
-                                foundSmtcVideoPlaying = true;
-                            if (isPlaying && isBrowserSession && !smtcTypeMusic)
-                                foundBrowserSmtcPlaying = true;
-
-                            var snap = new MediaSessionSnapshot
-                            {
-                                AppId = appId,
-                                DisplayAppName = FormatFriendlyAppName(appId),
-                                Title = title,
-                                Artist = artist,
-                                IsPlaying = isPlaying,
-                                IsDedicatedPlayer = IsDedicatedMusicApp(appId),
-                                IsVideoPlayback = isVideoSession,
-                                PositionSec = posSec,
-                                DurationSec = durSec,
-                                SampledAtUtc = DateTime.UtcNow,
-                                NativeSession = s
-                            };
-                            if (_exePathCache.ContainsKey(appId))
-                                snap.ExecutablePath = _exePathCache[appId];
-                            list.Add(snap);
                         }
+
+                        string title = entry.Title;
+                        string artist = entry.Artist;
+                        if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(artist))
+                        {
+                            title = FormatFriendlyAppName(appId);
+                            artist = isPlaying ? "Воспроизведение" : "На паузе";
+                        }
+                        else if (string.IsNullOrEmpty(artist))
+                        {
+                            artist = FormatFriendlyAppName(appId);
+                        }
+
+                        double posSec = 0.0, durSec = 0.0;
+                        try
+                        {
+                            var tl = s.GetTimelineProperties();
+                            if (tl != null)
+                            {
+                                posSec = Math.Max(0.0, tl.Position.TotalSeconds);
+                                durSec = Math.Max(0.0, tl.EndTime.TotalSeconds);
+                                if (isPlaying && durSec > 0 && tl.LastUpdatedTime.Year > 2000)
+                                {
+                                    double elapsedSinceUpdate = (DateTimeOffset.UtcNow - tl.LastUpdatedTime).TotalSeconds;
+                                    if (elapsedSinceUpdate > 0.0 && elapsedSinceUpdate <= durSec + 10.0)
+                                        posSec = Math.Min(durSec, posSec + elapsedSinceUpdate);
+                                }
+                            }
+                        }
+                        catch { }
+
+                        bool isPureMusic = IsPureMusicOnlyApp(appId);
+                        bool isDedVideo = IsDedicatedVideoApp(appId);
+                        bool smtcTypeVideo = entry.SmtcTypeVideo;
+                        bool smtcTypeMusic = entry.SmtcTypeMusic;
+                        try
+                        {
+                            if (pb != null && pb.PlaybackType.HasValue)
+                            {
+                                if (pb.PlaybackType.Value == MediaPlaybackType.Video) smtcTypeVideo = true;
+                                else if (pb.PlaybackType.Value == MediaPlaybackType.Music) smtcTypeMusic = true;
+                            }
+                        }
+                        catch { }
+
+                        string appLower = appId.ToLowerInvariant();
+                        bool isBrowserSession = false;
+                        for (int b = 0; b < BrowserKeywords.Length; b++)
+                            if (appLower.Contains(BrowserKeywords[b])) { isBrowserSession = true; break; }
+
+                        bool titleLooksVideoExt = false;
+                        if (!smtcTypeMusic && !isPureMusic && !string.IsNullOrEmpty(title))
+                        {
+                            string tlLow = title.ToLowerInvariant();
+                            if (tlLow.EndsWith(".mp4") || tlLow.EndsWith(".mkv") || tlLow.EndsWith(".avi") ||
+                                tlLow.EndsWith(".webm") || tlLow.EndsWith(".mov") || tlLow.EndsWith(".wmv") || tlLow.EndsWith(".m4v"))
+                                titleLooksVideoExt = true;
+                        }
+
+                        bool isVideoSession = !isPureMusic && (smtcTypeVideo || isDedVideo || titleLooksVideoExt);
+                        if (isPlaying && isVideoSession)
+                            foundSmtcVideoPlaying = true;
+                        if (isPlaying && isBrowserSession && !smtcTypeMusic)
+                            foundBrowserSmtcPlaying = true;
+
+                        var snap = new MediaSessionSnapshot
+                        {
+                            AppId = appId,
+                            DisplayAppName = FormatFriendlyAppName(appId),
+                            Title = title,
+                            Artist = artist,
+                            IsPlaying = isPlaying,
+                            IsDedicatedPlayer = IsDedicatedMusicApp(appId),
+                            IsVideoPlayback = isVideoSession,
+                            PositionSec = posSec,
+                            DurationSec = durSec,
+                            SampledAtUtc = DateTime.UtcNow,
+                            NativeSession = s
+                        };
+                        string cachedExe;
+                        if (_exePathCache.TryGetValue(appId, out cachedExe))
+                            snap.ExecutablePath = cachedExe;
+                        list.Add(snap);
                     }
                 }
             }
-            catch { }
+            catch
+            {
+                lock (_smtcLock) { _cachedMgr = null; _mgrEventsWired = false; }
+            }
 
             SmtcVideoPlayingNow = foundSmtcVideoPlaying;
             SmtcBrowserPlayingNow = foundBrowserSmtcPlaying;
@@ -2184,7 +2359,7 @@ namespace DynamicIslandWin
             activeIndex = bestIdx;
             activeSession = list[bestIdx];
 
-            LoadCoverArtIfNeeded(activeSession);
+            AttachOrQueueCoverArtAsync(activeSession);
             return list;
         }
 
@@ -2200,120 +2375,265 @@ namespace DynamicIslandWin
             _manualSelectedAppId = appId ?? "";
         }
 
-        private static void LoadCoverArtIfNeeded(MediaSessionSnapshot snap)
+        private static void AttachOrQueueCoverArtAsync(MediaSessionSnapshot snap)
         {
             if (snap == null || snap.NativeSession == null) return;
             string key = snap.AppId + "::" + snap.Title + "::" + snap.Artist;
             lock (_coverLock)
             {
-                if (string.Equals(key, _cachedCoverKey, StringComparison.Ordinal) && _cachedCoverBmp != null)
+                if (string.Equals(key, _cachedCoverKey, StringComparison.Ordinal))
                 {
-                    snap.CoverBitmap = _cachedCoverBmp;
-                    snap.CoverColor1 = _cachedCovC1;
-                    snap.CoverColor2 = _cachedCovC2;
-                    snap.HasCoverColors = true;
+                    if (_cachedCoverBmp != null)
+                    {
+                        snap.CoverBitmap = _cachedCoverBmp;
+                        snap.CoverColor1 = _cachedCovC1;
+                        snap.CoverColor2 = _cachedCovC2;
+                        snap.HasCoverColors = true;
+                    }
                     return;
                 }
+                // Keep previous cover briefly during 160ms debounce if desired, or clear
             }
-            try
+
+            IRandomAccessStreamReference thumbRef = null;
+            lock (_smtcLock)
             {
-                var props = WaitWinRt(((GlobalSystemMediaTransportControlsSession)snap.NativeSession).TryGetMediaPropertiesAsync(), 550);
-                if (props != null && props.Thumbnail != null)
+                CachedSmtcSession entry;
+                if (_sessionCache.TryGetValue(snap.AppId, out entry))
+                    thumbRef = entry.ThumbnailRef;
+            }
+
+            int myGen = Interlocked.Increment(ref _coverLoadGen);
+            var capturedSes = (GlobalSystemMediaTransportControlsSession)snap.NativeSession;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                // 160ms debounce: if user rapidly clicks Skip 5x, intermediate covers are cancelled before touching I/O or GDI+!
+                Thread.Sleep(160);
+                if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+
+                try
                 {
-                    var stream = WaitWinRt(props.Thumbnail.OpenReadAsync(), 550);
-                    if (stream != null && stream.Size > 0 && stream.Size < 8000000)
+                    IRandomAccessStreamReference tr = thumbRef;
+                    if (tr == null)
                     {
-                        uint size = (uint)stream.Size;
-                        var reader = new DataReader(stream);
-                        WaitWinRt(reader.LoadAsync(size), 550);
-                        byte[] raw = new byte[size];
-                        reader.ReadBytes(raw);
-                        using (var ms = new MemoryStream(raw))
-                        using (var srcImg = Image.FromStream(ms))
+                        var props = WaitWinRt(capturedSes.TryGetMediaPropertiesAsync(), 350);
+                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                        if (props != null) tr = props.Thumbnail;
+                    }
+
+                    if (tr == null)
+                    {
+                        lock (_coverLock)
                         {
-                            var bmp = new Bitmap(92, 92, PixelFormat.Format32bppPArgb);
-                            using (Graphics g = Graphics.FromImage(bmp))
+                            _cachedCoverKey = key;
+                            if (_cachedCoverBmp != null)
                             {
-                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                                g.SmoothingMode = SmoothingMode.AntiAlias;
-                                g.DrawImage(srcImg, new Rectangle(0, 0, 92, 92));
-                            }
-                            lock (_coverLock)
-                            {
-                                var prevBmp = _cachedCoverBmp;
-                                Color ext1, ext2;
-                                ColorThemeUtils.ExtractDominantPairFromBitmap(bmp, out ext1, out ext2);
-                                _cachedCoverBmp = bmp;
-                                _cachedCovC1 = ext1;
-                                _cachedCovC2 = ext2;
-                                _cachedCoverKey = key;
-                                snap.CoverBitmap = _cachedCoverBmp;
-                                snap.CoverColor1 = ext1;
-                                snap.CoverColor2 = ext2;
-                                snap.HasCoverColors = true;
-                                if (prevBmp != null && !ReferenceEquals(prevBmp, bmp))
+                                _retiredCovers.Enqueue(_cachedCoverBmp);
+                                _cachedCoverBmp = null;
+                                while (_retiredCovers.Count > 4)
                                 {
-                                    _retiredCovers.Enqueue(prevBmp);
-                                    while (_retiredCovers.Count > 12)
-                                    {
-                                        var oldCover = _retiredCovers.Dequeue();
-                                        if (oldCover != null) { try { oldCover.Dispose(); } catch { } }
-                                    }
+                                    var oldC = _retiredCovers.Dequeue();
+                                    if (oldC != null) { try { oldC.Dispose(); } catch { } }
                                 }
                             }
                         }
+                        Action ev0 = OnAsyncCoverArtReady;
+                        if (ev0 != null) { try { ev0(); } catch { } }
+                        return;
                     }
-                }
-            }
-            catch { }
-        }
 
-        public static void ExecuteTransportCommandAsync(MediaSessionSnapshot snap, string command, double seekRatio = 0.0, Action onAfterCommand = null)
-        {
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try
-                {
-                    if (snap != null && snap.NativeSession != null)
+                    using (var stream = WaitWinRt(tr.OpenReadAsync(), 420))
                     {
-                        var nativeSes = (GlobalSystemMediaTransportControlsSession)snap.NativeSession;
-                        if (command == "play_pause")
+                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                        if (stream != null && stream.Size > 0 && stream.Size < 8000000)
                         {
-                            if (!snap.IsPlaying)
+                            uint size = (uint)stream.Size;
+                            byte[] raw;
+                            using (var reader = new DataReader(stream))
                             {
-                                bool okPlay = WaitWinRt(nativeSes.TryPlayAsync(), 450);
-                                Thread.Sleep(160);
-                                var pb = nativeSes.GetPlaybackInfo();
-                                bool nowPlaying = pb != null && pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
-                                if (!okPlay || !nowPlaying)
-                                    WaitWinRt(nativeSes.TryTogglePlayPauseAsync(), 450);
+                                WaitWinRt(reader.LoadAsync(size), 420);
+                                if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                                raw = new byte[size];
+                                reader.ReadBytes(raw);
                             }
-                            else
+                            using (var ms = new MemoryStream(raw))
+                            using (var srcImg = Image.FromStream(ms))
                             {
-                                WaitWinRt(nativeSes.TryTogglePlayPauseAsync(), 450);
+                                var bmp = new Bitmap(92, 92, PixelFormat.Format32bppPArgb);
+                                using (Graphics g = Graphics.FromImage(bmp))
+                                {
+                                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                                    g.DrawImage(srcImg, new Rectangle(0, 0, 92, 92));
+                                }
+                                Color ext1, ext2;
+                                ColorThemeUtils.ExtractDominantPairFromBitmap(bmp, out ext1, out ext2);
+
+                                if (Volatile.Read(ref _coverLoadGen) != myGen)
+                                {
+                                    bmp.Dispose();
+                                    return;
+                                }
+
+                                lock (_coverLock)
+                                {
+                                    var prevBmp = _cachedCoverBmp;
+                                    _cachedCoverBmp = bmp;
+                                    _cachedCovC1 = ext1;
+                                    _cachedCovC2 = ext2;
+                                    _cachedCoverKey = key;
+                                    snap.CoverBitmap = bmp;
+                                    snap.CoverColor1 = ext1;
+                                    snap.CoverColor2 = ext2;
+                                    snap.HasCoverColors = true;
+                                    if (prevBmp != null && !ReferenceEquals(prevBmp, bmp))
+                                    {
+                                        _retiredCovers.Enqueue(prevBmp);
+                                        while (_retiredCovers.Count > 4)
+                                        {
+                                            var oldCover = _retiredCovers.Dequeue();
+                                            if (oldCover != null) { try { oldCover.Dispose(); } catch { } }
+                                        }
+                                    }
+                                }
+                                Action ev = OnAsyncCoverArtReady;
+                                if (ev != null) { try { ev(); } catch { } }
                             }
-                            if (onAfterCommand != null) onAfterCommand();
-                            return;
-                        }
-                        if (command == "next") { WaitWinRt(nativeSes.TrySkipNextAsync(), 450); if (onAfterCommand != null) onAfterCommand(); return; }
-                        if (command == "prev") { WaitWinRt(nativeSes.TrySkipPreviousAsync(), 450); if (onAfterCommand != null) onAfterCommand(); return; }
-                        if (command == "seek" && snap.DurationSec > 0)
-                        {
-                            double targetSec = snap.DurationSec * Math.Max(0.0, Math.Min(1.0, seekRatio));
-                            long targetTicks = (long)(targetSec * 10000000.0);
-                            WaitWinRt(nativeSes.TryChangePlaybackPositionAsync(targetTicks), 450);
-                            return;
                         }
                     }
                 }
                 catch { }
-
-                if (command == "play_pause") NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PLAY_PAUSE);
-                else if (command == "next") NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_NEXT_TRACK);
-                else if (command == "prev") NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PREV_TRACK);
-                if (onAfterCommand != null) onAfterCommand();
             });
+        }
+
+        private static void EnsureTransportWorkerStarted()
+        {
+            if (_transportThread != null) return;
+            lock (_transportQueueLock)
+            {
+                if (_transportThread != null) return;
+                _transportThread = new Thread(TransportWorkerLoop)
+                {
+                    IsBackground = true,
+                    Name = "DynamicIslandTransportWorker"
+                };
+                _transportThread.SetApartmentState(ApartmentState.MTA);
+                _transportThread.Start();
+            }
+        }
+
+        private static void TransportWorkerLoop()
+        {
+            try { NativeWin32.CoInitializeEx(IntPtr.Zero, 0 /* COINIT_MULTITHREADED */); } catch { }
+            while (true)
+            {
+                _transportWake.WaitOne(5000);
+                while (true)
+                {
+                    TransportCmdItem item = null;
+                    lock (_transportQueueLock)
+                    {
+                        if (_transportQueue.Count > 0)
+                            item = _transportQueue.Dequeue();
+                    }
+                    if (item == null) break;
+
+                    bool handledBySmtc = false;
+                    try
+                    {
+                        if (item.NativeSession != null)
+                        {
+                            var nativeSes = (GlobalSystemMediaTransportControlsSession)item.NativeSession;
+                            if (item.Command == "play_pause")
+                            {
+                                if (item.WasPlayingBeforeClick)
+                                {
+                                    bool okPause = WaitWinRt(nativeSes.TryPauseAsync(), 280);
+                                    if (!okPause)
+                                        WaitWinRt(nativeSes.TryTogglePlayPauseAsync(), 280);
+                                }
+                                else
+                                {
+                                    bool okPlay = WaitWinRt(nativeSes.TryPlayAsync(), 280);
+                                    if (!okPlay)
+                                        WaitWinRt(nativeSes.TryTogglePlayPauseAsync(), 280);
+                                }
+                                handledBySmtc = true;
+                            }
+                            else if (item.Command == "next")
+                            {
+                                WaitWinRt(nativeSes.TrySkipNextAsync(), 280);
+                                handledBySmtc = true;
+                            }
+                            else if (item.Command == "prev")
+                            {
+                                WaitWinRt(nativeSes.TrySkipPreviousAsync(), 280);
+                                handledBySmtc = true;
+                            }
+                            else if (item.Command == "seek" && item.DurationSec > 0)
+                            {
+                                double targetSec = item.DurationSec * Math.Max(0.0, Math.Min(1.0, item.SeekRatio));
+                                long targetTicks = (long)(targetSec * 10000000.0);
+                                WaitWinRt(nativeSes.TryChangePlaybackPositionAsync(targetTicks), 280);
+                                handledBySmtc = true;
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (!handledBySmtc && item.Command != "seek")
+                    {
+                        if (item.Command == "play_pause") NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PLAY_PAUSE);
+                        else if (item.Command == "next") NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_NEXT_TRACK);
+                        else if (item.Command == "prev") NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PREV_TRACK);
+                    }
+
+                    if (item.OnAfter != null)
+                    {
+                        try { item.OnAfter(); } catch { }
+                    }
+                }
+            }
+        }
+
+        public static void ExecuteTransportCommandAsync(MediaSessionSnapshot snap, string command, double seekRatio = 0.0, Action onAfterCommand = null, bool? explicitWasPlaying = null)
+        {
+            EnsureTransportWorkerStarted();
+            object nativeSes = snap != null ? snap.NativeSession : null;
+            bool wasPlaying = explicitWasPlaying.HasValue ? explicitWasPlaying.Value : (snap != null && snap.IsPlaying);
+            double durSec = snap != null ? snap.DurationSec : 0.0;
+
+            lock (_transportQueueLock)
+            {
+                // Coalesce stale seek commands if user drags rapidly; cap backlog if spamming buttons
+                if (command == "seek" && _transportQueue.Count > 0)
+                {
+                    var kept = new List<TransportCmdItem>(_transportQueue.Count);
+                    while (_transportQueue.Count > 0)
+                    {
+                        var q = _transportQueue.Dequeue();
+                        if (q.Command != "seek") kept.Add(q);
+                    }
+                    for (int i = 0; i < kept.Count; i++) _transportQueue.Enqueue(kept[i]);
+                }
+                else if (_transportQueue.Count > 8)
+                {
+                    while (_transportQueue.Count > 6) _transportQueue.Dequeue();
+                }
+
+                _transportQueue.Enqueue(new TransportCmdItem
+                {
+                    NativeSession = nativeSes,
+                    Command = command,
+                    WasPlayingBeforeClick = wasPlaying,
+                    DurationSec = durSec,
+                    SeekRatio = seekRatio,
+                    OnAfter = onAfterCommand
+                });
+            }
+            _transportWake.Set();
         }
 
         public static IntPtr FindRenderWidgetChild(IntPtr topHwnd)
@@ -2349,6 +2669,29 @@ namespace DynamicIslandWin
             if (snap == null) return IntPtr.Zero;
 
             string rawAppId = (snap.AppId ?? "").Trim();
+            int nowTick = Environment.TickCount;
+            if (!string.IsNullOrEmpty(rawAppId))
+            {
+                lock (_hwndCacheLock)
+                {
+                    CachedPlayerHwndEntry ce;
+                    if (_playerHwndCache.TryGetValue(rawAppId, out ce) &&
+                        unchecked(nowTick - ce.CachedTick) < 6000 &&
+                        ce.TopHwnd != IntPtr.Zero &&
+                        NativeWin32.IsWindow(ce.TopHwnd))
+                    {
+                        var sbNow = new StringBuilder(256);
+                        NativeWin32.GetWindowText(ce.TopHwnd, sbNow, 256);
+                        bestWindowTitle = sbNow.ToString();
+                        renderWidgetHwnd = (ce.RenderHwnd != IntPtr.Zero && NativeWin32.IsWindow(ce.RenderHwnd))
+                            ? ce.RenderHwnd
+                            : FindRenderWidgetChild(ce.TopHwnd);
+                        ce.RenderHwnd = renderWidgetHwnd;
+                        return ce.TopHwnd;
+                    }
+                }
+            }
+
             string appLow = rawAppId.ToLowerInvariant();
             string stem = rawAppId;
             if (stem.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) stem = stem.Substring(0, stem.Length - 4);
@@ -2389,8 +2732,13 @@ namespace DynamicIslandWin
                 {
                     string cs = candidateStems[i];
                     if (string.IsNullOrWhiteSpace(cs)) continue;
-                    foreach (Process p in Process.GetProcessesByName(cs))
-                        pidSet.Add((uint)p.Id);
+                    Process[] byName = Process.GetProcessesByName(cs);
+                    try
+                    {
+                        for (int j = 0; j < byName.Length; j++)
+                            pidSet.Add((uint)byName[j].Id);
+                    }
+                    finally { DisposeProcessArray(byName); }
                 }
 
                 // Fallback substring match for Store/MSIX/portable installs with versioned or package process names
@@ -2404,16 +2752,21 @@ namespace DynamicIslandWin
                     }
                     if (needle.Length >= 3)
                     {
-                        foreach (Process p in Process.GetProcesses())
+                        Process[] allProcs = Process.GetProcesses();
+                        try
                         {
-                            try
+                            for (int j = 0; j < allProcs.Length; j++)
                             {
-                                string pn = (p.ProcessName ?? "").ToLowerInvariant();
-                                if (pn.Contains(needle) || (isYandex && (pn.Contains("yandex") || pn.Contains("яндекс"))) || (isSpotify && pn.Contains("spotify")))
-                                    pidSet.Add((uint)p.Id);
+                                try
+                                {
+                                    string pn = (allProcs[j].ProcessName ?? "").ToLowerInvariant();
+                                    if (pn.Contains(needle) || (isYandex && (pn.Contains("yandex") || pn.Contains("яндекс"))) || (isSpotify && pn.Contains("spotify")))
+                                        pidSet.Add((uint)allProcs[j].Id);
+                                }
+                                catch { }
                             }
-                            catch { }
                         }
+                        finally { DisposeProcessArray(allProcs); }
                     }
                 }
             }
@@ -2483,6 +2836,19 @@ namespace DynamicIslandWin
 
             bestWindowTitle = bestTitle;
             renderWidgetHwnd = bestRender;
+            if (bestHwnd != IntPtr.Zero && !string.IsNullOrEmpty(rawAppId))
+            {
+                lock (_hwndCacheLock)
+                {
+                    _playerHwndCache[rawAppId] = new CachedPlayerHwndEntry
+                    {
+                        TopHwnd = bestHwnd,
+                        RenderHwnd = bestRender,
+                        Title = bestTitle,
+                        CachedTick = nowTick
+                    };
+                }
+            }
             return bestHwnd;
         }
         public static void ActivatePlayerWindowAsync(MediaSessionSnapshot snap)
@@ -2499,25 +2865,35 @@ namespace DynamicIslandWin
                 {
                     if (!string.IsNullOrEmpty(stem))
                     {
-                        foreach (Process p in Process.GetProcessesByName(stem))
+                        Process[] ps1 = Process.GetProcessesByName(stem);
+                        try
                         {
-                            pidSet.Add((uint)p.Id);
-                            if (string.IsNullOrEmpty(snap.ExecutablePath))
+                            for (int i = 0; i < ps1.Length; i++)
                             {
-                                try { snap.ExecutablePath = p.MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                pidSet.Add((uint)ps1[i].Id);
+                                if (string.IsNullOrEmpty(snap.ExecutablePath))
+                                {
+                                    try { snap.ExecutablePath = ps1[i].MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                }
                             }
                         }
+                        finally { DisposeProcessArray(ps1); }
                     }
                     if (pidSet.Count == 0 && (snap.DisplayAppName.Contains("Яндекс") || stem.IndexOf("yandex", StringComparison.OrdinalIgnoreCase) >= 0))
                     {
-                        foreach (Process p in Process.GetProcessesByName("Яндекс Музыка"))
+                        Process[] ps2 = Process.GetProcessesByName("Яндекс Музыка");
+                        try
                         {
-                            pidSet.Add((uint)p.Id);
-                            if (string.IsNullOrEmpty(snap.ExecutablePath))
+                            for (int i = 0; i < ps2.Length; i++)
                             {
-                                try { snap.ExecutablePath = p.MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                pidSet.Add((uint)ps2[i].Id);
+                                if (string.IsNullOrEmpty(snap.ExecutablePath))
+                                {
+                                    try { snap.ExecutablePath = ps2[i].MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                }
                             }
                         }
+                        finally { DisposeProcessArray(ps2); }
                     }
                 }
                 catch { }
@@ -2565,12 +2941,12 @@ namespace DynamicIslandWin
                 if (bestVisibleHwnd != IntPtr.Zero) { NativeWin32.ForceForegroundWindow(bestVisibleHwnd); return; }
                 if (!string.IsNullOrEmpty(snap.ExecutablePath) && File.Exists(snap.ExecutablePath))
                 {
-                    try { Process.Start(new ProcessStartInfo(snap.ExecutablePath) { UseShellExecute = true }); return; } catch { }
+                    try { using (Process.Start(new ProcessStartInfo(snap.ExecutablePath) { UseShellExecute = true })) { } return; } catch { }
                 }
                 if (bestHiddenChromeHwnd != IntPtr.Zero) { NativeWin32.ForceForegroundWindow(bestHiddenChromeHwnd); return; }
                 if (!string.IsNullOrEmpty(snap.AppId) && snap.AppId.Contains("!"))
                 {
-                    try { Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + snap.AppId) { UseShellExecute = true }); } catch { }
+                    try { using (Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + snap.AppId) { UseShellExecute = true })) { } } catch { }
                 }
             });
         }
@@ -2743,8 +3119,16 @@ namespace DynamicIslandWin
                     if (!stem.Contains("!"))
                     {
                         Process[] ps = Process.GetProcessesByName(stem);
-                        if (ps.Length == 0 && matchedId == "yandex_music") ps = Process.GetProcessesByName("Яндекс Музыка");
-                        if (ps.Length > 0) { try { exe = ps[0].MainModule.FileName; } catch { } }
+                        try
+                        {
+                            if (ps.Length == 0 && matchedId == "yandex_music")
+                            {
+                                MultiPlayerMediaController.DisposeProcessArray(ps);
+                                ps = Process.GetProcessesByName("Яндекс Музыка");
+                            }
+                            if (ps.Length > 0) { try { exe = ps[0].MainModule.FileName; } catch { } }
+                        }
+                        finally { MultiPlayerMediaController.DisposeProcessArray(ps); }
                     }
                 }
                 catch { }
@@ -3079,21 +3463,29 @@ namespace DynamicIslandWin
             {
                 if (!string.IsNullOrEmpty(exeStem) && !string.Equals(exeStem, "explorer", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (Process.GetProcessesByName(exeStem).Length > 0) return true;
+                    Process[] byStem = Process.GetProcessesByName(exeStem);
+                    try { if (byStem.Length > 0) return true; }
+                    finally { MultiPlayerMediaController.DisposeProcessArray(byStem); }
                 }
                 if (p.MatchKeywords != null)
                 {
-                    foreach (Process pr in Process.GetProcesses())
+                    Process[] allProcs = Process.GetProcesses();
+                    try
                     {
-                        string pn = "";
-                        try { pn = (pr.ProcessName ?? "").ToLowerInvariant(); } catch { continue; }
-                        if (string.IsNullOrEmpty(pn) || pn == "browser" || pn == "chrome" || pn == "msedge" || pn == "opera" || pn == "firefox") continue;
-                        foreach (string kw in p.MatchKeywords)
+                        for (int i = 0; i < allProcs.Length; i++)
                         {
-                            if (!string.IsNullOrEmpty(kw) && kw.Length >= 3 && pn.Contains(kw.ToLowerInvariant()))
-                                return true;
+                            string pn = "";
+                            try { pn = (allProcs[i].ProcessName ?? "").ToLowerInvariant(); } catch { continue; }
+                            if (string.IsNullOrEmpty(pn) || pn == "browser" || pn == "chrome" || pn == "msedge" || pn == "opera" || pn == "firefox") continue;
+                            for (int k = 0; k < p.MatchKeywords.Length; k++)
+                            {
+                                string kw = p.MatchKeywords[k];
+                                if (!string.IsNullOrEmpty(kw) && kw.Length >= 3 && pn.Contains(kw.ToLowerInvariant()))
+                                    return true;
+                            }
                         }
                     }
+                    finally { MultiPlayerMediaController.DisposeProcessArray(allProcs); }
                 }
             }
             catch { }
@@ -3164,8 +3556,9 @@ namespace DynamicIslandWin
                     uint pid;
                     NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
                     if (pid == 0) return true;
-                    string pName = "";
-                    try { pName = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { }
+                    string pName;
+                    SystemSensors.TryQueryProcessPathFast(pid, out pName);
+                    if (string.IsNullOrEmpty(pName)) return true;
                     if (pName.Equals("DynamicIslandWin", StringComparison.OrdinalIgnoreCase)) return true;
 
                     var sbTitle = new StringBuilder(256);
