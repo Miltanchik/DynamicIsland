@@ -1,8 +1,8 @@
 {
   "version": "3.6.0",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "393f774527f767dfbab325890389f0ccc428f4ff208474bf13bd4693fd467348",
+  "sha256": "36a8dd41c178ac27a0d34b56eeaee06a7560b52147e754b9d9276f08b124da20",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-11-29T23:33:45+03:00",
+  "published_at": "2026-11-29T23:38:15+03:00",
   "changelog": "v3.6.0: Свёрнутый автозапуск плеера без потери фокуса, тёмное окно уведомления об обновлении, автоскрытие при полноэкранном видео (Telegram/браузеры/плееры), тултипы и циклическая прокрутка дока, исправление залипания лайков между треками"
 }
