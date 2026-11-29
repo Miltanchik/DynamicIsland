@@ -15730,6 +15730,7 @@ namespace DynamicIslandWin
         public static void CleanupTrayIconSafe()
         {
             if (Interlocked.Exchange(ref _trayCleanedUp, 1) != 0) return;
+            try { ConfigManager.FlushPendingSave(); } catch { }
             var tray = _trayIcon;
             _trayIcon = null;
             if (tray != null)
@@ -15748,63 +15749,71 @@ namespace DynamicIslandWin
 
         private static void RequestGracefulShutdownOfOtherInstances(int waitBudgetMs)
         {
-            int myPid = Process.GetCurrentProcess().Id;
+            int myPid;
+            using (var self = Process.GetCurrentProcess()) { myPid = self.Id; }
             Process[] others = null;
             try { others = Process.GetProcessesByName("DynamicIslandWin"); } catch { }
             if (others == null || others.Length == 0) return;
 
-            bool anyOther = false;
-            foreach (Process p in others)
+            try
             {
-                if (p.Id != myPid) { anyOther = true; break; }
-            }
-            if (!anyOther) return;
-
-            // 1) Broadcast WM_DI_SHUTDOWN so running instance executes CleanupTrayIconSafe() -> Shell_NotifyIcon(NIM_DELETE)!
-            if (NativeWin32.WM_DI_SHUTDOWN != 0)
-            {
-                IntPtr res;
-                NativeWin32.SendMessageTimeout(NativeWin32.HWND_BROADCAST, NativeWin32.WM_DI_SHUTDOWN, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 450, out res);
-
-                var targetPids = new HashSet<uint>();
-                foreach (Process p in others) if (p.Id != myPid) targetPids.Add((uint)p.Id);
-                NativeWin32.EnumWindows((hWnd, lParam) =>
+                bool anyOther = false;
+                foreach (Process p in others)
                 {
-                    uint wPid;
-                    NativeWin32.GetWindowThreadProcessId(hWnd, out wPid);
-                    if (targetPids.Contains(wPid))
-                        NativeWin32.PostMessage(hWnd, NativeWin32.WM_DI_SHUTDOWN, IntPtr.Zero, IntPtr.Zero);
-                    return true;
-                }, IntPtr.Zero);
-            }
+                    if (p.Id != myPid) { anyOther = true; break; }
+                }
+                if (!anyOther) return;
 
-            // 2) Wait for graceful exit; only terminate if completely hung past deadline
-            int elapsed = 0;
-            while (elapsed < waitBudgetMs)
-            {
-                bool stillAlive = false;
+                // 1) Broadcast WM_DI_SHUTDOWN so running instance executes CleanupTrayIconSafe() -> Shell_NotifyIcon(NIM_DELETE)!
+                if (NativeWin32.WM_DI_SHUTDOWN != 0)
+                {
+                    IntPtr res;
+                    NativeWin32.SendMessageTimeout(NativeWin32.HWND_BROADCAST, NativeWin32.WM_DI_SHUTDOWN, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 450, out res);
+
+                    var targetPids = new HashSet<uint>();
+                    foreach (Process p in others) if (p.Id != myPid) targetPids.Add((uint)p.Id);
+                    NativeWin32.EnumWindows((hWnd, lParam) =>
+                    {
+                        uint wPid;
+                        NativeWin32.GetWindowThreadProcessId(hWnd, out wPid);
+                        if (targetPids.Contains(wPid))
+                            NativeWin32.PostMessage(hWnd, NativeWin32.WM_DI_SHUTDOWN, IntPtr.Zero, IntPtr.Zero);
+                        return true;
+                    }, IntPtr.Zero);
+                }
+
+                // 2) Wait for graceful exit; only terminate if completely hung past deadline
+                int elapsed = 0;
+                while (elapsed < waitBudgetMs)
+                {
+                    bool stillAlive = false;
+                    foreach (Process p in others)
+                    {
+                        if (p.Id == myPid) continue;
+                        try { if (!p.HasExited) { stillAlive = true; break; } } catch { }
+                    }
+                    if (!stillAlive) return;
+                    Thread.Sleep(60);
+                    elapsed += 60;
+                }
+
                 foreach (Process p in others)
                 {
                     if (p.Id == myPid) continue;
-                    try { if (!p.HasExited) { stillAlive = true; break; } } catch { }
-                }
-                if (!stillAlive) return;
-                Thread.Sleep(60);
-                elapsed += 60;
-            }
-
-            foreach (Process p in others)
-            {
-                if (p.Id == myPid) continue;
-                try
-                {
-                    if (!p.HasExited)
+                    try
                     {
-                        p.CloseMainWindow();
-                        if (!p.WaitForExit(300)) { p.Kill(); p.WaitForExit(500); }
+                        if (!p.HasExited)
+                        {
+                            p.CloseMainWindow();
+                            if (!p.WaitForExit(300)) { p.Kill(); p.WaitForExit(500); }
+                        }
                     }
+                    catch { }
                 }
-                catch { }
+            }
+            finally
+            {
+                MultiPlayerMediaController.DisposeProcessArray(others);
             }
         }
 
@@ -15877,14 +15886,21 @@ namespace DynamicIslandWin
                 bool activatedLiveWindow = false;
                 if (NativeWin32.WM_DI_ACTIVATE != 0)
                 {
-                    int selfPid = Process.GetCurrentProcess().Id;
+                    int selfPid;
+                    using (var self = Process.GetCurrentProcess()) { selfPid = self.Id; }
                     var otherPids = new HashSet<uint>();
+                    Process[] foundProcs = null;
                     try
                     {
-                        foreach (Process p in Process.GetProcessesByName("DynamicIslandWin"))
+                        foundProcs = Process.GetProcessesByName("DynamicIslandWin");
+                        foreach (Process p in foundProcs)
                             if (p.Id != selfPid) otherPids.Add((uint)p.Id);
                     }
                     catch { }
+                    finally
+                    {
+                        MultiPlayerMediaController.DisposeProcessArray(foundProcs);
+                    }
 
                     if (otherPids.Count > 0)
                     {
