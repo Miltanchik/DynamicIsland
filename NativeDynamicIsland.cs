@@ -109,28 +109,50 @@ namespace DynamicIslandWin
             if (bmp == null || bmp.Width < 4 || bmp.Height < 4) return;
             try
             {
+                int bw = bmp.Width, bh = bmp.Height;
+                var rect = new Rectangle(0, 0, bw, bh);
+                BitmapData bd = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                byte[] pixels;
+                int stride;
+                try
+                {
+                    stride = Math.Abs(bd.Stride);
+                    pixels = new byte[stride * bh];
+                    Marshal.Copy(bd.Scan0, pixels, 0, pixels.Length);
+                }
+                finally
+                {
+                    bmp.UnlockBits(bd);
+                }
+
                 long r1 = 0, g1 = 0, b1 = 0, w1 = 0;
                 long r2 = 0, g2 = 0, b2 = 0, w2 = 0;
-                int stepX = Math.Max(1, bmp.Width / 12);
-                int stepY = Math.Max(1, bmp.Height / 12);
-                for (int y = stepY / 2; y < bmp.Height; y += stepY)
+                int stepX = Math.Max(1, bw / 12);
+                int stepY = Math.Max(1, bh / 12);
+                int halfSum = (bw + bh) / 2;
+                for (int y = stepY / 2; y < bh; y += stepY)
                 {
-                    for (int x = stepX / 2; x < bmp.Width; x += stepX)
+                    int rowOff = y * stride;
+                    for (int x = stepX / 2; x < bw; x += stepX)
                     {
-                        Color px = bmp.GetPixel(x, y);
-                        if (px.A < 80) continue;
-                        int mx = Math.Max(px.R, Math.Max(px.G, px.B));
-                        int mn = Math.Min(px.R, Math.Min(px.G, px.B));
-                        int sat = mx - mn;
+                        int idx = rowOff + x * 4;
+                        if (idx + 3 >= pixels.Length) continue;
+                        int pB = pixels[idx];
+                        int pG = pixels[idx + 1];
+                        int pR = pixels[idx + 2];
+                        int pA = pixels[idx + 3];
+                        if (pA < 80) continue;
+                        int mx = Math.Max(pR, Math.Max(pG, pB));
+                        int mn = Math.Min(pR, Math.Min(pG, pB));
                         if (mx < 28) continue;
-                        int weight = 1 + (sat / 8);
-                        if (x + y < (bmp.Width + bmp.Height) / 2)
+                        int weight = 1 + ((mx - mn) / 8);
+                        if (x + y < halfSum)
                         {
-                            r1 += px.R * weight; g1 += px.G * weight; b1 += px.B * weight; w1 += weight;
+                            r1 += pR * weight; g1 += pG * weight; b1 += pB * weight; w1 += weight;
                         }
                         else
                         {
-                            r2 += px.R * weight; g2 += px.G * weight; b2 += px.B * weight; w2 += weight;
+                            r2 += pR * weight; g2 += pG * weight; b2 += pB * weight; w2 += weight;
                         }
                     }
                 }
@@ -459,18 +481,67 @@ namespace DynamicIslandWin
             catch { return new IslandConfigData(); }
         }
 
+        private static readonly object _saveLock = new object();
+        private static IslandConfigData _pendingSaveCfg = null;
+        private static System.Threading.Timer _debounceSaveTimer = null;
+
+        public static void SaveDebounced(IslandConfigData cfg, int delayMs = 260)
+        {
+            if (cfg == null) return;
+            lock (_saveLock)
+            {
+                _pendingSaveCfg = cfg;
+                if (_debounceSaveTimer == null)
+                {
+                    _debounceSaveTimer = new System.Threading.Timer(_ => FlushPendingSave(), null, delayMs, Timeout.Infinite);
+                }
+                else
+                {
+                    try { _debounceSaveTimer.Change(delayMs, Timeout.Infinite); } catch { }
+                }
+            }
+        }
+
+        public static void FlushPendingSave()
+        {
+            IslandConfigData toWrite = null;
+            lock (_saveLock)
+            {
+                toWrite = _pendingSaveCfg;
+                _pendingSaveCfg = null;
+            }
+            if (toWrite != null)
+                WriteConfigSyncCore(toWrite);
+        }
+
         public static void Save(IslandConfigData cfg)
         {
-            try
+            SaveDebounced(cfg, 220);
+        }
+
+        public static void SaveImmediate(IslandConfigData cfg)
+        {
+            if (cfg == null) return;
+            lock (_saveLock) { _pendingSaveCfg = null; }
+            WriteConfigSyncCore(cfg);
+        }
+
+        private static void WriteConfigSyncCore(IslandConfigData cfg)
+        {
+            if (cfg == null) return;
+            lock (_saveLock)
             {
-                var ser = new JavaScriptSerializer();
-                string json = ser.Serialize(cfg);
-                File.WriteAllText(GetConfigPath(), json, Encoding.UTF8);
-                string altDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DinamicIsland");
-                if (!Directory.Exists(altDir)) Directory.CreateDirectory(altDir);
-                File.WriteAllText(Path.Combine(altDir, "settings.json"), json, Encoding.UTF8);
+                try
+                {
+                    var ser = new JavaScriptSerializer();
+                    string json = ser.Serialize(cfg);
+                    File.WriteAllText(GetConfigPath(), json, Encoding.UTF8);
+                    string altDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DinamicIsland");
+                    if (!Directory.Exists(altDir)) Directory.CreateDirectory(altDir);
+                    File.WriteAllText(Path.Combine(altDir, "settings.json"), json, Encoding.UTF8);
+                }
+                catch { }
             }
-            catch { }
         }
 
         public static bool IsAutostartEnabled()
@@ -816,7 +887,7 @@ namespace DynamicIslandWin
         }
     }
 
-    public sealed class CustomBackgroundEngine
+    public sealed class CustomBackgroundEngine : IDisposable
     {
         private string _loadedPath = "";
         private readonly List<Bitmap> _frames = new List<Bitmap>();
@@ -997,24 +1068,31 @@ namespace DynamicIslandWin
                         g.FillPath(dimBrush, capsulePath);
                 }
             }
-            finally
-            {
-                g.Clip = prevClip;
-                g.InterpolationMode = prevInterp;
-                g.PixelOffsetMode = prevOffset;
+                finally
+                {
+                    g.Clip = prevClip;
+                    if (prevClip != null) prevClip.Dispose();
+                    g.InterpolationMode = prevInterp;
+                    g.PixelOffsetMode = prevOffset;
+                }
             }
-        }
 
-        private void ClearFrames()
-        {
-            foreach (var b in _frames)
+            private void ClearFrames()
             {
-                try { b.Dispose(); } catch { }
+                foreach (var b in _frames)
+                {
+                    try { b.Dispose(); } catch { }
+                }
+                _frames.Clear();
+                _frameDelaysMs.Clear();
+                _currentFrameIdx = 0;
             }
-            _frames.Clear();
-            _frameDelaysMs.Clear();
-            _currentFrameIdx = 0;
-        }
+
+            public void Dispose()
+            {
+                ClearFrames();
+                try { if (_wrapAttrs != null) _wrapAttrs.Dispose(); } catch { }
+            }
     }    // =========================================================================
     // 3. CORE AUDIO COM INTEROP + ASYNC MULTI-PLAYER WINRT SMTC ENGINE
     // =========================================================================
@@ -1162,16 +1240,42 @@ namespace DynamicIslandWin
 
     public sealed class CoreAudioBridge : IDisposable
     {
+        private readonly object _comLock = new object();
         private IAudioEndpointVolume _endpoint;
         private IAudioMeterInformation _meter;
         private IAudioSessionManager2 _sessionMgr;
         private AudioVolumeNotifySink _renderSink;
         public event Action OnAudioEndpointChanged;
 
-        public int LastVolume { get; private set; }
-        public bool LastMuted { get; private set; }
-        public int LastMusicVolume { get; private set; }
-        public bool LastMusicMuted { get; private set; }
+        private volatile int _lastVol = 60;
+        private volatile bool _lastMuted = false;
+        private volatile int _lastMusicVol = 100;
+        private volatile bool _lastMusicMuted = false;
+
+        public int LastVolume { get { return _lastVol; } private set { _lastVol = value; } }
+        public bool LastMuted { get { return _lastMuted; } private set { _lastMuted = value; } }
+        public int LastMusicVolume { get { return _lastMusicVol; } private set { _lastMusicVol = value; } }
+        public bool LastMusicMuted { get { return _lastMusicMuted; } private set { _lastMusicMuted = value; } }
+
+        // Asynchronous MTA Audio Worker (zero UI-thread COM calls, zero STA/MTA marshaling stalls!)
+        private readonly AutoResetEvent _audioWake = new AutoResetEvent(false);
+        private readonly Thread _mtaThread;
+        private volatile bool _disposed = false;
+        private volatile bool _wantPeakSampling = false;
+        private volatile bool _pendingReinit = true;
+        private volatile int _pendingMasterVol = -1;
+        private volatile int _pendingMasterMute = -1; // -1 none, 0 unmute, 1 mute
+        private volatile int _pendingMusicVol = -1;
+        private volatile int _pendingMusicMute = -1;
+        private volatile string _pendingMusicAppId = "";
+        private volatile float _cachedPeakMaster = 0f;
+        private volatile float _cachedPeakLeft = 0f;
+        private volatile float _cachedPeakRight = 0f;
+        private readonly float[] _peakBuf = new float[8];
+
+        private readonly Dictionary<uint, string> _pidNameCache = new Dictionary<uint, string>();
+        private int _pidNameCacheClearTick = Environment.TickCount;
+
         private static readonly string[] MusicProcessKeywords = new string[]
         {
             "яндекс", "yandex", "spotify", "aimp", "foobar", "vlc", "potplayer",
@@ -1179,237 +1283,6 @@ namespace DynamicIslandWin
             "deezer", "tidal", "soundcloud", "vkmusic", "winamp", "musicbee",
             "chrome", "msedge", "firefox", "opera", "brave"
         };
-
-        public CoreAudioBridge()
-        {
-            LastVolume = 60;
-            LastMuted = false;
-            LastMusicVolume = 100;
-            LastMusicMuted = false;
-            InitializeEndpoint();
-        }
-
-        public void InitializeEndpoint()
-        {
-            try
-            {
-                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                IMMDevice device;
-                if (enumerator.GetDefaultAudioEndpoint(0, 1, out device) == 0 && device != null)
-                {
-                    Guid iidVol = typeof(IAudioEndpointVolume).GUID;
-                    object objVol;
-                    if (device.Activate(ref iidVol, 23, IntPtr.Zero, out objVol) == 0 && objVol != null)
-                    {
-                        _endpoint = (IAudioEndpointVolume)objVol;
-                        _renderSink = new AudioVolumeNotifySink(() =>
-                        {
-                            RefreshState();
-                            if (OnAudioEndpointChanged != null) OnAudioEndpointChanged();
-                        });
-                        try { _endpoint.RegisterControlChangeNotify(_renderSink); } catch { }
-                        RefreshState();
-                    }
-
-                    Guid iidMeter = typeof(IAudioMeterInformation).GUID;
-                    object objMeter;
-                    if (device.Activate(ref iidMeter, 23, IntPtr.Zero, out objMeter) == 0 && objMeter != null)
-                    {
-                        _meter = (IAudioMeterInformation)objMeter;
-                    }
-
-                    Guid iidSes = typeof(IAudioSessionManager2).GUID;
-                    object objSes;
-                    if (device.Activate(ref iidSes, 23, IntPtr.Zero, out objSes) == 0 && objSes != null)
-                    {
-                        _sessionMgr = (IAudioSessionManager2)objSes;
-                    }
-                }
-            }
-            catch { _endpoint = null; _meter = null; _sessionMgr = null; }
-        }
-
-        private List<ISimpleAudioVolume> FindMusicAudioSessions(string targetAppId)
-        {
-            var matched = new List<ISimpleAudioVolume>();
-            var fallbackMusic = new List<ISimpleAudioVolume>();
-            if (_sessionMgr == null) InitializeEndpoint();
-            if (_sessionMgr == null) return matched;
-
-            string cleanTarget = (targetAppId ?? "").Trim();
-            if (cleanTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                cleanTarget = cleanTarget.Substring(0, cleanTarget.Length - 4);
-
-            try
-            {
-                IAudioSessionEnumerator sesEnum;
-                if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null)
-                    return matched;
-                int count;
-                if (sesEnum.GetCount(out count) != 0)
-                    return matched;
-
-                for (int i = 0; i < count; i++)
-                {
-                    object raw;
-                    if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
-                    var ctrl2 = raw as IAudioSessionControl2;
-                    var simpleVol = raw as ISimpleAudioVolume;
-                    if (ctrl2 == null || simpleVol == null) continue;
-
-                    uint pid;
-                    ctrl2.GetProcessId(out pid);
-                    if (pid == 0) continue;
-
-                    string procName = "";
-                    try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { }
-                    string sesId = "";
-                    try { ctrl2.GetSessionIdentifier(out sesId); } catch { }
-
-                    string combined = (procName + " " + sesId).ToLowerInvariant();
-
-                    if (!string.IsNullOrEmpty(cleanTarget))
-                    {
-                        string tLow = cleanTarget.ToLowerInvariant();
-                        if (combined.Contains(tLow) ||
-                            ((tLow.Contains("яндекс") || tLow.Contains("yandex")) && (combined.Contains("яндекс") || combined.Contains("yandex"))))
-                        {
-                            matched.Add(simpleVol);
-                            continue;
-                        }
-                    }
-
-                    foreach (string kw in MusicProcessKeywords)
-                    {
-                        if (combined.Contains(kw))
-                        {
-                            fallbackMusic.Add(simpleVol);
-                            break;
-                        }
-                    }
-                }
-            }
-            catch { _sessionMgr = null; }
-
-            return matched.Count > 0 ? matched : fallbackMusic;
-        }
-
-        public void RefreshMusicVolume(string targetAppId)
-        {
-            var sessions = FindMusicAudioSessions(targetAppId);
-            if (sessions.Count == 0) return;
-            try
-            {
-                float level;
-                bool mute;
-                if (sessions[0].GetMasterVolume(out level) == 0)
-                    LastMusicVolume = Math.Max(0, Math.Min(100, (int)Math.Round(level * 100.0f)));
-                if (sessions[0].GetMute(out mute) == 0)
-                    LastMusicMuted = mute;
-            }
-            catch { }
-        }
-
-        public void SetMusicVolume(int percent, string targetAppId)
-        {
-            int clamped = Math.Max(0, Math.Min(100, percent));
-            LastMusicVolume = clamped;
-            var sessions = FindMusicAudioSessions(targetAppId);
-            Guid ctx = Guid.Empty;
-            foreach (var vol in sessions)
-            {
-                try
-                {
-                    vol.SetMasterVolume(clamped / 100.0f, ref ctx);
-                    if (clamped > 0 && LastMusicMuted)
-                    {
-                        vol.SetMute(false, ref ctx);
-                        LastMusicMuted = false;
-                    }
-                }
-                catch { }
-            }
-        }
-
-        public void ToggleMusicMute(string targetAppId)
-        {
-            LastMusicMuted = !LastMusicMuted;
-            var sessions = FindMusicAudioSessions(targetAppId);
-            Guid ctx = Guid.Empty;
-            foreach (var vol in sessions)
-            {
-                try { vol.SetMute(LastMusicMuted, ref ctx); } catch { }
-            }
-        }
-
-        public void SampleAudioPeaks(out float masterPeak, out float leftPeak, out float rightPeak)
-        {
-            masterPeak = 0f; leftPeak = 0f; rightPeak = 0f;
-            if (_meter == null) return;
-            try
-            {
-                float p;
-                if (_meter.GetPeakValue(out p) == 0)
-                    masterPeak = Math.Max(0f, Math.Min(1f, p));
-                uint ch;
-                if (_meter.GetMeteringChannelCount(out ch) == 0 && ch >= 2)
-                {
-                    float[] peaks = new float[ch];
-                    if (_meter.GetChannelsPeakValues(ch, peaks) == 0)
-                    {
-                        leftPeak = Math.Max(0f, Math.Min(1f, peaks[0]));
-                        rightPeak = Math.Max(0f, Math.Min(1f, peaks[1]));
-                        return;
-                    }
-                }
-                leftPeak = masterPeak;
-                rightPeak = masterPeak;
-            }
-            catch { _meter = null; }
-        }
-
-        public bool RefreshState()
-        {
-            if (_endpoint == null) return false;
-            try
-            {
-                float scalar; bool muted;
-                _endpoint.GetMasterVolumeLevelScalar(out scalar);
-                _endpoint.GetMute(out muted);
-                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(scalar * 100.0f)));
-                bool changed = (pct != LastVolume) || (muted != LastMuted);
-                LastVolume = pct; LastMuted = muted;
-                return changed;
-            }
-            catch { _endpoint = null; return false; }
-        }
-
-        public void SetVolume(int percent)
-        {
-            int clamped = Math.Max(0, Math.Min(100, percent));
-            LastVolume = clamped;
-            if (_endpoint == null) InitializeEndpoint();
-            if (_endpoint != null)
-            {
-                try
-                {
-                    Guid ctx = Guid.Empty;
-                    _endpoint.SetMasterVolumeLevelScalar(clamped / 100.0f, ref ctx);
-                    if (clamped > 0 && LastMuted) { _endpoint.SetMute(false, ref ctx); LastMuted = false; }
-                }
-                catch { }
-            }
-        }
-
-        public void ToggleMute()
-        {
-            LastMuted = !LastMuted;
-            if (_endpoint == null) InitializeEndpoint();
-            if (_endpoint != null)
-            {
-                try { Guid ctx = Guid.Empty; _endpoint.SetMute(LastMuted, ref ctx); } catch { }
-            }
-        }
 
         internal static readonly HashSet<string> VideoPlayerProcessStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -1425,92 +1298,578 @@ namespace DynamicIslandWin
             "browser", "brave", "vivaldi", "arc", "zen", "waterfox", "thorium", "librewolf", "floorp", "whale"
         };
 
+        private static void SafeReleaseCom(object comObj)
+        {
+            if (comObj != null && Marshal.IsComObject(comObj))
+            {
+                try { Marshal.ReleaseComObject(comObj); } catch { }
+            }
+        }
+
+        private string ResolvePidStemCached(uint pid)
+        {
+            if (pid == 0) return "";
+            int now = Environment.TickCount;
+            if (unchecked(now - _pidNameCacheClearTick) > 20000)
+            {
+                _pidNameCache.Clear();
+                _pidNameCacheClearTick = now;
+            }
+            string cached;
+            if (_pidNameCache.TryGetValue(pid, out cached))
+                return cached;
+
+            string stem;
+            SystemSensors.TryQueryProcessPathFast(pid, out stem);
+            if (!string.IsNullOrEmpty(stem))
+                _pidNameCache[pid] = stem;
+            return stem ?? "";
+        }
+
+        public CoreAudioBridge()
+        {
+            LastVolume = 60;
+            LastMuted = false;
+            LastMusicVolume = 100;
+            LastMusicMuted = false;
+            _mtaThread = new Thread(MtaAudioWorkerLoop)
+            {
+                IsBackground = true,
+                Name = "DynamicIslandAudioMTA"
+            };
+            _mtaThread.SetApartmentState(ApartmentState.MTA);
+            _mtaThread.Start();
+        }
+
+        public void SetPeakSamplingDemand(bool active)
+        {
+            if (_wantPeakSampling != active)
+            {
+                _wantPeakSampling = active;
+                if (!active)
+                {
+                    _cachedPeakMaster = 0f;
+                    _cachedPeakLeft = 0f;
+                    _cachedPeakRight = 0f;
+                }
+                else
+                {
+                    _audioWake.Set();
+                }
+            }
+        }
+
+        public void InitializeEndpoint()
+        {
+            _pendingReinit = true;
+            _audioWake.Set();
+        }
+
+        private void CleanupEndpointUnsafe()
+        {
+            if (_endpoint != null && _renderSink != null)
+            {
+                try { _endpoint.UnregisterControlChangeNotify(_renderSink); } catch { }
+            }
+            SafeReleaseCom(_endpoint);
+            SafeReleaseCom(_meter);
+            SafeReleaseCom(_sessionMgr);
+            _endpoint = null;
+            _meter = null;
+            _sessionMgr = null;
+        }
+
+        private void InitializeEndpointOnMta()
+        {
+            lock (_comLock)
+            {
+                CleanupEndpointUnsafe();
+                IMMDeviceEnumerator enumerator = null;
+                IMMDevice device = null;
+                try
+                {
+                    enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                    if (enumerator.GetDefaultAudioEndpoint(0, 1, out device) == 0 && device != null)
+                    {
+                        Guid iidVol = typeof(IAudioEndpointVolume).GUID;
+                        object objVol;
+                        if (device.Activate(ref iidVol, 23, IntPtr.Zero, out objVol) == 0 && objVol != null)
+                        {
+                            _endpoint = (IAudioEndpointVolume)objVol;
+                            _renderSink = new AudioVolumeNotifySink(() =>
+                            {
+                                RefreshState();
+                                Action ev = OnAudioEndpointChanged;
+                                if (ev != null) { try { ev(); } catch { } }
+                            });
+                            try { _endpoint.RegisterControlChangeNotify(_renderSink); } catch { }
+                            RefreshStateUnsafe();
+                        }
+
+                        Guid iidMeter = typeof(IAudioMeterInformation).GUID;
+                        object objMeter;
+                        if (device.Activate(ref iidMeter, 23, IntPtr.Zero, out objMeter) == 0 && objMeter != null)
+                            _meter = (IAudioMeterInformation)objMeter;
+
+                        Guid iidSes = typeof(IAudioSessionManager2).GUID;
+                        object objSes;
+                        if (device.Activate(ref iidSes, 23, IntPtr.Zero, out objSes) == 0 && objSes != null)
+                            _sessionMgr = (IAudioSessionManager2)objSes;
+                    }
+                }
+                catch
+                {
+                    CleanupEndpointUnsafe();
+                }
+                finally
+                {
+                    SafeReleaseCom(device);
+                    SafeReleaseCom(enumerator);
+                }
+            }
+        }
+
+        private void MtaAudioWorkerLoop()
+        {
+            try { NativeWin32.CoInitializeEx(IntPtr.Zero, 0 /* COINIT_MULTITHREADED */); } catch { }
+            while (!_disposed)
+            {
+                try
+                {
+                    if (_pendingReinit)
+                    {
+                        _pendingReinit = false;
+                        InitializeEndpointOnMta();
+                    }
+
+                    int mv = Interlocked.Exchange(ref _pendingMasterVol, -1);
+                    int mm = Interlocked.Exchange(ref _pendingMasterMute, -1);
+                    if (mv >= 0 || mm >= 0)
+                    {
+                        lock (_comLock)
+                        {
+                            if (_endpoint == null) InitializeEndpointOnMta();
+                            if (_endpoint != null)
+                            {
+                                try
+                                {
+                                    Guid ctx = Guid.Empty;
+                                    if (mv >= 0)
+                                    {
+                                        _endpoint.SetMasterVolumeLevelScalar(mv / 100.0f, ref ctx);
+                                        if (mv > 0 && LastMuted && mm < 0)
+                                        {
+                                            _endpoint.SetMute(false, ref ctx);
+                                            LastMuted = false;
+                                        }
+                                    }
+                                    if (mm >= 0)
+                                        _endpoint.SetMute(mm == 1, ref ctx);
+                                }
+                                catch { _pendingReinit = true; }
+                            }
+                        }
+                    }
+
+                    int musV = Interlocked.Exchange(ref _pendingMusicVol, -1);
+                    int musM = Interlocked.Exchange(ref _pendingMusicMute, -1);
+                    if (musV >= 0 || musM >= 0)
+                    {
+                        string appId = _pendingMusicAppId;
+                        ApplyMusicVolumeOnMta(musV, musM, appId);
+                    }
+
+                    if (_wantPeakSampling)
+                        SamplePeaksOnMta();
+                }
+                catch { }
+
+                int sleepMs = _wantPeakSampling ? 22 : 2500;
+                _audioWake.WaitOne(sleepMs);
+            }
+
+            lock (_comLock) { CleanupEndpointUnsafe(); }
+        }
+
+        private void SamplePeaksOnMta()
+        {
+            lock (_comLock)
+            {
+                if (_meter == null) return;
+                try
+                {
+                    float master = 0f, left = 0f, right = 0f;
+                    float p;
+                    if (_meter.GetPeakValue(out p) == 0)
+                        master = Math.Max(0f, Math.Min(1f, p));
+                    uint ch;
+                    if (_meter.GetMeteringChannelCount(out ch) == 0 && ch >= 2)
+                    {
+                        uint capCh = Math.Min(ch, (uint)_peakBuf.Length);
+                        if (_meter.GetChannelsPeakValues(capCh, _peakBuf) == 0)
+                        {
+                            left = Math.Max(0f, Math.Min(1f, _peakBuf[0]));
+                            right = Math.Max(0f, Math.Min(1f, _peakBuf[1]));
+                            _cachedPeakMaster = master;
+                            _cachedPeakLeft = left;
+                            _cachedPeakRight = right;
+                            return;
+                        }
+                    }
+                    _cachedPeakMaster = master;
+                    _cachedPeakLeft = master;
+                    _cachedPeakRight = master;
+                }
+                catch
+                {
+                    SafeReleaseCom(_meter);
+                    _meter = null;
+                }
+            }
+        }
+
+        private List<ISimpleAudioVolume> AcquireMusicAudioSessionsLocked(string targetAppId)
+        {
+            var matched = new List<ISimpleAudioVolume>();
+            var fallbackMusic = new List<ISimpleAudioVolume>();
+            if (_sessionMgr == null) InitializeEndpointOnMta();
+            if (_sessionMgr == null) return matched;
+
+            string cleanTarget = (targetAppId ?? "").Trim();
+            if (cleanTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                cleanTarget = cleanTarget.Substring(0, cleanTarget.Length - 4);
+            string tLow = cleanTarget.ToLowerInvariant();
+
+            IAudioSessionEnumerator sesEnum = null;
+            try
+            {
+                if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null)
+                    return matched;
+                int count;
+                if (sesEnum.GetCount(out count) != 0)
+                    return matched;
+
+                for (int i = 0; i < count; i++)
+                {
+                    object raw = null;
+                    bool kept = false;
+                    try
+                    {
+                        if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
+                        var ctrl2 = raw as IAudioSessionControl2;
+                        var simpleVol = raw as ISimpleAudioVolume;
+                        if (ctrl2 == null || simpleVol == null) continue;
+
+                        uint pid;
+                        ctrl2.GetProcessId(out pid);
+                        if (pid == 0) continue;
+
+                        string procName = ResolvePidStemCached(pid);
+                        string sesId = "";
+                        try { ctrl2.GetSessionIdentifier(out sesId); } catch { }
+                        string combined = (procName + " " + sesId).ToLowerInvariant();
+
+                        if (!string.IsNullOrEmpty(tLow))
+                        {
+                            if (combined.Contains(tLow) ||
+                                ((tLow.Contains("яндекс") || tLow.Contains("yandex")) && (combined.Contains("яндекс") || combined.Contains("yandex"))))
+                            {
+                                matched.Add(simpleVol);
+                                kept = true;
+                                continue;
+                            }
+                        }
+
+                        for (int k = 0; k < MusicProcessKeywords.Length; k++)
+                        {
+                            if (combined.Contains(MusicProcessKeywords[k]))
+                            {
+                                fallbackMusic.Add(simpleVol);
+                                kept = true;
+                                break;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (!kept) SafeReleaseCom(raw);
+                    }
+                }
+            }
+            catch
+            {
+                SafeReleaseCom(_sessionMgr);
+                _sessionMgr = null;
+            }
+            finally
+            {
+                SafeReleaseCom(sesEnum);
+            }
+
+            if (matched.Count > 0)
+            {
+                for (int i = 0; i < fallbackMusic.Count; i++) SafeReleaseCom(fallbackMusic[i]);
+                return matched;
+            }
+            return fallbackMusic;
+        }
+
+        private static void ReleaseSessionList(List<ISimpleAudioVolume> list)
+        {
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++) SafeReleaseCom(list[i]);
+            list.Clear();
+        }
+
+        private void ApplyMusicVolumeOnMta(int volPct, int muteState, string targetAppId)
+        {
+            lock (_comLock)
+            {
+                List<ISimpleAudioVolume> sessions = AcquireMusicAudioSessionsLocked(targetAppId);
+                try
+                {
+                    Guid ctx = Guid.Empty;
+                    for (int i = 0; i < sessions.Count; i++)
+                    {
+                        try
+                        {
+                            if (volPct >= 0)
+                            {
+                                sessions[i].SetMasterVolume(volPct / 100.0f, ref ctx);
+                                if (volPct > 0 && LastMusicMuted && muteState < 0)
+                                {
+                                    sessions[i].SetMute(false, ref ctx);
+                                    LastMusicMuted = false;
+                                }
+                            }
+                            if (muteState >= 0)
+                                sessions[i].SetMute(muteState == 1, ref ctx);
+                        }
+                        catch { }
+                    }
+                }
+                finally
+                {
+                    ReleaseSessionList(sessions);
+                }
+            }
+        }
+
+        public void RefreshMusicVolume(string targetAppId)
+        {
+            if (Volatile.Read(ref _pendingMusicVol) >= 0 || Volatile.Read(ref _pendingMusicMute) >= 0) return;
+            lock (_comLock)
+            {
+                List<ISimpleAudioVolume> sessions = AcquireMusicAudioSessionsLocked(targetAppId);
+                try
+                {
+                    if (sessions.Count == 0) return;
+                    float level;
+                    bool mute;
+                    if (sessions[0].GetMasterVolume(out level) == 0)
+                        LastMusicVolume = Math.Max(0, Math.Min(100, (int)Math.Round(level * 100.0f)));
+                    if (sessions[0].GetMute(out mute) == 0)
+                        LastMusicMuted = mute;
+                }
+                catch { }
+                finally
+                {
+                    ReleaseSessionList(sessions);
+                }
+            }
+        }
+
+        public void SetMusicVolume(int percent, string targetAppId)
+        {
+            int clamped = Math.Max(0, Math.Min(100, percent));
+            LastMusicVolume = clamped;
+            if (clamped > 0 && LastMusicMuted) LastMusicMuted = false;
+            _pendingMusicAppId = targetAppId ?? "";
+            Interlocked.Exchange(ref _pendingMusicVol, clamped);
+            _audioWake.Set();
+        }
+
+        public void ToggleMusicMute(string targetAppId)
+        {
+            bool nextMute = !LastMusicMuted;
+            LastMusicMuted = nextMute;
+            _pendingMusicAppId = targetAppId ?? "";
+            Interlocked.Exchange(ref _pendingMusicMute, nextMute ? 1 : 0);
+            _audioWake.Set();
+        }
+
+        public void SampleAudioPeaks(out float masterPeak, out float leftPeak, out float rightPeak)
+        {
+            masterPeak = _cachedPeakMaster;
+            leftPeak = _cachedPeakLeft;
+            rightPeak = _cachedPeakRight;
+        }
+
+        private bool RefreshStateUnsafe()
+        {
+            if (_endpoint == null) return false;
+            try
+            {
+                float scalar; bool muted;
+                _endpoint.GetMasterVolumeLevelScalar(out scalar);
+                _endpoint.GetMute(out muted);
+                int pct = Math.Max(0, Math.Min(100, (int)Math.Round(scalar * 100.0f)));
+                bool changed = (pct != LastVolume) || (muted != LastMuted);
+                if (Volatile.Read(ref _pendingMasterVol) < 0) LastVolume = pct;
+                if (Volatile.Read(ref _pendingMasterMute) < 0) LastMuted = muted;
+                return changed;
+            }
+            catch
+            {
+                SafeReleaseCom(_endpoint);
+                _endpoint = null;
+                return false;
+            }
+        }
+
+        public bool RefreshState()
+        {
+            lock (_comLock)
+            {
+                return RefreshStateUnsafe();
+            }
+        }
+
+        public void SetVolume(int percent)
+        {
+            int clamped = Math.Max(0, Math.Min(100, percent));
+            LastVolume = clamped;
+            if (clamped > 0 && LastMuted) LastMuted = false;
+            Interlocked.Exchange(ref _pendingMasterVol, clamped);
+            _audioWake.Set();
+        }
+
+        public void ToggleMute()
+        {
+            bool nextMute = !LastMuted;
+            LastMuted = nextMute;
+            Interlocked.Exchange(ref _pendingMasterMute, nextMute ? 1 : 0);
+            _audioWake.Set();
+        }
+
         public void CheckActiveVideoAndBrowserAudio(out bool localVideoAudioActive, out bool browserAudioActive, out HashSet<uint> activeAudioPids)
         {
             localVideoAudioActive = false;
             browserAudioActive = false;
             activeAudioPids = new HashSet<uint>();
-            if (_sessionMgr == null) InitializeEndpoint();
-            if (_sessionMgr == null) return;
-            try
+            lock (_comLock)
             {
-                IAudioSessionEnumerator sesEnum;
-                if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) return;
-                int count;
-                if (sesEnum.GetCount(out count) != 0) return;
-
-                for (int i = 0; i < count; i++)
+                if (_sessionMgr == null) InitializeEndpointOnMta();
+                if (_sessionMgr == null) return;
+                IAudioSessionEnumerator sesEnum = null;
+                try
                 {
-                    object raw;
-                    if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
-                    var ctrl2 = raw as IAudioSessionControl2;
-                    if (ctrl2 == null) continue;
+                    if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) return;
+                    int count;
+                    if (sesEnum.GetCount(out count) != 0) return;
 
-                    int state;
-                    if (ctrl2.GetState(out state) != 0 || state != 1) continue; // 1 == AudioSessionStateActive
+                    for (int i = 0; i < count; i++)
+                    {
+                        object raw = null;
+                        try
+                        {
+                            if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
+                            var ctrl2 = raw as IAudioSessionControl2;
+                            if (ctrl2 == null) continue;
 
-                    uint pid;
-                    ctrl2.GetProcessId(out pid);
-                    if (pid == 0) continue;
-                    activeAudioPids.Add(pid);
+                            int state;
+                            if (ctrl2.GetState(out state) != 0 || state != 1) continue; // 1 == AudioSessionStateActive
 
-                    string pName = "";
-                    try { pName = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { }
-                    if (string.IsNullOrEmpty(pName)) continue;
+                            uint pid;
+                            ctrl2.GetProcessId(out pid);
+                            if (pid == 0) continue;
+                            activeAudioPids.Add(pid);
 
-                    if (VideoPlayerProcessStems.Contains(pName))
-                        localVideoAudioActive = true;
-                    else if (BrowserProcessStems.Contains(pName))
-                        browserAudioActive = true;
+                            string pName = ResolvePidStemCached(pid);
+                            if (string.IsNullOrEmpty(pName)) continue;
+
+                            if (VideoPlayerProcessStems.Contains(pName))
+                                localVideoAudioActive = true;
+                            else if (BrowserProcessStems.Contains(pName))
+                                browserAudioActive = true;
+                        }
+                        finally
+                        {
+                            SafeReleaseCom(raw);
+                        }
+                    }
+                }
+                catch
+                {
+                    SafeReleaseCom(_sessionMgr);
+                    _sessionMgr = null;
+                }
+                finally
+                {
+                    SafeReleaseCom(sesEnum);
                 }
             }
-            catch { _sessionMgr = null; }
         }
 
         public bool IsAnyAudioSessionActiveForKeywords(string[] keywords)
         {
             if (keywords == null || keywords.Length == 0) return false;
-            if (_sessionMgr == null) InitializeEndpoint();
-            if (_sessionMgr == null) return false;
-            try
+            lock (_comLock)
             {
-                IAudioSessionEnumerator sesEnum;
-                if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) return false;
-                int count;
-                if (sesEnum.GetCount(out count) != 0) return false;
-                for (int i = 0; i < count; i++)
+                if (_sessionMgr == null) InitializeEndpointOnMta();
+                if (_sessionMgr == null) return false;
+                IAudioSessionEnumerator sesEnum = null;
+                try
                 {
-                    object raw;
-                    if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
-                    var ctrl2 = raw as IAudioSessionControl2;
-                    if (ctrl2 == null) continue;
-                    int state;
-                    if (ctrl2.GetState(out state) != 0 || state != 1) continue;
-                    uint pid;
-                    ctrl2.GetProcessId(out pid);
-                    if (pid == 0) continue;
-                    string pName = "";
-                    try { pName = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { }
-                    string sesId = "";
-                    try { ctrl2.GetSessionIdentifier(out sesId); } catch { }
-                    string comb = (pName + " " + sesId).ToLowerInvariant();
-                    foreach (string kw in keywords)
+                    if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) return false;
+                    int count;
+                    if (sesEnum.GetCount(out count) != 0) return false;
+                    for (int i = 0; i < count; i++)
                     {
-                        if (!string.IsNullOrEmpty(kw) && comb.Contains(kw.ToLowerInvariant()))
-                            return true;
+                        object raw = null;
+                        try
+                        {
+                            if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
+                            var ctrl2 = raw as IAudioSessionControl2;
+                            if (ctrl2 == null) continue;
+                            int state;
+                            if (ctrl2.GetState(out state) != 0 || state != 1) continue;
+                            uint pid;
+                            ctrl2.GetProcessId(out pid);
+                            if (pid == 0) continue;
+                            string pName = ResolvePidStemCached(pid);
+                            string sesId = "";
+                            try { ctrl2.GetSessionIdentifier(out sesId); } catch { }
+                            string comb = (pName + " " + sesId).ToLowerInvariant();
+                            for (int k = 0; k < keywords.Length; k++)
+                            {
+                                string kw = keywords[k];
+                                if (!string.IsNullOrEmpty(kw) && comb.Contains(kw.ToLowerInvariant()))
+                                    return true;
+                            }
+                        }
+                        finally
+                        {
+                            SafeReleaseCom(raw);
+                        }
                     }
                 }
+                catch { }
+                finally
+                {
+                    SafeReleaseCom(sesEnum);
+                }
             }
-            catch { }
             return false;
         }
 
         public void Dispose()
         {
-            try { if (_endpoint != null && _renderSink != null) _endpoint.UnregisterControlChangeNotify(_renderSink); } catch { }
-            _endpoint = null;
-            _meter = null;
-            _sessionMgr = null;
+            _disposed = true;
+            try { _audioWake.Set(); } catch { }
+            try { if (_mtaThread != null && _mtaThread.IsAlive) _mtaThread.Join(180); } catch { }
+            lock (_comLock) { CleanupEndpointUnsafe(); }
+            try { _audioWake.Dispose(); } catch { }
         }
     }
 
