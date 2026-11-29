@@ -9855,6 +9855,187 @@ namespace DynamicIslandWin
         }
     }
 
+    public sealed class IslandContextMenuItem
+    {
+        public string Text;
+        public Action OnClick;
+        public bool IsSeparator;
+        public bool IsDestructive;
+    }
+
+    public sealed class IslandContextMenuForm : Form
+    {
+        private readonly List<IslandContextMenuItem> _items = new List<IslandContextMenuItem>();
+        private readonly List<RectangleF> _itemRects = new List<RectangleF>();
+        private int _hoverIdx = -1;
+        private readonly Font _font = new Font("Segoe UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private readonly StringFormat _sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
+        private const int PadX = 6;
+        private const int PadY = 6;
+        private const int ItemH = 30;
+        private const int SepH = 9;
+        private const int MenuW = 228;
+
+        public IslandContextMenuForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            BackColor = Color.FromArgb(19, 21, 28);
+            Deactivate += (s, e) => { try { Close(); } catch { } };
+            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { try { Close(); } catch { } } };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        public void AddItem(string text, Action onClick, bool isDestructive = false)
+        {
+            _items.Add(new IslandContextMenuItem { Text = text ?? "", OnClick = onClick, IsDestructive = isDestructive });
+        }
+
+        public void AddSeparator()
+        {
+            _items.Add(new IslandContextMenuItem { IsSeparator = true });
+        }
+
+        public void ShowAt(Point screenPt)
+        {
+            int totalH = PadY * 2;
+            _itemRects.Clear();
+            for (int i = 0; i < _items.Count; i++)
+            {
+                int h = _items[i].IsSeparator ? SepH : ItemH;
+                _itemRects.Add(new RectangleF(PadX, totalH - PadY, MenuW - PadX * 2, h));
+                totalH += h;
+            }
+            if (totalH < 24) totalH = 24;
+
+            Rectangle wa = Screen.FromPoint(screenPt).WorkingArea;
+            int x = Math.Max(wa.Left + 4, Math.Min(wa.Right - MenuW - 4, screenPt.X));
+            int y = Math.Max(wa.Top + 4, Math.Min(wa.Bottom - totalH - 4, screenPt.Y));
+            Size = new Size(MenuW, totalH);
+            Location = new Point(x, y);
+            try { Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, MenuW + 1, totalH + 1, 12, 12)); } catch { }
+            Show();
+            Activate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int next = -1;
+            for (int i = 0; i < _itemRects.Count; i++)
+            {
+                if (!_items[i].IsSeparator && _itemRects[i].Contains(e.Location))
+                {
+                    next = i;
+                    break;
+                }
+            }
+            if (next != _hoverIdx)
+            {
+                _hoverIdx = next;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIdx != -1) { _hoverIdx = -1; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            for (int i = 0; i < _itemRects.Count; i++)
+            {
+                if (!_items[i].IsSeparator && _itemRects[i].Contains(e.Location))
+                {
+                    Action cb = _items[i].OnClick;
+                    try { Close(); } catch { }
+                    if (cb != null) cb();
+                    return;
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            using (var bg = new SolidBrush(Color.FromArgb(19, 21, 28)))
+                g.FillRectangle(bg, ClientRectangle);
+
+            using (var border = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
+            {
+                var rc = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+                g.DrawRectangle(border, rc.X, rc.Y, rc.Width, rc.Height);
+            }
+
+            for (int i = 0; i < _items.Count; i++)
+            {
+                var item = _items[i];
+                var r = _itemRects[i];
+                if (item.IsSeparator)
+                {
+                    using (var sep = new Pen(Color.FromArgb(30, 255, 255, 255), 1f))
+                    {
+                        float sy = r.Y + r.Height * 0.5f;
+                        g.DrawLine(sep, r.X + 6f, sy, r.Right - 6f, sy);
+                    }
+                    continue;
+                }
+
+                bool hov = (i == _hoverIdx);
+                if (hov)
+                {
+                    Color hovCol = item.IsDestructive ? Color.FromArgb(54, 255, 69, 58) : Color.FromArgb(34, 255, 255, 255);
+                    using (var hb = new SolidBrush(hovCol))
+                    using (var gp = new GraphicsPath())
+                    {
+                        float rad = 7f * 2f;
+                        gp.AddArc(r.X, r.Y, rad, rad, 180, 90);
+                        gp.AddArc(r.Right - rad, r.Y, rad, rad, 270, 90);
+                        gp.AddArc(r.Right - rad, r.Bottom - rad, rad, rad, 0, 90);
+                        gp.AddArc(r.X, r.Bottom - rad, rad, rad, 90, 90);
+                        gp.CloseFigure();
+                        g.FillPath(hb, gp);
+                    }
+                }
+
+                Color txtCol = item.IsDestructive
+                    ? (hov ? Color.FromArgb(255, 105, 97) : Color.FromArgb(255, 85, 76))
+                    : (hov ? Color.White : Color.FromArgb(232, 235, 244));
+                using (var tb = new SolidBrush(txtCol))
+                {
+                    var trc = new RectangleF(r.X + 10f, r.Y, r.Width - 18f, r.Height);
+                    g.DrawString(item.Text, _font, tb, trc, _sf);
+                }
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            try { _font.Dispose(); _sf.Dispose(); } catch { }
+            base.OnFormClosed(e);
+        }
+    }
+
     public enum IslandMode { Idle, LiveActivity, Expanded }
 
     public sealed class DynamicIslandOverlayForm : Form
@@ -10010,7 +10191,7 @@ namespace DynamicIslandWin
         private RectangleF _rcSongClickZone;
         private RectangleF _rcPlayerBadge;
         private RectangleF _rcLikeBtn, _rcPrevBtn, _rcPlayBtn, _rcNextBtn, _rcProgressBar;
-        private RectangleF _rcMuteBtn, _rcVolSlider, _rcMusicMuteBtn, _rcMusicVolSlider, _rcPomoBtn, _rcSettingsBtn;
+        private RectangleF _rcMuteBtn, _rcVolSlider, _rcVolPctLabel, _rcMusicMuteBtn, _rcMusicVolSlider, _rcMusicVolPctLabel, _rcPomoBtn, _rcSettingsBtn;
         private RectangleF _rcPcVolCard, _rcMusicVolCard;
         private readonly List<KeyValuePair<RectangleF, PinnedAppItem>> _dockRects = new List<KeyValuePair<RectangleF, PinnedAppItem>>();
         private RectangleF _rcAddAppBtn;
@@ -10020,8 +10201,11 @@ namespace DynamicIslandWin
         private bool _draggingSeek = false;
 
         private int _displayVolume = -1;    // Instant display value during drag, -1 = use _audio.LastVolume
-
+        private int _displayMusicVolume = -1;
         private int _pendingVolumeSetMs = 0; // Last tick when volume was queued to WASAPI
+        private TextBox _volInputBox = null;
+        private bool _volInputIsMusic = false;
+        private bool _volInputCommitting = false;
 
         public DynamicIslandOverlayForm()
         {
@@ -11585,10 +11769,12 @@ namespace DynamicIslandWin
                 }
 
                 if (_rcMuteBtn.Contains(pt)) { _audio.ToggleMute(); RenderLayeredFrame(); return; }
+                if (_rcVolPctLabel.Width > 0 && _rcVolPctLabel.Contains(pt)) { BeginInlineVolumeInput(false); return; }
                 RectangleF volHit = RectangleF.Inflate(_rcVolSlider, 2f, 7f);
                 if (volHit.Contains(pt)) { _draggingVolume = true; UpdateVolumeFromCursor(pt.X); return; }
 
                 if (_rcMusicMuteBtn.Contains(pt)) { _audio.ToggleMusicMute(_currentMedia.AppId); RenderLayeredFrame(); return; }
+                if (_rcMusicVolPctLabel.Width > 0 && _rcMusicVolPctLabel.Contains(pt)) { BeginInlineVolumeInput(true); return; }
                 RectangleF musicVolHit = RectangleF.Inflate(_rcMusicVolSlider, 2f, 7f);
                 if (musicVolHit.Contains(pt)) { _draggingMusicVolume = true; UpdateMusicVolumeFromCursor(pt.X); return; }
 
@@ -11979,6 +12165,96 @@ namespace DynamicIslandWin
             ShowTrackedContextMenu(menu, screenPt);
         }
 
+        private void BeginInlineVolumeInput(bool isMusic)
+        {
+            if (_volInputBox == null)
+            {
+                _volInputBox = new TextBox
+                {
+                    Visible = false,
+                    BorderStyle = BorderStyle.None,
+                    BackColor = Color.FromArgb(24, 27, 36),
+                    ForeColor = Color.White,
+                    Font = new Font("Consolas", 11f, FontStyle.Bold, GraphicsUnit.Pixel),
+                    TextAlign = HorizontalAlignment.Center,
+                    MaxLength = 3
+                };
+                _volInputBox.KeyPress += (s, e) =>
+                {
+                    if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar)) e.Handled = true;
+                };
+                _volInputBox.KeyDown += (s, e) =>
+                {
+                    if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CommitInlineVolumeInput(true); }
+                    else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CommitInlineVolumeInput(false); }
+                };
+                _volInputBox.LostFocus += (s, e) => CommitInlineVolumeInput(true);
+                Controls.Add(_volInputBox);
+            }
+
+            RectangleF rc = isMusic ? _rcMusicVolPctLabel : _rcVolPctLabel;
+            if (rc.Width <= 4) return;
+            _volInputIsMusic = isMusic;
+            int curVal = isMusic ? _audio.LastMusicVolume : _audio.LastVolume;
+            _volInputBox.Text = curVal.ToString();
+            _volInputBox.SetBounds(
+                (int)Math.Round(rc.X),
+                (int)Math.Round(rc.Y + Math.Max(2f, (rc.Height - 16f) * 0.5f)),
+                Math.Max(28, (int)Math.Round(rc.Width)),
+                16);
+            Interlocked.Increment(ref _ownDialogOrMenuDepth);
+            _collapseTimer.Stop();
+            _volInputBox.Visible = true;
+            _volInputBox.BringToFront();
+            NativeWin32.ForceForegroundWindow(Handle);
+            _volInputBox.Focus();
+            _volInputBox.SelectAll();
+        }
+
+        private void CommitInlineVolumeInput(bool apply)
+        {
+            if (_volInputCommitting || _volInputBox == null || !_volInputBox.Visible) return;
+            _volInputCommitting = true;
+            try
+            {
+                string raw = (_volInputBox.Text ?? "").Trim();
+                _volInputBox.Visible = false;
+                if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
+                    Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
+
+                if (apply)
+                {
+                    int parsed;
+                    if (int.TryParse(raw, out parsed))
+                    {
+                        parsed = Math.Max(0, Math.Min(100, parsed));
+                        if (_volInputIsMusic)
+                        {
+                            _displayMusicVolume = parsed;
+                            _audio.SetMusicVolume(_currentMedia.AppId, parsed);
+                            _displayMusicVolume = -1;
+                        }
+                        else
+                        {
+                            _displayVolume = parsed;
+                            _audio.SetVolume(parsed);
+                            _displayVolume = -1;
+                        }
+                        RenderLayeredFrame();
+                    }
+                }
+                if (!_isHovered && _mode == IslandMode.Expanded)
+                {
+                    _collapseTimer.Interval = Math.Max(180, _config.collapse_delay_ms);
+                    _collapseTimer.Start();
+                }
+            }
+            finally
+            {
+                _volInputCommitting = false;
+            }
+        }
+
         private void UpdateVolumeFromCursor(float x)
         {
             if (_rcVolSlider.Width <= 0) return;
@@ -12186,12 +12462,12 @@ namespace DynamicIslandWin
 
         private void ShowDockContextMenu(PinnedAppItem item, Point screenPt)
         {
-            var menu = new ContextMenuStrip();
-            menu.Items.Add("Запустить " + item.name, null, (s, e) => LaunchPinnedApp(item));
+            var menu = new IslandContextMenuForm();
+            menu.AddItem("Запустить " + item.name, () => LaunchPinnedApp(item));
             int idx = _config.pinned_apps.FindIndex(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
             if (idx > 0)
             {
-                menu.Items.Add("← Переместить левее", null, (s, e) =>
+                menu.AddItem("← Переместить левее", () =>
                 {
                     int cur = _config.pinned_apps.FindIndex(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
                     if (cur > 0)
@@ -12206,7 +12482,7 @@ namespace DynamicIslandWin
             }
             if (idx >= 0 && idx < _config.pinned_apps.Count - 1)
             {
-                menu.Items.Add("→ Переместить правее", null, (s, e) =>
+                menu.AddItem("→ Переместить правее", () =>
                 {
                     int cur = _config.pinned_apps.FindIndex(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
                     if (cur >= 0 && cur < _config.pinned_apps.Count - 1)
@@ -12219,14 +12495,28 @@ namespace DynamicIslandWin
                     }
                 });
             }
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Открепить из дока", null, (s, e) =>
+            menu.AddSeparator();
+            menu.AddItem("Открепить из дока", () =>
             {
                 _config.pinned_apps.RemoveAll(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
                 ConfigManager.Save(_config);
                 RenderLayeredFrame();
-            });
-            ShowTrackedContextMenu(menu, screenPt);
+            }, isDestructive: true);
+
+            Interlocked.Increment(ref _ownDialogOrMenuDepth);
+            _collapseTimer.Stop();
+            menu.FormClosed += (s, e) =>
+            {
+                if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
+                    Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
+                if (!_isHovered && _mode == IslandMode.Expanded)
+                {
+                    _collapseTimer.Interval = Math.Max(180, _config.collapse_delay_ms);
+                    _collapseTimer.Start();
+                }
+                AssertIslandTopMostSafe(false, false);
+            };
+            menu.ShowAt(screenPt);
         }
 
         public void ShowUpdateDialog(bool manual, IWin32Window owner)
