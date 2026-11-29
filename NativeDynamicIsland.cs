@@ -12003,20 +12003,23 @@ namespace DynamicIslandWin
             _hiddenByFullscreen = wantAutoHideFs && fullyHiddenFade;
             _hiddenByVideo = wantAutoHideVideo && fullyHiddenFade;
 
-            // STRICT Z-ORDER GUARD: Keep Island strictly HWND_TOPMOST above normal & topmost windows, respecting exceptions & zero focus steal
-            bool nowSuppressedZ = ShouldSuppressTopMostAssertion();
+            // STRICT Z-ORDER GUARD: Event-driven via _winEventProc; reconcile periodically every 1.6s instead of every 14ms frame!
             int nowZTick = Environment.TickCount;
-            if (_wasSuppressedTopMost && !nowSuppressedZ)
+            if (unchecked(nowZTick - _lastZOrderCheckTick) >= 1600 || (wantAutoHideAny != _wasSuppressedTopMost))
             {
-                _lastZOrderCheckTick = nowZTick;
-                AssertIslandTopMostSafe(true, false);
+                bool nowSuppressedZ = ShouldSuppressTopMostAssertion();
+                if (_wasSuppressedTopMost && !nowSuppressedZ)
+                {
+                    _lastZOrderCheckTick = nowZTick;
+                    AssertIslandTopMostSafe(true, false);
+                }
+                else if (!nowSuppressedZ)
+                {
+                    _lastZOrderCheckTick = nowZTick;
+                    AssertIslandTopMostSafe(false, false);
+                }
+                _wasSuppressedTopMost = nowSuppressedZ;
             }
-            else if (!nowSuppressedZ && unchecked(nowZTick - _lastZOrderCheckTick) >= 380)
-            {
-                _lastZOrderCheckTick = nowZTick;
-                AssertIslandTopMostSafe(false, false);
-            }
-            _wasSuppressedTopMost = nowSuppressedZ;
 
             // MODULE 3: Ghost Mode & Smart Cursor Reaction (35px proximity buffer, 20% opacity, -5px lift, click-through until 500ms center dwell / Alt+Space / LCtrl/LAlt)
             if (_config.enable_ghost_mode && _mode != IslandMode.Expanded && !_lctrlHeld && !_isResizingWithLCtrl && !wantAutoHideAny)
@@ -12142,6 +12145,10 @@ namespace DynamicIslandWin
 
             bool wantCompactEq = (_config.eq_style != "Выкл" && _config.eq_style != "Off");
             bool wantExpEq = (_config.exp_eq_style != "Выкл" && _config.exp_eq_style != "Off");
+            bool eqVisible = ((wantCompactEq && _curProg < 0.95f) || (wantExpEq && _curProg > 0.05f));
+            bool shouldSamplePeaks = !gameThrottle && !wantAutoHideAny && !_hiddenByFullscreen && !_hiddenByVideo &&
+                                     eqVisible && (_currentMedia.IsPlaying || _mode == IslandMode.Expanded);
+            _audio.SetPeakSamplingDemand(shouldSamplePeaks);
             if (!gameThrottle && (wantCompactEq || wantExpEq))
             {
                 float masterPeak, leftPeak, rightPeak;
@@ -12333,21 +12340,23 @@ namespace DynamicIslandWin
 
             if ((_hiddenByFullscreen || _hiddenByVideo) && !_isAnimating)
             {
-                if (_frameTimer.Interval != 380) _frameTimer.Interval = 380;
+                _audio.SetPeakSamplingDemand(false);
+                if (_frameTimer.Interval != 400) _frameTimer.Interval = 400;
                 return;
             }
 
             if (needsRedraw)
                 RenderLayeredFrame();
 
-            bool cursorNearTop = (localPt.Y >= -20 && localPt.Y <= 125 && localPt.X >= 80 && localPt.X <= CanvasW - 80);
+            RectangleF hoverProx = RectangleF.Inflate(pill, 42f, 38f);
+            bool cursorInHoverZone = hoverProx.Contains(localPt.X, localPt.Y);
             bool activeVisuals = _isAnimating || _isHovered || _lctrlHeld || _isResizingWithLCtrl ||
                                  _mode != IslandMode.Idle || _bgEngine.IsAnimated ||
-                                 (_currentMedia.IsPlaying && (_config.eq_style != "Выкл" || _config.exp_eq_style != "Выкл")) ||
+                                 (_currentMedia.IsPlaying && eqVisible) ||
                                  _watchdog.IsActiveDownloadDetected || _watchdog.IsCountdownActive || _updater.IsDownloading;
 
-            int desiredInterval = (activeVisuals || cursorNearTop) ? 14 : 220;
-            if (gameThrottle) desiredInterval = 120;
+            int desiredInterval = activeVisuals ? 14 : (cursorInHoverZone ? 28 : 260);
+            if (gameThrottle) desiredInterval = 180;
             if (_frameTimer.Interval != desiredInterval)
                 _frameTimer.Interval = desiredInterval;
         }
@@ -12389,12 +12398,11 @@ namespace DynamicIslandWin
 
                     if (IsHandleCreated)
                     {
-                        Screen[] screens = Screen.AllScreens;
-                        if (screens.Length > 0)
+                        Screen monScreen = _cachedActiveScreen ?? Screen.PrimaryScreen;
+                        if (monScreen != null)
                         {
-                            int idx = Math.Max(0, Math.Min(_config.monitor_index, screens.Length - 1));
                             bool definiteNonGameFg;
-                            bool fsRaw = SystemSensors.IsForegroundFullscreenGame(Handle, screens[idx], out definiteNonGameFg);
+                            bool fsRaw = SystemSensors.IsForegroundFullscreenGame(Handle, monScreen, out definiteNonGameFg);
                             int nowFs = Environment.TickCount;
                             bool fsNow;
                             if (fsRaw)
