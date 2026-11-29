@@ -1904,7 +1904,7 @@ namespace DynamicIslandWin
                 try
                 {
                     IAudioSessionEnumerator sesEnum;
-                    if (mgrs[m].GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
+                    if (mgrs[m].Value.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
                     int count;
                     if (sesEnum.GetCount(out count) != 0) continue;
 
@@ -1915,6 +1915,10 @@ namespace DynamicIslandWin
                         var ctrl2 = raw as IAudioSessionControl2;
                         var simpleVol = raw as ISimpleAudioVolume;
                         if (ctrl2 == null || simpleVol == null) continue;
+                        if (ctrl2.IsSystemSoundsSession() == 0) continue;
+
+                        int state;
+                        if (ctrl2.GetState(out state) != 0 || state == 2) continue;
 
                         uint pid;
                         ctrl2.GetProcessId(out pid);
@@ -1926,6 +1930,9 @@ namespace DynamicIslandWin
                         {
                             try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = ""; }
                         }
+                        if (string.IsNullOrWhiteSpace(procName))
+                            procName = ExtractSessionFallbackName(ctrl2, pid);
+
                         if (string.Equals((procName ?? "").Trim(), normKey, StringComparison.OrdinalIgnoreCase))
                         {
                             try
@@ -1960,7 +1967,7 @@ namespace DynamicIslandWin
                 try
                 {
                     IAudioSessionEnumerator sesEnum;
-                    if (mgrs[m].GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
+                    if (mgrs[m].Value.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
                     int count;
                     if (sesEnum.GetCount(out count) != 0) continue;
 
@@ -1974,14 +1981,22 @@ namespace DynamicIslandWin
                         if (ctrl2.IsSystemSoundsSession() == 0) continue;
 
                         int state;
-                        if (ctrl2.GetState(out state) != 0 || state != 1) continue;
+                        if (ctrl2.GetState(out state) != 0 || state == 2) continue;
 
                         uint pid;
                         ctrl2.GetProcessId(out pid);
                         if (pid == 0 || pid == selfPid) continue;
+                        if (state == 0 && !IsProcessAliveOrProtected(pid)) continue;
 
                         string procName;
                         SystemSensors.TryQueryProcessPathFast(pid, out procName);
+                        if (string.IsNullOrWhiteSpace(procName))
+                        {
+                            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = ""; }
+                        }
+                        if (string.IsNullOrWhiteSpace(procName))
+                            procName = ExtractSessionFallbackName(ctrl2, pid);
+
                         if (!string.IsNullOrWhiteSpace(procName))
                         {
                             string pk = procName.Trim().ToLowerInvariant();
@@ -5197,6 +5212,23 @@ namespace DynamicIslandWin
 
     internal static class NativeWin32
     {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", EntryPoint = "CloseHandle", SetLastError = true)]
+        public static extern bool CloseHandleNative(IntPtr hObject);
+
+        public static IntPtr OpenProcessLimited(uint pid)
+        {
+            return OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+        }
+
+        [DllImport("ole32.dll")]
+        public static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
         public const uint MONITOR_DEFAULTTONEAREST = 2;
 
         [DllImport("user32.dll")]
@@ -9945,10 +9977,10 @@ namespace DynamicIslandWin
                     float txtW = Math.Max(60f, toggleRc.Left - (icoRc.Right + 8f) - 6f);
                     string subTxt = !app.SupportsMute
                         ? "Мьют сессии недоступен"
-                        : (app.IsMuted ? "● Замучен только здесь" : "● Микрофон активен");
+                        : (app.IsMuted ? "● Замучен только здесь" : (app.IsCapturingNow ? "● Микрофон активен" : "○ Сессия готова"));
                     Color subCol = !app.SupportsMute
                         ? colMuted
-                        : (app.IsMuted ? Color.FromArgb(255, 95, 86) : Color.FromArgb(48, 209, 88));
+                        : (app.IsMuted ? Color.FromArgb(255, 95, 86) : (app.IsCapturingNow ? Color.FromArgb(48, 209, 88) : colMuted));
 
                     using (var nb = new SolidBrush(colWhite))
                     using (var sb = new SolidBrush(subCol))
@@ -11357,6 +11389,7 @@ namespace DynamicIslandWin
 
         private void BackgroundPollingLoop()
         {
+            try { NativeWin32.CoInitializeEx(IntPtr.Zero, 0 /* COINIT_MULTITHREADED */); } catch { }
             PerformanceCounter cpuCounter = null;
             try { cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total"); cpuCounter.NextValue(); }
             catch { cpuCounter = null; }
