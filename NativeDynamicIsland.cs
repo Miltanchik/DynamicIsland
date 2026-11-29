@@ -6712,6 +6712,28 @@ namespace DynamicIslandWin
             }
             catch { }
         }
+
+        public static void SetRoundedRegionSafe(Control ctrl, int w, int h, int radius)
+        {
+            if (ctrl == null) return;
+            IntPtr hrgn = IntPtr.Zero;
+            try
+            {
+                hrgn = CreateRoundRectRgn(0, 0, w, h, radius, radius);
+                if (hrgn != IntPtr.Zero)
+                {
+                    Region newRgn = Region.FromHrgn(hrgn);
+                    Region oldRgn = ctrl.Region;
+                    ctrl.Region = newRgn;
+                    if (oldRgn != null) { try { oldRgn.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hrgn != IntPtr.Zero) { try { DeleteObject(hrgn); } catch { } }
+            }
+        }
     }    // =========================================================================
     // 5. APPLE macOS SEQUOIA / iOS 18 CUSTOM-DRAWN SETTINGS STUDIO
     // =========================================================================
@@ -7664,7 +7686,7 @@ namespace DynamicIslandWin
             if (IsDownloading) return;
             if (string.IsNullOrEmpty(DownloadUrl))
             {
-                try { Process.Start(new ProcessStartInfo(string.IsNullOrEmpty(ReleasePageUrl) ? ("https://github.com/" + DefaultRepo + "/tree/main/release") : ReleasePageUrl) { UseShellExecute = true }); } catch { }
+                try { using (Process.Start(new ProcessStartInfo(string.IsNullOrEmpty(ReleasePageUrl) ? ("https://github.com/" + DefaultRepo + "/tree/main/release") : ReleasePageUrl) { UseShellExecute = true })) { } } catch { }
                 return;
             }
 
@@ -7747,7 +7769,7 @@ namespace DynamicIslandWin
                     State = UpdateCheckState.Installing;
                     Raise();
 
-                    Process.Start(new ProcessStartInfo { FileName = finalFile, Arguments = "--silent", UseShellExecute = false });
+                    using (Process.Start(new ProcessStartInfo { FileName = finalFile, Arguments = "--silent", UseShellExecute = false })) { }
                     Thread.Sleep(400);
                     Action rh = RestartRequested;
                     if (rh != null) rh();
@@ -7863,6 +7885,10 @@ namespace DynamicIslandWin
         {
             try { _um.OnStateChanged -= _stateHandler; } catch { }
             try { _animTimer.Stop(); _animTimer.Dispose(); } catch { }
+            try { _fTitle.Dispose(); _fHuge.Dispose(); _fMono.Dispose(); _fTiny.Dispose(); _fBody.Dispose(); _fBtn.Dispose(); _fHead.Dispose(); } catch { }
+            try { _sfC.Dispose(); _sfL.Dispose(); } catch { }
+            try { if (Icon != null) { Icon oldIco = Icon; Icon = null; oldIco.Dispose(); } } catch { }
+            try { if (Region != null) { Region oldRgn = Region; Region = null; oldRgn.Dispose(); } } catch { }
             base.OnFormClosed(e);
         }
 
