@@ -1,8 +1,8 @@
 {
   "version": "3.5.4",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "3dec5640ba030d7c0e2937953b2c94a72a752b2ae1a12e1dd0eb3ac86e02c684",
+  "sha256": "72d4c940b9df7a132f9b4de602d34294b1a8a9db3d2323dcbbb0987823ab096e",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-11-29T20:12:01+03:00",
-  "changelog": "Dynamic Island v3.5.4: исправлен запуск воспроизведения по кнопке Play в острове при открытом плеере без активной SMTC-сессии (GetSessions + автоопределение открытого плеера + тихий вызов кнопки Play через IA2/UIA + фолбэк команд)"
+  "published_at": "2026-11-29T20:15:48+03:00",
+  "changelog": "Dynamic Island v3.5.4: исправлен запуск воспроизведения по кнопке Play в острове при открытом плеере без активной SMTC-сессии (GetSessions + автоопределение открытого плеера + тихое закрытие промо-модалки + вызов кнопки Play через IA2/UIA)"
 }
