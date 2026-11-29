@@ -7199,7 +7199,6 @@ namespace DynamicIslandWin
         private int _inlineMin = 0, _inlineMax = 100;
         private bool _inlineCommitting = false;
 
-        private readonly string[] _railCodes = { "01", "02", "03", "04" };
         private readonly string[] _railTitles =
         {
             "ФИЗИКА И ФОРМА",
@@ -7286,22 +7285,28 @@ namespace DynamicIslandWin
             _stageTimer.Start();
         }
 
-        protected override void OnKeyDown(KeyEventArgs e)
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            base.OnKeyDown(e);
-            if (_inlineBox != null && _inlineBox.Visible) return;
+            if ((_inlineBox != null && (_inlineBox.Visible || _inlineBox.Focused)) || (ActiveControl is TextBox))
+                return base.ProcessCmdKey(ref msg, keyData);
+
             int tab = -1;
-            if (e.KeyCode == Keys.D1 || e.KeyCode == Keys.NumPad1) tab = 0;
-            else if (e.KeyCode == Keys.D2 || e.KeyCode == Keys.NumPad2) tab = 1;
-            else if (e.KeyCode == Keys.D3 || e.KeyCode == Keys.NumPad3) tab = 2;
-            else if (e.KeyCode == Keys.D4 || e.KeyCode == Keys.NumPad4) tab = 3;
-            if (tab >= 0 && tab != _activeTab)
+            if (keyData == Keys.D1 || keyData == Keys.NumPad1) tab = 0;
+            else if (keyData == Keys.D2 || keyData == Keys.NumPad2) tab = 1;
+            else if (keyData == Keys.D3 || keyData == Keys.NumPad3) tab = 2;
+            else if (keyData == Keys.D4 || keyData == Keys.NumPad4) tab = 3;
+
+            if (tab >= 0)
             {
-                CommitInlineInput(true);
-                _activeTab = tab;
-                Invalidate();
-                e.Handled = true;
+                if (tab != _activeTab)
+                {
+                    CommitInlineInput(true);
+                    _activeTab = tab;
+                    Invalidate();
+                }
+                return true;
             }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         private void RouteFilterQuery(string q)
@@ -7659,7 +7664,7 @@ namespace DynamicIslandWin
         // =====================================================================
         // REUSABLE CUSTOM CONTROLS (Zero System Widgets, Zero Blur, 1px Borders)
         // =====================================================================
-        private void DrawBentoCell(Graphics g, RectangleF rc, string code, string title, string rightMeta = "")
+        private void DrawBentoCell(Graphics g, RectangleF rc, string title, string rightMeta = "")
         {
             bool hovered = rc.Contains(_mousePt) && _draggingSlider == null && !_draggingSpatialPad;
             bool filterHit = MatchesFilter(title) || MatchesFilter(rightMeta);
@@ -7677,12 +7682,11 @@ namespace DynamicIslandWin
             using (var divPen = new Pen(ColBorder, 1f))
                 g.DrawLine(divPen, rc.X + 1f, rc.Y + headH, rc.Right - 1f, rc.Y + headH);
 
-            using (var codeBr = new SolidBrush(ColAccent))
             using (var titleBr = new SolidBrush(ColTextMuted))
             using (var metaBr = new SolidBrush(ColTextDim))
             {
-                g.DrawString("[" + code + "]", _fMonoTiny, codeBr, new RectangleF(rc.X + 10f, rc.Y, 48f, headH), _sfLeft);
-                g.DrawString(title, _fBentoHeader, titleBr, new RectangleF(rc.X + 54f, rc.Y, rc.Width - 130f, headH), _sfLeft);
+                float rightReserve = string.IsNullOrEmpty(rightMeta) ? 16f : 134f;
+                g.DrawString(title, _fBentoHeader, titleBr, new RectangleF(rc.X + 10f, rc.Y, rc.Width - rightReserve, headH), _sfLeft);
                 if (!string.IsNullOrEmpty(rightMeta))
                     g.DrawString(rightMeta, _fMonoTiny, metaBr, new RectangleF(rc.Right - 130f, rc.Y, 120f, headH), _sfRight);
             }
@@ -7956,7 +7960,6 @@ namespace DynamicIslandWin
         private void DrawModuleCartridgeSlot(
             Graphics g,
             RectangleF rc,
-            string modCode,
             string title,
             string subState,
             bool enabled,
@@ -7992,21 +7995,17 @@ namespace DynamicIslandWin
                     g.FillRectangle(barBr, rc.X + 1f, rc.Y + 8f, 3f, rc.Height - 16f);
             }
 
-            // Top-left module code + Top-right LED status lamp
-            using (var codeBr = new SolidBrush(enabled ? ColAccent : ColTextDim))
-                g.DrawString(modCode, _fMonoTiny, codeBr, new RectangleF(rc.X + 10f, rc.Y + 6f, 68f, 13f), _sfLeft);
-
             Color ledCol = enabled ? ColLime : ColInkAlpha(55);
             float ledRightOffset = hasInspector ? 34f : 12f;
             using (var ledBr = new SolidBrush(ledCol))
-                g.FillEllipse(ledBr, rc.Right - ledRightOffset - 6f, rc.Y + 9f, 6f, 6f);
+                g.FillEllipse(ledBr, rc.Right - ledRightOffset - 6f, rc.Y + 11f, 6f, 6f);
 
             // Title & live subState
             using (var tBr = new SolidBrush(enabled ? ColTextMain : ColTextMuted))
             using (var sBr = new SolidBrush(enabled ? ColTextMuted : ColTextDim))
             {
-                g.DrawString(title, _fLabel, tBr, new RectangleF(rc.X + 10f, rc.Y + 21f, rc.Width - (hasInspector ? 42f : 16f), 18f), _sfLeft);
-                g.DrawString(subState, _fMonoTiny, sBr, new RectangleF(rc.X + 10f, rc.Y + 41f, rc.Width - (hasInspector ? 42f : 16f), 15f), _sfLeft);
+                g.DrawString(title, _fLabel, tBr, new RectangleF(rc.X + 10f, rc.Y + 12f, rc.Width - (hasInspector ? 48f : 24f), 19f), _sfLeft);
+                g.DrawString(subState, _fMonoTiny, sBr, new RectangleF(rc.X + 10f, rc.Y + 35f, rc.Width - (hasInspector ? 42f : 16f), 16f), _sfLeft);
             }
 
             if (hasInspector && onOpenInspector != null)
