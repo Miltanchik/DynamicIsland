@@ -11188,10 +11188,37 @@ namespace DynamicIslandWin
         private VaultCaptureItem _pendingDragVaultItem = null;
         private Point _vaultDragStartPt;
 
-        private readonly uint _ourProcessId = (uint)Process.GetCurrentProcess().Id;
+        private readonly uint _ourProcessId = ResolveCurrentProcessIdFast();
+        private static uint ResolveCurrentProcessIdFast()
+        {
+            try { using (var p = Process.GetCurrentProcess()) return (uint)p.Id; } catch { return 0; }
+        }
         private int _ownDialogOrMenuDepth = 0;
         private int _lastZOrderCheckTick = 0;
         private bool _wasSuppressedTopMost = false;
+        private int _cachedMonWorkW = CanvasW - 24;
+        private int _cachedMonWorkH = CanvasH - 28;
+        private Screen _cachedActiveScreen = null;
+        private int _lastDragRenderTick = 0;
+        private volatile bool _optimisticPlayValue = false;
+        private volatile int _optimisticPlayStateUntilTick = 0;
+        private readonly object _iconLock = new object();
+        private readonly HashSet<string> _iconPending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private int _prevDirtyTop = 0;
+        private int _prevDirtyBottom = CanvasH;
+        private Bitmap _cachedCapsuleBmp = null;
+        private string _cachedCapsuleKey = "";
+        private RectangleF _cachedCapsuleBlitRc = RectangleF.Empty;
+        private readonly List<VaultCaptureItem> _reusableVaultList = new List<VaultCaptureItem>(28);
+        private ImageAttributes _thumbWrapAttrs = null;
+        [ThreadStatic] private static SolidBrush _tsShadowBr;
+        [ThreadStatic] private static SolidBrush _tsFgBr;
+        [ThreadStatic] private static SolidBrush _tsTempBr1;
+        [ThreadStatic] private static SolidBrush _tsTempBr2;
+        private PointF[] _compactWavePts1 = new PointF[16];
+        private PointF[] _compactWavePts2 = new PointF[16];
+        private PointF[] _expWavePts1 = new PointF[52];
+        private PointF[] _expWavePts2 = new PointF[52];
         private volatile bool _isVideoPlayingActive = false;
         private volatile bool _hiddenByVideo = false;
         private int _pressedDockIndex = -1;
@@ -11323,6 +11350,7 @@ namespace DynamicIslandWin
             _pomoTimer.Tick += OnPomodoroSecond;
 
             PositionOnMonitor(_config.monitor_index);
+            PrewarmPinnedAppIconsAsync();
 
             _bgWorkerThread = new Thread(BackgroundPollingLoop)
             {
@@ -11375,19 +11403,8 @@ namespace DynamicIslandWin
             float minW = (float)Math.Ceiling(450f * Math.Max(0.92f, Math.Min(1.42f, s)));
             float minH = (float)Math.Ceiling((hasRow4 ? 206f : 176f) * Math.Max(0.92f, Math.Min(1.44f, s)));
 
-            int monW = CanvasW - 24;
-            int monH = CanvasH - 28;
-            try
-            {
-                Screen[] scrs = Screen.AllScreens;
-                if (scrs.Length > 0)
-                {
-                    int idx = Math.Max(0, Math.Min(_config.monitor_index, scrs.Length - 1));
-                    monW = Math.Min(monW, scrs[idx].WorkingArea.Width - 16);
-                    monH = Math.Min(monH, scrs[idx].WorkingArea.Height - 24);
-                }
-            }
-            catch { }
+            int monW = Math.Min(CanvasW - 24, _cachedMonWorkW);
+            int monH = Math.Min(CanvasH - 28, _cachedMonWorkH);
 
             effW = Math.Min(monW, Math.Max(_config.expanded_width, minW));
             effH = Math.Min(monH, Math.Max(_config.expanded_height, minH));
@@ -11466,11 +11483,21 @@ namespace DynamicIslandWin
             try { if (IsHandleCreated) NativeWin32.UnregisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND); } catch { }
             try { _screenshotVault.Dispose(); } catch { }
             try { _audio.Dispose(); } catch { }
-            foreach (var kv in _iconCache)
+            try { _bgEngine.Dispose(); } catch { }
+            try { if (_cachedCapsuleBmp != null) { _cachedCapsuleBmp.Dispose(); _cachedCapsuleBmp = null; } } catch { }
+            try { if (_thumbWrapAttrs != null) { _thumbWrapAttrs.Dispose(); _thumbWrapAttrs = null; } } catch { }
+            try { _sfCenter.Dispose(); _sfLeft.Dispose(); _sfRight.Dispose(); } catch { }
+            try { if (Icon != null) { Icon oldIco = Icon; Icon = null; oldIco.Dispose(); } } catch { }
+            try { if (_relayoutTimer != null) { _relayoutTimer.Stop(); _relayoutTimer.Dispose(); _relayoutTimer = null; } } catch { }
+            try { if (_volInputBox != null && _volInputBox.Font != null) _volInputBox.Font.Dispose(); } catch { }
+            lock (_iconLock)
             {
-                if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
+                foreach (var kv in _iconCache)
+                {
+                    if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
+                }
+                _iconCache.Clear();
             }
-            _iconCache.Clear();
             try
             {
                 if (_dibGraphics != null) { _dibGraphics.Dispose(); _dibGraphics = null; }
@@ -11515,6 +11542,8 @@ namespace DynamicIslandWin
                 catch { Application.Exit(); }
             };
             _audio.OnAudioEndpointChanged += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
+            MultiPlayerMediaController.OnSmtcSessionOrMediaChanged += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
+            MultiPlayerMediaController.OnAsyncCoverArtReady += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             SystemEvents.SessionEnding += (s, args) =>
             {
@@ -11744,6 +11773,9 @@ namespace DynamicIslandWin
             if (screens.Length == 0) return;
             int idx = Math.Max(0, Math.Min(monitorIdx, screens.Length - 1));
             _config.monitor_index = idx;
+            _cachedActiveScreen = screens[idx];
+            _cachedMonWorkW = Math.Max(320, screens[idx].WorkingArea.Width - 16);
+            _cachedMonWorkH = Math.Max(180, screens[idx].WorkingArea.Height - 24);
             Rectangle bounds = screens[idx].Bounds;
             int x = bounds.X + (bounds.Width - CanvasW) / 2 + _config.horizontal_offset;
             int y = bounds.Y - 14;
@@ -11832,11 +11864,15 @@ namespace DynamicIslandWin
         {
             _collapseTimer.Stop();
             _liveBannerText = "";
-            if (_expandedPage == 0 && !_isFullscreenAppActive)
+            if (_expandedPage == 0 && !_isFullscreenAppActive && unchecked(Environment.TickCount - _lastLikeSyncTick) > 8000)
             {
                 MediaSessionSnapshot snapNow;
                 lock (_stateLock) { snapNow = _currentMedia; }
-                PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult);
+                if (snapNow != null && !string.IsNullOrEmpty(PlayerFavoriteEngine.BuildTrackKey(snapNow)))
+                {
+                    _lastLikeSyncTick = Environment.TickCount;
+                    PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult);
+                }
             }
             float ew, eh;
             GetEffectiveExpandedBounds(out ew, out eh);
@@ -11860,9 +11896,7 @@ namespace DynamicIslandWin
             if (_disposing || _isSystemSuspended || islandHwnd == IntPtr.Zero) return;
             try
             {
-                Screen[] scrs = Screen.AllScreens;
-                if (scrs.Length == 0) return;
-                Screen monScr = scrs[Math.Max(0, Math.Min(_config.monitor_index, scrs.Length - 1))];
+                Screen monScr = _cachedActiveScreen ?? Screen.PrimaryScreen;
 
                 bool defNonGame;
                 bool fsRaw = SystemSensors.IsForegroundFullscreenGame(islandHwnd, monScr, out defNonGame);
