@@ -11806,7 +11806,6 @@ namespace DynamicIslandWin
                         var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx);
                         if (players != null && players.Count > 0 && active != null && active.NativeSession != null)
                         {
-                            MultiPlayerMediaController.EnsureCoverLoaded(active);
                             lock (_stateLock)
                             {
                                 _allPlayers = players;
