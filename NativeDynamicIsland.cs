@@ -990,6 +990,13 @@ namespace DynamicIslandWin
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     internal class MMDeviceEnumeratorComObject { }
 
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out uint pcDevices);
+        [PreserveSig] int Item(uint nDevice, out IMMDevice ppDevice);
+    }
+
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDeviceEnumerator
     {
@@ -4996,6 +5003,23 @@ namespace DynamicIslandWin
 
     internal static class NativeWin32
     {
+        public const uint MONITOR_DEFAULTTONEAREST = 2;
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        public struct MONITORINFO
+        {
+            public uint cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
         public const int GWL_EXSTYLE = -20;
         public const int GWLP_HWNDPARENT = -8;
         public const int WS_EX_LAYERED = 0x00080000;
@@ -11648,11 +11672,6 @@ namespace DynamicIslandWin
             }
             else if (e.Button == MouseButtons.Right)
             {
-                if (_expandedPage == 1)
-                {
-                    ShowStreamSourceMenu(PointToScreen(e.Location));
-                    return;
-                }
                 if (_rcExpandedMicBtn.Width > 0 && _rcExpandedMicBtn.Contains(pt))
                 {
                     _audio.ToggleMicrophoneMute();
