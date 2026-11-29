@@ -225,7 +225,7 @@ namespace DynamicIslandWin
         public bool enable_lctrl_resize { get; set; }
         public bool hide_in_fullscreen { get; set; }
         public bool hide_on_video_playback { get; set; }
-        public bool video_autohide_v36_init { get; set; }
+        public bool video_autohide_v36_applied { get; set; }
         public bool prefer_music_players { get; set; }
         public string default_music_player_id { get; set; }
         public string last_used_music_player_id { get; set; }
@@ -307,7 +307,7 @@ namespace DynamicIslandWin
             enable_lctrl_resize = true;
             hide_in_fullscreen = false;
             hide_on_video_playback = true;
-            video_autohide_v36_init = true;
+            video_autohide_v36_applied = false;
             prefer_music_players = true;
             default_music_player_id = "";
             last_used_music_player_id = "";
@@ -358,6 +358,7 @@ namespace DynamicIslandWin
             if (!File.Exists(path))
             {
                 var def = new IslandConfigData();
+                def.video_autohide_v36_applied = true;
                 def.pinned_apps.Add(new PinnedAppItem { name = "Explorer", target_path = @"C:\Windows\explorer.exe", kind = "app" });
                 def.pinned_apps.Add(new PinnedAppItem { name = "Notepad", target_path = @"C:\Windows\System32\notepad.exe", kind = "app" });
                 def.pinned_apps.Add(new PinnedAppItem { name = "TaskMgr", target_path = @"C:\Windows\System32\Taskmgr.exe", kind = "app" });
@@ -427,10 +428,10 @@ namespace DynamicIslandWin
                     cfg.github_repo = "Miltanchik/DynamicIsland";
 
                 bool dirtyMigration = false;
-                if (!cfg.video_autohide_v36_init)
+                if (!cfg.video_autohide_v36_applied)
                 {
                     cfg.hide_on_video_playback = true;
-                    cfg.video_autohide_v36_init = true;
+                    cfg.video_autohide_v36_applied = true;
                     dirtyMigration = true;
                 }
                 if (cfg.liked_tracks != null && cfg.liked_tracks.Count > 0)
@@ -3467,6 +3468,20 @@ namespace DynamicIslandWin
         private static FavWorkItem _pendingSync = null;
         private static int _lastManualToggleTick = 0;
         private static string _lastLoggedPassiveSync = "";
+        [ThreadStatic] private static string _expectedDomTitleProbe;
+        [ThreadStatic] private static bool _domTitleProbeMatched;
+
+        private static string ExtractDomTitleProbe(string rawTitle)
+        {
+            string t = Norm(rawTitle);
+            if (string.IsNullOrEmpty(t)) return "";
+            int pIdx = t.IndexOf(" (", StringComparison.Ordinal);
+            if (pIdx >= 3) t = t.Substring(0, pIdx).Trim();
+            int bIdx = t.IndexOf(" [", StringComparison.Ordinal);
+            if (bIdx >= 3) t = t.Substring(0, bIdx).Trim();
+            if (t.Length > 28) t = t.Substring(0, 28).Trim();
+            return t.Length >= 2 ? t : Norm(rawTitle);
+        }
 
         private static void LogDiagnostic(string level, string msg)
         {
@@ -3703,8 +3718,9 @@ namespace DynamicIslandWin
                 return true;
             }
 
-            // Yandex Music v5 Next (Electron 32+): VibePlayerBar_button / PlayerBarDesktop / BaseSonataControls / SonataControls with check/uncheck action
-            bool isYmBarClass = cls.Contains("vibeplayerbar_button") || cls.Contains("playerbardesktop") ||
+            // Yandex Music v5 Next (Electron 32+): VibePlayerBar_button / ControlsBar_likeIcon / PlayerBarDesktop / BaseSonataControls / SonataControls
+            bool isYmBarClass = cls.Contains("vibeplayerbar_button") || cls.Contains("controlsbar_like") ||
+                                cls.Contains("meta_like") || cls.Contains("playerbardesktop") ||
                                 cls.Contains("basesonatacontrols") || cls.Contains("sonatacontrols");
             if (isYmBarClass && (act == "check" || act == "uncheck") &&
                 !nm.Contains("не нрав") && !nm.Contains("dislike") && !nm.Contains("don't like") && !nm.Contains("звук") && !nm.Contains("mute"))
@@ -3855,7 +3871,7 @@ namespace DynamicIslandWin
                 if (!EvaluateSemantics(m, nearStrong, out candLiked)) continue;
 
                 int score = 0;
-                if (m.MatchedByStableId) score += 3200;
+                if (m.MatchedByStableId) score += 4800;
                 if (m.ActNameLower == "check" || m.ActNameLower == "uncheck") score += 950;
                 if (nearStrong) score += 3600 - minStrong * 55;
                 else if (nearPlay) score += 1400 - minPlay * 40;
@@ -3945,6 +3961,24 @@ namespace DynamicIslandWin
                 if (sObj is int) state = (int)sObj;
                 object cObj = t.InvokeMember("accChildCount", BindingFlags.GetProperty, null, acc, null);
                 if (cObj is int) childCount = (int)cObj;
+
+                if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) &&
+                    (role == 30 || role == 41 || role == 42 || role == 1028 || role == 20 || role == 43))
+                {
+                    try
+                    {
+                        string probeNm = t.InvokeMember("accName", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string;
+                        if (!string.IsNullOrEmpty(probeNm) && Norm(probeNm).Contains(_expectedDomTitleProbe))
+                            _domTitleProbeMatched = true;
+                        else if (role == 42 || role == 30)
+                        {
+                            string probeVal = t.InvokeMember("accValue", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string;
+                            if (!string.IsNullOrEmpty(probeVal) && Norm(probeVal).Contains(_expectedDomTitleProbe))
+                                _domTitleProbeMatched = true;
+                        }
+                    }
+                    catch { }
+                }
 
                 if (role == 43 || role == 44 || role == 62)
                 {
@@ -4898,11 +4932,32 @@ namespace DynamicIslandWin
                     if (job.Callback != null) job.Callback(res);
                     return;
                 }
+                string titleProbe = ExtractDomTitleProbe(job.Snapshot.Title);
+                _expectedDomTitleProbe = titleProbe;
+                _domTitleProbeMatched = !string.IsNullOrEmpty(titleProbe) && Norm(winTitle).Contains(titleProbe);
+
                 bool playerLiked; string dbg;
                 var ctrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, true, out playerLiked, out dbg);
+                _expectedDomTitleProbe = null;
                 if (ctrl != null)
                 {
                     ReleaseCom(ctrl.ComNode);
+                    bool isForegroundPlayer = (NativeWin32.GetForegroundWindow() == topHwnd);
+                    bool isChromiumPlayer = isYandex || isSpotify || isBrowser;
+                    if (isChromiumPlayer && !isForegroundPlayer && !string.IsNullOrEmpty(titleProbe) && !_domTitleProbeMatched)
+                    {
+                        // Chromium Native Window Occlusion froze React DOM on an earlier track while covered behind another window!
+                        string occSig = "OCCLUDED|" + (job.Snapshot.AppId ?? "") + "|" + job.TrackKey;
+                        if (!string.Equals(_lastLoggedPassiveSync, occSig, StringComparison.Ordinal))
+                        {
+                            _lastLoggedPassiveSync = occSig;
+                            LogDiagnostic("STAGE:OCCLUDED_DOM", "Passive sync skipped occluded/stale Chromium DOM for '" + job.TrackKey + "' (title probe '" + titleProbe + "' not in live DOM) — using per-track cache.");
+                        }
+                        res.SyncedFromPlayer = false;
+                        if (job.Callback != null) job.Callback(res);
+                        return;
+                    }
+
                     res.SyncedFromPlayer = true;
                     res.IsLiked = playerLiked;
                     string sigLog = job.TrackKey + "|" + playerLiked;
