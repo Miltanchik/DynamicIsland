@@ -13132,7 +13132,7 @@ namespace DynamicIslandWin
                 }
                 _targetW = _curW;
                 _targetH = _curH;
-                RenderLayeredFrame();
+                RenderDragThrottled();
                 return;
             }
 
@@ -13183,7 +13183,7 @@ namespace DynamicIslandWin
                         }
                     }
                     WakeRenderLoop();
-                    RenderLayeredFrame();
+                    RenderDragThrottled();
                     return;
                 }
             }
@@ -13209,23 +13209,40 @@ namespace DynamicIslandWin
             }
         }
 
+        private void RenderDragThrottled()
+        {
+            int now = Environment.TickCount;
+            if (unchecked(now - _lastDragRenderTick) >= 9)
+            {
+                _lastDragRenderTick = now;
+                RenderLayeredFrame();
+            }
+            else
+            {
+                _bgStateDirty = true;
+                WakeRenderLoop();
+            }
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (_isMousePressed) { _isMousePressed = false; if (_mode == IslandMode.Expanded) RenderLayeredFrame(); }
+            bool needsRepaint = false;
+            if (_isMousePressed) { _isMousePressed = false; if (_mode == IslandMode.Expanded) needsRepaint = true; }
             if (_isResizingWithLCtrl)
             {
                 _isResizingWithLCtrl = false;
                 ConfigManager.Save(_config);
-                RenderLayeredFrame();
+                needsRepaint = true;
             }
             if (_draggingSeek)
             {
                 _draggingSeek = false;
                 UpdateSeekFromCursor(e.X, true);
+                needsRepaint = false; // UpdateSeekFromCursor already rendered
             }
-            _draggingVolume = false;
-            _draggingMusicVolume = false;
+            if (_draggingVolume) { _draggingVolume = false; _displayVolume = -1; needsRepaint = true; }
+            if (_draggingMusicVolume) { _draggingMusicVolume = false; _displayMusicVolume = -1; needsRepaint = true; }
             _pendingDragVaultItem = null;
 
             if (_pressedDockIndex >= 0)
@@ -13253,14 +13270,19 @@ namespace DynamicIslandWin
                     return;
                 }
             }
+
+            if (needsRepaint)
+                RenderLayeredFrame();
         }
 
         private void UpdateMusicVolumeFromCursor(float x)
         {
             if (_rcMusicVolSlider.Width <= 0) return;
             float ratio = Math.Max(0f, Math.Min(1f, (x - _rcMusicVolSlider.X) / _rcMusicVolSlider.Width));
-            _audio.SetMusicVolume((int)Math.Round(ratio * 100f), _currentMedia.AppId);
-            RenderLayeredFrame();
+            int newVol = (int)Math.Round(ratio * 100f);
+            _displayMusicVolume = newVol;
+            _audio.SetMusicVolume(newVol, _currentMedia.AppId);
+            RenderDragThrottled();
         }
 
         private void UpdateSeekFromCursor(float x, bool commitToPlayer)
@@ -13270,8 +13292,14 @@ namespace DynamicIslandWin
             _currentMedia.PositionSec = _currentMedia.DurationSec * ratio;
             _currentMedia.SampledAtUtc = DateTime.UtcNow;
             if (commitToPlayer)
-                MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "seek", ratio);
-            RenderLayeredFrame();
+            {
+                MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "seek", ratio, WakeAfterTransport);
+                RenderLayeredFrame();
+            }
+            else
+            {
+                RenderDragThrottled();
+            }
         }
 
         private void CycleExpandedPage(int dir)
@@ -13299,27 +13327,78 @@ namespace DynamicIslandWin
                     _collapseTimer.Start();
                 }
                 AssertIslandTopMostSafe(false, false);
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        try
+                        {
+                            foreach (ToolStripItem ti in menu.Items)
+                            {
+                                if (ti.Font != null && ti.Font != menu.Font) ti.Font.Dispose();
+                                var dd = ti as ToolStripDropDownItem;
+                                if (dd != null && dd.HasDropDownItems)
+                                {
+                                    foreach (ToolStripItem sub in dd.DropDownItems)
+                                        if (sub.Font != null && sub.Font != menu.Font) sub.Font.Dispose();
+                                }
+                            }
+                            menu.Dispose();
+                        }
+                        catch { }
+                    });
+                }
+                catch { }
             };
             menu.Show(screenPt);
         }
 
+        private void WakeAfterTransport()
+        {
+            _bgStateDirty = true;
+            _bgWakeEvent.Set();
+            WakeRenderLoop();
+        }
+
         private void ExecutePlayButtonAction(Point fallbackMenuScreenPt)
         {
-            bool hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && _currentMedia != null && _currentMedia.NativeSession != null);
+            MediaSessionSnapshot snap;
+            bool hasLiveSession;
+            lock (_stateLock)
+            {
+                snap = _currentMedia;
+                hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && snap != null && snap.NativeSession != null);
+            }
             if (!hasLiveSession)
             {
                 HandleInactiveMediaButtonOrPrompt("play", fallbackMenuScreenPt, false);
                 return;
             }
-            MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "play_pause", 0.0, () =>
-            {
-                _bgStateDirty = true;
-                _bgWakeEvent.Set();
-                WakeRenderLoop();
-            });
-            _currentMedia.IsPlaying = !_currentMedia.IsPlaying;
-            _currentMedia.PositionSec = _currentMedia.GetLivePositionSec();
-            _currentMedia.SampledAtUtc = DateTime.UtcNow;
+            bool wasPlaying = snap.IsPlaying;
+            bool nextPlaying = !wasPlaying;
+            _optimisticPlayValue = nextPlaying;
+            _optimisticPlayStateUntilTick = Environment.TickCount + 650;
+            snap.IsPlaying = nextPlaying;
+            snap.PositionSec = snap.GetLivePositionSec();
+            snap.SampledAtUtc = DateTime.UtcNow;
+            MultiPlayerMediaController.ExecuteTransportCommandAsync(snap, "play_pause", 0.0, WakeAfterTransport, explicitWasPlaying: wasPlaying);
+            RenderLayeredFrame();
+        }
+
+        private void ExecuteSkipButtonAction(string skipCmd)
+        {
+            MediaSessionSnapshot snap;
+            lock (_stateLock) { snap = _currentMedia; }
+            if (snap == null || snap.NativeSession == null) return;
+
+            // Cancel any pending UIA Like inspection from previous track immediately (rapid-click safe!)
+            Interlocked.Increment(ref _likeActionGeneration);
+            _optimisticPlayValue = true;
+            _optimisticPlayStateUntilTick = Environment.TickCount + 650;
+            snap.IsPlaying = true;
+            snap.PositionSec = 0.0;
+            snap.SampledAtUtc = DateTime.UtcNow;
+            MultiPlayerMediaController.ExecuteTransportCommandAsync(snap, skipCmd, 0.0, WakeAfterTransport);
             RenderLayeredFrame();
         }
 
@@ -13379,25 +13458,49 @@ namespace DynamicIslandWin
         {
             if (!forceShowMenu)
             {
-                // 1) If a supported player (e.g. Yandex Music, Spotify, AIMP) is ALREADY open/running, wake & play it immediately!
-                IntPtr openWinHwnd;
-                var runningP = InstalledMusicPlayerDiscovery.FindAlreadyRunningPlayer(_config, out openWinHwnd);
-                if (runningP != null)
+                // Non-blocking background check & minimized launch so UI thread never stalls on EnumWindows / Registry!
+                ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    LaunchDiscoveredPlayerWithFeedback(runningP, cmd, openWinHwnd != IntPtr.Zero);
-                    return;
-                }
+                    try
+                    {
+                        IntPtr openWinHwnd;
+                        var runningP = InstalledMusicPlayerDiscovery.FindAlreadyRunningPlayer(_config, out openWinHwnd);
+                        if (runningP != null)
+                        {
+                            bool isOpen = openWinHwnd != IntPtr.Zero;
+                            BeginInvoke((MethodInvoker)delegate { LaunchDiscoveredPlayerWithFeedback(runningP, cmd, isOpen); });
+                            return;
+                        }
 
-                // 2) Otherwise launch configured default player if set
-                var defP = InstalledMusicPlayerDiscovery.ResolveDefaultPlayer(_config);
-                if (defP != null)
-                {
-                    LaunchDiscoveredPlayerWithFeedback(defP, cmd, false);
-                    return;
-                }
+                        var defP = InstalledMusicPlayerDiscovery.ResolveDefaultPlayer(_config);
+                        if (defP != null)
+                        {
+                            BeginInvoke((MethodInvoker)delegate { LaunchDiscoveredPlayerWithFeedback(defP, cmd, false); });
+                            return;
+                        }
+
+                        var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
+                        BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, cmd, screenPt); });
+                    }
+                    catch { }
+                });
+                return;
             }
 
-            var discovered = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
+                    BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, cmd, screenPt); });
+                }
+                catch { }
+            });
+        }
+
+        private void ShowDiscoveredPlayersContextMenu(List<DiscoveredMusicPlayer> discovered, string cmd, Point screenPt)
+        {
+            if (discovered == null || _disposing) return;
             var menu = new ContextMenuStrip
             {
                 BackColor = Color.FromArgb(19, 21, 28),
