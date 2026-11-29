@@ -4244,6 +4244,345 @@ namespace DynamicIslandWin
             }
         }
 
+        private static int ScoreTransportCandidate(CandidateMeta m, string command, List<int> strongAnchors, int selfIdx, NativeWin32.RECT topWinRc, bool validWin, float dpiScale)
+        {
+            if (m == null || m.Enabled == 0) return int.MinValue;
+            string nm = m.NameLower ?? "";
+            string help = m.HelpLower ?? "";
+            string aid = m.AutoIdLower ?? "";
+            string cls = m.ClassLower ?? "";
+            string n = string.IsNullOrEmpty(help) ? nm : (nm + " | " + help);
+            string idCombo = aid + " | " + cls;
+
+            if (n.Contains("нравится") || n.Contains("like") || n.Contains("dislike") ||
+                n.Contains("звук") || n.Contains("громк") || n.Contains("mute") ||
+                n.Contains("повтор") || n.Contains("repeat") || n.Contains("случайн") || n.Contains("shuffle") || n.Contains("перемеш") ||
+                n.Contains("очеред") || n.Contains("queue") || n.Contains("закрыть") || n.Contains("close") ||
+                n.Contains("свернуть") || n.Contains("minimize") || n.Contains("развернуть") || n.Contains("maximize") ||
+                n.Contains("настройк") || n.Contains("settings") || n.Contains("поделиться") || n.Contains("share") ||
+                n.Contains("поиск") || n.Contains("search") || idCombo.Contains("viberesetbutton") || idCombo.Contains("resetbutton"))
+                return int.MinValue;
+
+            if (command == "next")
+            {
+                bool isNext = idCombo.Contains("skip-forward") || idCombo.Contains("nextbutton") || idCombo.Contains("transportcontrols_next") ||
+                              idCombo.Contains("vibeplayercontrols_skipbutton") ||
+                              n.Contains("следующ") || n.Contains("наступн") || n.Contains("next song") || n.Contains("next track") || n == "next";
+                return isNext ? 5000 : int.MinValue;
+            }
+            if (command == "prev")
+            {
+                bool isPrev = idCombo.Contains("skip-back") || idCombo.Contains("previousbutton") || idCombo.Contains("transportcontrols_prev") ||
+                              n.Contains("предыдущ") || n.Contains("попередн") || n.Contains("previous song") || n.Contains("previous track") || n == "previous";
+                return isPrev ? 5000 : int.MinValue;
+            }
+
+            // command == "play": NEVER click an already-playing Pause button!
+            if (n == "пауза" || n == "pause" || n.Contains("приостанов") || n.Contains("поставить на паузу") || n == "остановить" || n == "stop")
+                return int.MinValue;
+
+            bool isBarPlay =
+                nm == "воспроизведение" || nm == "воспроизвести" || nm == "играть" || nm == "слушать" ||
+                nm == "відтворити" || nm == "play" || nm == "playback" || nm == "wiedergabe" || nm == "lecture" ||
+                nm == "reproducir" || nm == "oynat" || nm == "odtwórz" ||
+                n.StartsWith("воспроизведение |") || n.StartsWith("play |") ||
+                idCombo.Contains("play-pause") || idCombo.Contains("playpause") || idCombo.Contains("control-button-playpause") ||
+                idCombo.Contains("playbutton") || idCombo.Contains("vibeplayercontrols_playbutton") || idCombo.Contains("transportcontrols_play") ||
+                ((cls.Contains("sonatacontrols") || cls.Contains("playerbardesktop") || cls.Contains("vibeplayerbar")) &&
+                 (n.Contains("воспр") || n.Contains("play") || n.Contains("слушать")));
+
+            bool isVibeStart =
+                n.Contains("включить мою волну") || n == "моя волна" || n.Contains("мою волну") ||
+                n.Contains("my vibe") || cls.Contains("vibebutton") || cls.Contains("vibeblock_playbutton");
+
+            if (!isBarPlay && !isVibeStart) return int.MinValue;
+
+            int score = isBarPlay ? 6000 : 3400;
+            int minStrong = int.MaxValue;
+            for (int s = 0; s < strongAnchors.Count; s++)
+            {
+                int d = Math.Abs(selfIdx - strongAnchors[s]);
+                if (d < minStrong) minStrong = d;
+            }
+            if (minStrong <= 10) score += 2400 - minStrong * 80;
+
+            if (cls.Contains("sonatacontrols") || cls.Contains("playerbardesktop") || cls.Contains("vibeplayerbar"))
+                score += 1800;
+
+            if (validWin && m.HasBounds)
+            {
+                int winH = Math.Max(1, topWinRc.Bottom - topWinRc.Top);
+                float cy = (m.Bounds.Top + m.Bounds.Bottom) * 0.5f;
+                float relY = (cy - topWinRc.Top) / (float)winH;
+                if (relY >= 0.72f) score += 1600; // Bottom transport bar priority
+                else if (relY <= 0.20f) score += 600; // Top transport bar (iTunes/Apple Music)
+            }
+            return score;
+        }
+
+        private static bool InvokeTransportCandidateSafe(object uiaAny, CandidateMeta ctrl, out string usedMethod)
+        {
+            usedMethod = "none";
+            if (ctrl == null || ctrl.ComNode == null) return false;
+            if (ctrl.IsAccNode)
+            {
+                try
+                {
+                    var sp = ctrl.ComNode as IComServiceProvider;
+                    if (sp != null)
+                    {
+                        Guid gAcc = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+                        Guid gAct = new Guid("B70D9F59-3B5A-4DBA-AB9E-22012F607DF5");
+                        IntPtr pAct;
+                        if (sp.QueryService(ref gAcc, ref gAct, out pAct) == 0 && pAct != IntPtr.Zero)
+                        {
+                            try
+                            {
+                                var actObj = Marshal.GetObjectForIUnknown(pAct) as IAccessibleAction;
+                                int nAct;
+                                if (actObj != null && actObj.nActions(out nAct) == 0 && nAct > 0 && actObj.doAction(0) == 0)
+                                {
+                                    usedMethod = "IAccessibleAction.doAction(0:" + (ctrl.ActNameLower ?? "press") + ")";
+                                    return true;
+                                }
+                            }
+                            finally { Marshal.Release(pAct); }
+                        }
+                    }
+                }
+                catch { }
+
+                if (!string.IsNullOrEmpty(ctrl.DefaultActionRaw))
+                {
+                    try
+                    {
+                        ctrl.ComNode.GetType().InvokeMember("accDoDefaultAction", BindingFlags.InvokeMethod, null, ctrl.ComNode, new object[] { 0 });
+                        usedMethod = "MSAA.accDoDefaultAction(" + ctrl.DefaultActionRaw + ")";
+                        return true;
+                    }
+                    catch { }
+                }
+
+                if (uiaAny is IUIAutomation2)
+                {
+                    IUIAutomationElement bridged = null;
+                    try
+                    {
+                        if (((IUIAutomation2)uiaAny).ElementFromIAccessible(ctrl.ComNode, 0, out bridged) == 0 && bridged != null)
+                        {
+                            object pObj = null;
+                            if (bridged.GetCurrentPattern(UIA_InvokePatternId, out pObj) == 0 && pObj is IUIAutomationInvokePattern)
+                            {
+                                int hr = ((IUIAutomationInvokePattern)pObj).Invoke();
+                                ReleaseCom(pObj);
+                                if (hr == 0) { usedMethod = "BridgedUIA.Invoke"; return true; }
+                            }
+                            else ReleaseCom(pObj);
+                        }
+                    }
+                    catch { }
+                    finally { ReleaseCom(bridged); }
+                }
+                return false;
+            }
+
+            var btn = ctrl.ComNode as IUIAutomationElement;
+            if (btn == null) return false;
+            object patObj = null;
+            try
+            {
+                if (btn.GetCurrentPattern(UIA_InvokePatternId, out patObj) == 0 && patObj is IUIAutomationInvokePattern)
+                {
+                    int hr = ((IUIAutomationInvokePattern)patObj).Invoke();
+                    ReleaseCom(patObj); patObj = null;
+                    if (hr == 0) { usedMethod = "UIA.InvokePattern"; return true; }
+                }
+                ReleaseCom(patObj); patObj = null;
+                if (btn.GetCurrentPattern(UIA_LegacyIAccessiblePatternId, out patObj) == 0 && patObj is IUIAutomationLegacyIAccessiblePattern)
+                {
+                    int hr = ((IUIAutomationLegacyIAccessiblePattern)patObj).DoDefaultAction();
+                    ReleaseCom(patObj); patObj = null;
+                    if (hr == 0) { usedMethod = "UIA.LegacyIAccessible"; return true; }
+                }
+                ReleaseCom(patObj); patObj = null;
+                if (btn.GetCurrentPattern(UIA_TogglePatternId, out patObj) == 0 && patObj is IUIAutomationTogglePattern)
+                {
+                    int hr = ((IUIAutomationTogglePattern)patObj).Toggle();
+                    ReleaseCom(patObj); patObj = null;
+                    if (hr == 0) { usedMethod = "UIA.TogglePattern"; return true; }
+                }
+            }
+            catch { }
+            finally { ReleaseCom(patObj); }
+            return false;
+        }
+
+        public static bool TryInvokeTransportInPlayerWindow(IntPtr topHwnd, IntPtr renderHwnd, string command, out string debugSummary)
+        {
+            string localDbg = "";
+            bool localOk = false;
+            if (topHwnd == IntPtr.Zero || !NativeWin32.IsWindow(topHwnd))
+            {
+                debugSummary = "hwnd=0";
+                return false;
+            }
+
+            var done = new ManualResetEvent(false);
+            var sta = new Thread(() =>
+            {
+                object uia = null;
+                try
+                {
+                    uia = CreateUiaInstanceSafe();
+                    if (renderHwnd == IntPtr.Zero)
+                        renderHwnd = MultiPlayerMediaController.FindRenderWidgetChild(topHwnd);
+
+                    NativeWin32.RECT winRc;
+                    if (!NativeWin32.GetWindowRect(topHwnd, out winRc)) winRc = new NativeWin32.RECT();
+                    bool iconic = NativeWin32.IsIconic(topHwnd);
+                    int winW = winRc.Right - winRc.Left, winH = winRc.Bottom - winRc.Top;
+                    bool validWin = !iconic && winW >= 180 && winH >= 120;
+                    float dpi = 1.0f;
+                    try { uint wd = NativeWin32.GetDpiForWindow(topHwnd); if (wd >= 72 && wd <= 480) dpi = wd / 96f; } catch { }
+
+                    IntPtr[] targets = (renderHwnd != IntPtr.Zero && renderHwnd != topHwnd)
+                        ? new IntPtr[] { renderHwnd, topHwnd }
+                        : new IntPtr[] { topHwnd };
+
+                    // 1) Try IA2 / MSAA tree first (fastest & works silently on Electron 32+ Yandex Music v5 / Spotify)
+                    Guid iidAcc = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+                    for (int tIdx = 0; tIdx < targets.Length && !localOk; tIdx++)
+                    {
+                        IntPtr scanH = targets[tIdx];
+                        if (!IsWindowResponsive(scanH)) continue;
+                        object accRoot = null;
+                        var items = new List<CandidateMeta>();
+                        var strong = new List<int>();
+                        var play = new List<int>();
+                        try
+                        {
+                            if (NativeWin32.AccessibleObjectFromWindow(scanH, 0xFFFFFFFCu, ref iidAcc, out accRoot) == 0 && accRoot != null)
+                            {
+                                int vis = 0;
+                                CollectAccButtonsRecursive(accRoot, 0, ref vis, items, strong, play);
+                                bool rootKept = false;
+                                for (int i = 0; i < items.Count; i++) if (ReferenceEquals(items[i].ComNode, accRoot)) { rootKept = true; break; }
+                                if (!rootKept) { ReleaseCom(accRoot); accRoot = null; }
+
+                                int bestIdx = -1, bestSc = int.MinValue;
+                                for (int k = 0; k < items.Count; k++)
+                                {
+                                    int sc = ScoreTransportCandidate(items[k], command, strong, k, winRc, validWin, dpi);
+                                    if (sc > bestSc) { bestSc = sc; bestIdx = k; }
+                                }
+                                if (bestIdx >= 0 && bestSc > 0)
+                                {
+                                    string used;
+                                    localOk = InvokeTransportCandidateSafe(uia, items[bestIdx], out used);
+                                    localDbg = string.Format("IA2[{0}] name='{1}' cls='{2}' score={3} => {4}",
+                                        used, items[bestIdx].NameLower, items[bestIdx].ClassLower, bestSc, localOk);
+                                }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            for (int i = 0; i < items.Count; i++) { ReleaseCom(items[i].ComNode); items[i].ComNode = null; }
+                            ReleaseCom(accRoot);
+                        }
+                    }
+
+                    // 2) Fallback: CUIAutomation8 InvokePattern scan (covers UWP Media Player, Apple Music, AIMP, Spotify UIA)
+                    if (!localOk && uia != null)
+                    {
+                        IUIAutomationCondition cBtn = null, cChk = null, cInter = null;
+                        try
+                        {
+                            if (uia is IUIAutomation2)
+                            {
+                                var u2 = (IUIAutomation2)uia;
+                                u2.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_ButtonControlTypeId, out cBtn);
+                                u2.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_CheckBoxControlTypeId, out cChk);
+                                u2.CreateOrCondition(cBtn, cChk, out cInter);
+                            }
+                            else if (uia is IUIAutomationLegacy)
+                            {
+                                var u1 = (IUIAutomationLegacy)uia;
+                                u1.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_ButtonControlTypeId, out cBtn);
+                                u1.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_CheckBoxControlTypeId, out cChk);
+                                u1.CreateOrCondition(cBtn, cChk, out cInter);
+                            }
+
+                            for (int tIdx = 0; tIdx < targets.Length && !localOk && cInter != null; tIdx++)
+                            {
+                                IntPtr scanH = targets[tIdx];
+                                IUIAutomationElement root = null;
+                                IUIAutomationElementArray arr = null;
+                                var items = new List<CandidateMeta>();
+                                var strong = new List<int>();
+                                var play = new List<int>();
+                                try
+                                {
+                                    int hrE = (uia is IUIAutomation2)
+                                        ? ((IUIAutomation2)uia).ElementFromHandle(scanH, out root)
+                                        : ((IUIAutomationLegacy)uia).ElementFromHandle(scanH, out root);
+                                    if (hrE == 0 && root != null && root.FindAll(UIA_TreeScope_Descendants, cInter, out arr) == 0 && arr != null)
+                                    {
+                                        int len;
+                                        if (arr.get_Length(out len) == 0 && len > 0)
+                                        {
+                                            int cap = Math.Min(len, 520);
+                                            for (int i = 0; i < cap; i++)
+                                                AppendUiaCandidateAtIndex(arr, i, items, strong, play);
+
+                                            int bestIdx = -1, bestSc = int.MinValue;
+                                            for (int k = 0; k < items.Count; k++)
+                                            {
+                                                int sc = ScoreTransportCandidate(items[k], command, strong, k, winRc, validWin, dpi);
+                                                if (sc > bestSc) { bestSc = sc; bestIdx = k; }
+                                            }
+                                            if (bestIdx >= 0 && bestSc > 0)
+                                            {
+                                                string used;
+                                                localOk = InvokeTransportCandidateSafe(uia, items[bestIdx], out used);
+                                                localDbg = string.Format("UIA[{0}] name='{1}' aid='{2}' score={3} => {4}",
+                                                    used, items[bestIdx].NameLower, items[bestIdx].AutoIdLower, bestSc, localOk);
+                                            }
+                                        }
+                                    }
+                                }
+                                catch { }
+                                finally
+                                {
+                                    for (int i = 0; i < items.Count; i++) { ReleaseCom(items[i].ComNode); items[i].ComNode = null; }
+                                    ReleaseCom(arr);
+                                    ReleaseCom(root);
+                                }
+                            }
+                        }
+                        finally { ReleaseCom(cInter); ReleaseCom(cChk); ReleaseCom(cBtn); }
+                    }
+
+                    LogDiagnostic("STAGE:PLAY_WAKE", string.Format("cmd='{0}' hwnd=0x{1:X} ok={2} [{3}]", command, topHwnd.ToInt64(), localOk, localDbg));
+                }
+                catch (Exception ex)
+                {
+                    localDbg = "ERR:" + ex.Message;
+                }
+                finally
+                {
+                    ReleaseCom(uia);
+                    done.Set();
+                }
+            })
+            { IsBackground = true, Name = "DynamicIslandPlayWakeSTA" };
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            done.WaitOne(2600);
+            debugSummary = localDbg;
+            return localOk;
+        }
+
         public static string RunDiagnosticProbe()
         {
             var sb = new StringBuilder();
@@ -11129,7 +11468,12 @@ namespace DynamicIslandWin
                         HandleInactiveMediaButtonOrPrompt("play", PointToScreen(new Point((int)_rcPlayBtn.X - 40, (int)_rcPlayBtn.Bottom + 6)), false);
                         return;
                     }
-                    MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "play_pause");
+                    MultiPlayerMediaController.ExecuteTransportCommandAsync(_currentMedia, "play_pause", 0.0, () =>
+                    {
+                        _bgStateDirty = true;
+                        _bgWakeEvent.Set();
+                        WakeRenderLoop();
+                    });
                     _currentMedia.IsPlaying = !_currentMedia.IsPlaying;
                     _currentMedia.PositionSec = _currentMedia.GetLivePositionSec();
                     _currentMedia.SampledAtUtc = DateTime.UtcNow;
@@ -11433,18 +11777,56 @@ namespace DynamicIslandWin
             menu.Show(screenPt);
         }
 
-        private void LaunchDiscoveredPlayerWithFeedback(DiscoveredMusicPlayer p, string cmd)
+        private void TriggerFastMediaSessionBurstRefresh()
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                int[] delays = new int[] { 120, 280, 520, 900 };
+                for (int i = 0; i < delays.Length && !_disposing; i++)
+                {
+                    Thread.Sleep(delays[i]);
+                    try
+                    {
+                        MediaSessionSnapshot active;
+                        int activeIdx;
+                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx);
+                        if (players != null && players.Count > 0 && active != null && active.NativeSession != null)
+                        {
+                            MultiPlayerMediaController.EnsureCoverLoaded(active);
+                            lock (_stateLock)
+                            {
+                                _allPlayers = players;
+                                _currentMedia = active;
+                                _currentPlayerIdx = activeIdx;
+                            }
+                            _bgStateDirty = true;
+                            _bgWakeEvent.Set();
+                            if (IsHandleCreated && !_disposing)
+                            {
+                                try { BeginInvoke((MethodInvoker)delegate { WakeRenderLoop(); RenderLayeredFrame(); }); } catch { }
+                            }
+                            if (active.IsPlaying) break;
+                        }
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private void LaunchDiscoveredPlayerWithFeedback(DiscoveredMusicPlayer p, string cmd, bool alreadyOpenWindow = false)
         {
             if (p == null) return;
             _currentMedia.DisplayAppName = p.DisplayName;
-            _currentMedia.Title = "Запуск " + p.DisplayName + "...";
-            _currentMedia.Artist = "Автостарт воспроизведения";
+            _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
+            _currentMedia.Artist = alreadyOpenWindow ? "Запуск воспроизведения..." : "Автостарт воспроизведения";
+            if (cmd == "play") _currentMedia.IsPlaying = true;
             RenderLayeredFrame();
             InstalledMusicPlayerDiscovery.LaunchPlayerAndAutoPlayAsync(p, _config, _audio, cmd, () =>
             {
                 _bgStateDirty = true;
                 _bgWakeEvent.Set();
                 WakeRenderLoop();
+                TriggerFastMediaSessionBurstRefresh();
             });
         }
 
@@ -11452,10 +11834,20 @@ namespace DynamicIslandWin
         {
             if (!forceShowMenu)
             {
+                // 1) If a supported player (e.g. Yandex Music, Spotify, AIMP) is ALREADY open/running, wake & play it immediately!
+                IntPtr openWinHwnd;
+                var runningP = InstalledMusicPlayerDiscovery.FindAlreadyRunningPlayer(_config, out openWinHwnd);
+                if (runningP != null)
+                {
+                    LaunchDiscoveredPlayerWithFeedback(runningP, cmd, openWinHwnd != IntPtr.Zero);
+                    return;
+                }
+
+                // 2) Otherwise launch configured default player if set
                 var defP = InstalledMusicPlayerDiscovery.ResolveDefaultPlayer(_config);
                 if (defP != null)
                 {
-                    LaunchDiscoveredPlayerWithFeedback(defP, cmd);
+                    LaunchDiscoveredPlayerWithFeedback(defP, cmd, false);
                     return;
                 }
             }
