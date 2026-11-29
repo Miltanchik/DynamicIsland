@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.0.0")]
-[assembly: AssemblyFileVersion("3.6.0.0")]
+[assembly: AssemblyVersion("3.6.1.0")]
+[assembly: AssemblyFileVersion("3.6.1.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -7352,7 +7352,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.0";
+        public const string CurrentVersionStr = "3.6.1";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -16192,6 +16192,7 @@ namespace DynamicIslandWin
         private static void Main(string[] args)
         {
             bool hasProbe = false;
+            bool hasBench = false;
             bool hasTriggerPlay = false;
             bool hasShutdownOnly = false;
             bool hasReplace = false;
@@ -16201,10 +16202,49 @@ namespace DynamicIslandWin
                 {
                     string low = (a ?? "").Trim().ToLowerInvariant();
                     if (low == "--probe-players") hasProbe = true;
+                    else if (low == "--bench") hasBench = true;
                     else if (low == "--trigger-play") hasTriggerPlay = true;
                     else if (low == "--shutdown" || low == "--quit") hasShutdownOnly = true;
                     else if (low == "--replace" || low == "--restart") hasReplace = true;
                 }
+            }
+
+            if (hasBench)
+            {
+                var sb = new StringBuilder();
+                var sw = Stopwatch.StartNew();
+                MediaSessionSnapshot snap1; int idx1;
+                MultiPlayerMediaController.QueryAllPlayers(true, out snap1, out idx1);
+                double coldSmtcMs = sw.Elapsed.TotalMilliseconds;
+
+                sw.Restart();
+                for (int i = 0; i < 20; i++)
+                    MultiPlayerMediaController.QueryAllPlayers(true, out snap1, out idx1);
+                double warmSmtcAvgMs = sw.Elapsed.TotalMilliseconds / 20.0;
+
+                sw.Restart();
+                using (var doneEv = new ManualResetEventSlim(false))
+                {
+                    double enqueueMs = 0;
+                    if (snap1 != null && snap1.NativeSession != null)
+                    {
+                        // Enqueue no-op seek/check or measure queue-to-worker dispatch latency
+                        MultiPlayerMediaController.ExecuteTransportCommandAsync(new MediaSessionSnapshot { DurationSec = 0 }, "seek", 0.0, () => doneEv.Set());
+                        enqueueMs = sw.Elapsed.TotalMilliseconds;
+                        doneEv.Wait(500);
+                    }
+                    else
+                    {
+                        MultiPlayerMediaController.ExecuteTransportCommandAsync(new MediaSessionSnapshot { DurationSec = 0 }, "seek", 0.0, () => doneEv.Set());
+                        enqueueMs = sw.Elapsed.TotalMilliseconds;
+                        doneEv.Wait(500);
+                    }
+                    double workerRoundtripMs = sw.Elapsed.TotalMilliseconds;
+                    sb.AppendFormat("ColdSMTC_ms={0:0.00}\nWarmSMTC_avg_ms={1:0.000}\nUI_Enqueue_ms={2:0.000}\nWorker_Wake_ms={3:0.000}\n",
+                        coldSmtcMs, warmSmtcAvgMs, enqueueMs, workerRoundtripMs);
+                }
+                try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "di_bench.txt"), sb.ToString(), Encoding.UTF8); } catch { }
+                return;
             }
 
             if (hasTriggerPlay)
