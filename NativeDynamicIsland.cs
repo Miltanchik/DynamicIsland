@@ -6594,9 +6594,6 @@ namespace DynamicIslandWin
 
                 Action ev = UpdateAvailableDetected;
                 if (ev != null) { try { ev(); } catch { } }
-
-                if (autoInstall && !string.IsNullOrEmpty(setupUrl))
-                    StartDownloadAndApplyAsync();
                 return;
             }
 
@@ -6709,17 +6706,17 @@ namespace DynamicIslandWin
 
     public sealed class UpdateDialogForm : Form
     {
-        private static readonly Color ColChassis = Color.FromArgb(11, 11, 13);
-        private static readonly Color ColCard = Color.FromArgb(18, 18, 21);
-        private static readonly Color ColInset = Color.FromArgb(13, 13, 16);
-        private static readonly Color ColHover = Color.FromArgb(26, 26, 31);
-        private static readonly Color ColBorder = Color.FromArgb(21, 255, 255, 255);
-        private static readonly Color ColBorderHi = Color.FromArgb(56, 255, 255, 255);
-        private static readonly Color ColAccent = Color.FromArgb(255, 85, 0);
-        private static readonly Color ColLime = Color.FromArgb(200, 255, 0);
-        private static readonly Color ColText = Color.FromArgb(242, 243, 247);
-        private static readonly Color ColMuted = Color.FromArgb(138, 142, 154);
-        private static readonly Color ColDim = Color.FromArgb(92, 96, 108);
+        private static readonly Color ColChassis = Color.FromArgb(13, 15, 22);
+        private static readonly Color ColCard = Color.FromArgb(20, 23, 34);
+        private static readonly Color ColInset = Color.FromArgb(10, 12, 18);
+        private static readonly Color ColHover = Color.FromArgb(30, 34, 48);
+        private static readonly Color ColBorder = Color.FromArgb(32, 255, 255, 255);
+        private static readonly Color ColBorderHi = Color.FromArgb(72, 255, 255, 255);
+        private static readonly Color ColAccent = Color.FromArgb(34, 211, 238);
+        private static readonly Color ColLime = Color.FromArgb(52, 211, 153);
+        private static readonly Color ColText = Color.FromArgb(244, 246, 252);
+        private static readonly Color ColMuted = Color.FromArgb(152, 160, 178);
+        private static readonly Color ColDim = Color.FromArgb(102, 110, 128);
 
         private readonly UpdateManager _um;
         private readonly IslandConfigData _cfg;
@@ -6758,9 +6755,18 @@ namespace DynamicIslandWin
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
             ShowInTaskbar = false;
+            KeyPreview = true;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             BackColor = ColChassis;
+            KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    if (_um.State == UpdateCheckState.Available) _um.DismissedForSession = true;
+                    Close();
+                }
+            };
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             ApplyUpdateDialogScale();
 
@@ -6826,13 +6832,13 @@ namespace DynamicIslandWin
         private void Btn(Graphics g, RectangleF rc, string label, int kind, Action click)
         {
             bool hov = rc.Contains(_mouse);
-            Color bg = kind == 1 ? (hov ? Color.FromArgb(255, 102, 24) : ColAccent)
-                     : (kind == 2 ? (hov ? Color.FromArgb(52, 22, 24) : Color.FromArgb(28, 16, 18))
+            Color bg = kind == 1 ? (hov ? Color.FromArgb(56, 224, 248) : ColAccent)
+                     : (kind == 2 ? (hov ? Color.FromArgb(52, 22, 28) : Color.FromArgb(26, 16, 22))
                      : (hov ? ColHover : ColCard));
-            Color bd = kind == 1 ? Color.FromArgb(220, 255, 140, 80)
-                     : (kind == 2 ? Color.FromArgb(110, 255, 70, 60) : (hov ? ColBorderHi : ColBorder));
-            Color fg = kind == 1 ? Color.FromArgb(12, 12, 14) : (kind == 2 ? Color.FromArgb(255, 105, 95) : ColText);
-            using (GraphicsPath p = RR(rc, 4f))
+            Color bd = kind == 1 ? Color.FromArgb(230, 145, 242, 255)
+                     : (kind == 2 ? Color.FromArgb(110, 255, 85, 95) : (hov ? ColBorderHi : ColBorder));
+            Color fg = kind == 1 ? Color.FromArgb(8, 12, 18) : (kind == 2 ? Color.FromArgb(255, 115, 120) : ColText);
+            using (GraphicsPath p = RR(rc, 8f))
             using (var b = new SolidBrush(bg))
             using (var pen = new Pen(bd, 1f))
             using (var tb = new SolidBrush(fg))
@@ -6880,7 +6886,7 @@ namespace DynamicIslandWin
             if (ClientSize.Width != cw || ClientSize.Height != ch)
             {
                 ClientSize = new Size(cw, ch);
-                int r = Math.Max(8, (int)Math.Round(10f * _dpiScale));
+                int r = Math.Max(12, (int)Math.Round(16f * _dpiScale));
                 Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, Width + 1, Height + 1, r, r));
             }
         }
@@ -6921,23 +6927,29 @@ namespace DynamicIslandWin
             float H = LogicalH;
             using (var bg = new SolidBrush(ColChassis)) g.FillRectangle(bg, 0, 0, W, H);
 
-            using (var bar = new SolidBrush(Color.FromArgb(14, 14, 17)))
+            using (var bar = new SolidBrush(Color.FromArgb(18, 21, 32)))
             using (var pen = new Pen(ColBorder, 1f))
             using (var ac = new SolidBrush(ColAccent))
             using (var tb = new SolidBrush(ColText))
             using (var db = new SolidBrush(ColDim))
             {
-                g.FillRectangle(bar, 0, 0, W, 34);
-                g.DrawLine(pen, 0, 34, W, 34);
-                g.FillRectangle(ac, 14, 11, 8, 12);
-                g.DrawString("UPDATE CENTER // DYNAMIC ISLAND", _fTitle, tb, new RectangleF(28, 0, 330, 34), _sfL);
-                g.DrawString("ТЕКУЩАЯ v" + UpdateManager.CurrentVersionStr, _fTiny, db, new RectangleF(W - 230, 0, 150, 34), _sfL);
+                g.FillRectangle(bar, 0, 0, W, 38);
+                g.DrawLine(pen, 0, 38, W, 38);
+                g.FillEllipse(ac, 15, 14, 9, 9);
+                g.DrawString("DYNAMIC ISLAND  •  ОБНОВЛЕНИЕ", _fTitle, tb, new RectangleF(32, 0, 320, 38), _sfL);
+                g.DrawString("ТЕКУЩАЯ v" + UpdateManager.CurrentVersionStr, _fTiny, db, new RectangleF(W - 210, 0, 132, 38), _sfL);
             }
-            Btn(g, new RectangleF(W - 70, 6, 56, 22), "ЗАКРЫТЬ", 0, delegate { Close(); });
+            Btn(g, new RectangleF(W - 72, 7, 58, 24), "ЗАКРЫТЬ", 0, delegate { _um.DismissedForSession = true; Close(); });
+
+            using (GraphicsPath outerFrame = RR(new RectangleF(0.5f, 0.5f, W - 1f, H - 1f), 14f))
+            using (var outerPen = new Pen(Color.FromArgb(46, 255, 255, 255), 1.1f))
+            {
+                g.DrawPath(outerPen, outerFrame);
+            }
 
             UpdateCheckState st = _um.State;
-            var body = new RectangleF(16f, 46f, W - 32f, H - 62f);
-            float btnY = H - 52f;
+            var body = new RectangleF(18f, 48f, W - 36f, H - 64f);
+            float btnY = H - 50f;
 
             if (st == UpdateCheckState.Available)
             {
@@ -6993,9 +7005,9 @@ namespace DynamicIslandWin
                     g.DrawString(string.IsNullOrEmpty(sha) ? ("ИСТОЧНИК: " + _um.RepoSlug + "/main/release  •  PE-ПРОВЕРКА ВКЛЮЧЕНА") : ("SHA-256: " + sha.Substring(0, 16) + "…  ПРОВЕРКА ВКЛЮЧЕНА"),
                         _fTiny, sb, new RectangleF(body.X, btnY - 14, body.Width, 12), _sfL);
 
-                Btn(g, new RectangleF(body.X, btnY + 2, 214, 30), "ОБНОВИТЬ СЕЙЧАС", 1, delegate { _um.StartDownloadAndApplyAsync(); Invalidate(); });
-                Btn(g, new RectangleF(body.X + 222, btnY + 2, 110, 30), "ПОЗЖЕ", 0, delegate { _um.DismissedForSession = true; Close(); });
-                Btn(g, new RectangleF(body.X + 340, btnY + 2, body.Width - 340, 30), "ПРОПУСТИТЬ ЭТУ ВЕРСИЮ", 2, delegate
+                Btn(g, new RectangleF(body.X, btnY + 2, 226, 32), "ОБНОВИТЬ СЕЙЧАС", 1, delegate { _um.StartDownloadAndApplyAsync(); Invalidate(); });
+                Btn(g, new RectangleF(body.X + 234, btnY + 2, 124, 32), "ПОЗЖЕ", 0, delegate { _um.DismissedForSession = true; Close(); });
+                Btn(g, new RectangleF(body.X + 366, btnY + 2, body.Width - 366, 32), "ПРОПУСТИТЬ ВЕРСИЮ", 2, delegate
                 {
                     _cfg.skipped_version = _um.LatestVersionStr;
                     ConfigManager.Save(_cfg);
@@ -11080,7 +11092,8 @@ namespace DynamicIslandWin
 
             if (_pendingUpdatePopup)
             {
-                if (!_isFullscreenAppActive && _updateDialog == null && !_updater.DismissedForSession && _updater.State == UpdateCheckState.Available)
+                bool blockedByMediaOrGame = _isFullscreenAppActive || _isVideoPlayingActive || _hiddenByFullscreen || _hiddenByVideo;
+                if (!blockedByMediaOrGame && _updateDialog == null && !_updater.DismissedForSession && _updater.State == UpdateCheckState.Available)
                 {
                     _pendingUpdatePopup = false;
                     try { ShowUpdateDialog(false, null); } catch { }
