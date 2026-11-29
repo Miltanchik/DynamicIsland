@@ -4281,15 +4281,22 @@ namespace DynamicIslandWin
             if (n == "пауза" || n == "pause" || n.Contains("приостанов") || n.Contains("поставить на паузу") || n == "остановить" || n == "stop")
                 return int.MinValue;
 
+            bool isDedicatedTransportPlayClass =
+                cls.Contains("vibeplayercontrols_playbutton") || cls.Contains("basesonatacontrols") ||
+                cls.Contains("sonatacontrols") || cls.Contains("playerbardesktop") ||
+                idCombo.Contains("control-button-playpause") || idCombo.Contains("transportcontrols_play");
+
+            bool isCoverCardPlay = cls.Contains("playbuttonwithcover") || cls.Contains("entitycard") || cls.Contains("card_");
+
             bool isBarPlay =
+                isDedicatedTransportPlayClass ||
                 nm == "воспроизведение" || nm == "воспроизвести" || nm == "играть" || nm == "слушать" ||
                 nm == "відтворити" || nm == "play" || nm == "playback" || nm == "wiedergabe" || nm == "lecture" ||
                 nm == "reproducir" || nm == "oynat" || nm == "odtwórz" ||
                 n.StartsWith("воспроизведение |") || n.StartsWith("play |") ||
-                idCombo.Contains("play-pause") || idCombo.Contains("playpause") || idCombo.Contains("control-button-playpause") ||
-                idCombo.Contains("playbutton") || idCombo.Contains("vibeplayercontrols_playbutton") || idCombo.Contains("transportcontrols_play") ||
-                ((cls.Contains("sonatacontrols") || cls.Contains("playerbardesktop") || cls.Contains("vibeplayerbar")) &&
-                 (n.Contains("воспр") || n.Contains("play") || n.Contains("слушать")));
+                idCombo.Contains("play-pause") || idCombo.Contains("playpause") ||
+                idCombo.Contains("playbutton") ||
+                (cls.Contains("vibeplayerbar") && (n.Contains("воспр") || n.Contains("play") || n.Contains("слушать")));
 
             bool isVibeStart =
                 n.Contains("включить мою волну") || n == "моя волна" || n.Contains("мою волну") ||
@@ -4298,13 +4305,16 @@ namespace DynamicIslandWin
             if (!isBarPlay && !isVibeStart) return int.MinValue;
 
             int score = isBarPlay ? 6000 : 3400;
+            if (isDedicatedTransportPlayClass) score += 5000;
+            if (isCoverCardPlay) score -= 4200;
+
             int minStrong = int.MaxValue;
             for (int s = 0; s < strongAnchors.Count; s++)
             {
                 int d = Math.Abs(selfIdx - strongAnchors[s]);
                 if (d < minStrong) minStrong = d;
             }
-            if (minStrong <= 10) score += 2400 - minStrong * 80;
+            if (minStrong <= 10) score += 2600 - minStrong * 80;
 
             if (cls.Contains("sonatacontrols") || cls.Contains("playerbardesktop") || cls.Contains("vibeplayerbar"))
                 score += 1800;
@@ -4470,11 +4480,43 @@ namespace DynamicIslandWin
                                 if (!rootKept) { ReleaseCom(accRoot); accRoot = null; }
 
                                 int bestIdx = -1, bestSc = int.MinValue;
+                                int promoCloseIdx = -1;
                                 for (int k = 0; k < items.Count; k++)
                                 {
+                                    string cLow = items[k].ClassLower ?? "";
+                                    if (cLow.Contains("communicationmodal_closebutton"))
+                                        promoCloseIdx = k;
                                     int sc = ScoreTransportCandidate(items[k], command, strong, k, winRc, validWin, dpi);
                                     if (sc > bestSc) { bestSc = sc; bestIdx = k; }
                                 }
+
+                                // If an aria-modal promo dialog (CommunicationModal) is blocking the player's DOM on cold launch,
+                                // dismiss it silently via IAccessibleAction and immediately re-scan the unlocked player bar!
+                                if (bestIdx < 0 && promoCloseIdx >= 0)
+                                {
+                                    string dismissMethod;
+                                    if (InvokeTransportCandidateSafe(uia, items[promoCloseIdx], out dismissMethod))
+                                    {
+                                        for (int i = 0; i < items.Count; i++) { ReleaseCom(items[i].ComNode); items[i].ComNode = null; }
+                                        items.Clear(); strong.Clear(); play.Clear();
+                                        ReleaseCom(accRoot); accRoot = null;
+                                        Thread.Sleep(360);
+                                        if (NativeWin32.AccessibleObjectFromWindow(scanH, 0xFFFFFFFCu, ref iidAcc, out accRoot) == 0 && accRoot != null)
+                                        {
+                                            int vis2 = 0;
+                                            CollectAccButtonsRecursive(accRoot, 0, ref vis2, items, strong, play);
+                                            bool rk2 = false;
+                                            for (int i = 0; i < items.Count; i++) if (ReferenceEquals(items[i].ComNode, accRoot)) { rk2 = true; break; }
+                                            if (!rk2) { ReleaseCom(accRoot); accRoot = null; }
+                                            for (int k = 0; k < items.Count; k++)
+                                            {
+                                                int sc = ScoreTransportCandidate(items[k], command, strong, k, winRc, validWin, dpi);
+                                                if (sc > bestSc) { bestSc = sc; bestIdx = k; }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if (bestIdx >= 0 && bestSc > 0)
                                 {
                                     string used;
