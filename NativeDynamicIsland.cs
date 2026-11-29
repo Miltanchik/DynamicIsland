@@ -225,6 +225,7 @@ namespace DynamicIslandWin
         public bool enable_lctrl_resize { get; set; }
         public bool hide_in_fullscreen { get; set; }
         public bool hide_on_video_playback { get; set; }
+        public bool video_autohide_v36_init { get; set; }
         public bool prefer_music_players { get; set; }
         public string default_music_player_id { get; set; }
         public string last_used_music_player_id { get; set; }
@@ -305,7 +306,8 @@ namespace DynamicIslandWin
             collapse_delay_ms = 360;
             enable_lctrl_resize = true;
             hide_in_fullscreen = false;
-            hide_on_video_playback = false;
+            hide_on_video_playback = true;
+            video_autohide_v36_init = true;
             prefer_music_players = true;
             default_music_player_id = "";
             last_used_music_player_id = "";
@@ -423,6 +425,34 @@ namespace DynamicIslandWin
                 if (cfg.last_used_music_player_path == null) cfg.last_used_music_player_path = "";
                 if (string.IsNullOrWhiteSpace(cfg.github_repo) || cfg.github_repo.IndexOf("DynamicIslandWin/DynamicIslandWin", StringComparison.OrdinalIgnoreCase) >= 0 || cfg.github_repo.IndexOf("/") < 1)
                     cfg.github_repo = "Miltanchik/DynamicIsland";
+
+                bool dirtyMigration = false;
+                if (!cfg.video_autohide_v36_init)
+                {
+                    cfg.hide_on_video_playback = true;
+                    cfg.video_autohide_v36_init = true;
+                    dirtyMigration = true;
+                }
+                if (cfg.liked_tracks != null && cfg.liked_tracks.Count > 0)
+                {
+                    for (int i = cfg.liked_tracks.Count - 1; i >= 0; i--)
+                    {
+                        string lt = (cfg.liked_tracks[i] ?? "").Trim().ToLowerInvariant();
+                        if (string.IsNullOrEmpty(lt) || lt == " — " ||
+                            lt.StartsWith("яндекс музыка —", StringComparison.Ordinal) ||
+                            lt.StartsWith("yandex music —", StringComparison.Ordinal) ||
+                            lt.StartsWith("spotify —", StringComparison.Ordinal) ||
+                            lt.StartsWith("не воспроизводится", StringComparison.Ordinal) ||
+                            lt.EndsWith("— воспроизведение", StringComparison.Ordinal) ||
+                            lt.EndsWith("— на паузе", StringComparison.Ordinal) ||
+                            lt.EndsWith("— автостарт воспроизведения", StringComparison.Ordinal))
+                        {
+                            cfg.liked_tracks.RemoveAt(i);
+                            dirtyMigration = true;
+                        }
+                    }
+                }
+                if (dirtyMigration) Save(cfg);
                 return cfg;
             }
             catch { return new IslandConfigData(); }
