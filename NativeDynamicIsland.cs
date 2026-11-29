@@ -10295,6 +10295,7 @@ namespace DynamicIslandWin
         private readonly StringFormat _sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
 
         private IslandMode _mode = IslandMode.Idle;
+        private const int ExpandedPageCount = 2;
         private int _expandedPage = 0; // 0 = Main Dashboard, 1 = Screenshot Vault & Download Watchdog
         private readonly MicroTelemetryService _microTelemetry = new MicroTelemetryService();
         private readonly ScreenshotVaultManager _screenshotVault = new ScreenshotVaultManager();
@@ -10759,7 +10760,12 @@ namespace DynamicIslandWin
             {
                 if (_config.enable_screenshot_vault)
                 {
-                    _screenshotVault.TryCaptureFromClipboard();
+                    if (_screenshotVault.TryCaptureFromClipboard())
+                    {
+                        _bgStateDirty = true;
+                        WakeRenderLoop();
+                        if (_mode == IslandMode.Expanded) RenderLayeredFrame();
+                    }
                 }
             }
             else if (m.Msg == NativeWin32.WM_HOTKEY && m.WParam.ToInt32() == NativeWin32.HOTKEY_ID_ISLAND)
@@ -10971,7 +10977,7 @@ namespace DynamicIslandWin
 
         public void CollapseToIdle()
         {
-            if (_isHovered || _lctrlHeld || _isResizingWithLCtrl || _expandedPage == 1 || _isDraggingDockApp || Volatile.Read(ref _ownDialogOrMenuDepth) > 0) return;
+            if (_isHovered || _lctrlHeld || _isResizingWithLCtrl || _isDraggingDockApp || Volatile.Read(ref _ownDialogOrMenuDepth) > 0) return;
             _liveBannerText = "";
             _mode = IslandMode.Idle;
             float iw, ih;
@@ -11024,13 +11030,13 @@ namespace DynamicIslandWin
             bool needsRedraw = lctrlChanged || _bgStateDirty || cursorMovedInside;
             // GAME THROTTLE: while a fullscreen game runs and the island is idle, repaint <= 4 Hz (keeps DWM Independent Flip + FPS intact)
             bool gameThrottle = _isFullscreenAppActive && _mode == IslandMode.Idle && !_isAnimating && !_isHovered &&
-                                _expandedPage != 1 && !_isResizingWithLCtrl && !_lctrlHeld;
+                                !_isResizingWithLCtrl && !_lctrlHeld;
 
             // MODULE 1 & VIDEO HIDE: Smooth Fullscreen / Video Playback Auto-Hide fade & upward slide
-            bool wantAutoHideFs = _isFullscreenAppActive && (_expandedPage != 1) &&
+            bool wantAutoHideFs = _isFullscreenAppActive &&
                                   (_config.fullscreen_mode == "Авто-скрытие" || _config.hide_in_fullscreen);
             bool wantAutoHideVideo = _config.hide_on_video_playback && _isVideoPlayingActive &&
-                                     (_expandedPage != 1) && !_ghostUnlockedByUser;
+                                     !_ghostUnlockedByUser;
             if (wantAutoHideVideo && _mode == IslandMode.Expanded && !_isHovered && !_isDraggingDockApp && Volatile.Read(ref _ownDialogOrMenuDepth) == 0)
             {
                 CollapseToIdle();
@@ -11153,7 +11159,7 @@ namespace DynamicIslandWin
                 _draggingVolume = false;
                 _draggingSeek = false;
                 _ghostUnlockedByUser = false;
-                if (!_lctrlHeld && _expandedPage != 1)
+                if (!_lctrlHeld)
                 {
                     _collapseTimer.Interval = Math.Max(100, _config.enable_ghost_mode ? 300 : _config.collapse_delay_ms);
                     _collapseTimer.Start();
@@ -11451,8 +11457,7 @@ namespace DynamicIslandWin
                             }
                             bool fsChanged = (fsNow != _isFullscreenAppActive);
                             _isFullscreenAppActive = fsNow;
-                            // Page 2 (Screen Share Viewer) ALWAYS stays visible and strictly expanded even over fullscreen games/apps!
-                            _hiddenByFullscreen = (_expandedPage != 1) && (_config.hide_in_fullscreen || _config.fullscreen_mode == "Авто-скрытие") && fsNow;
+                            _hiddenByFullscreen = (_config.hide_in_fullscreen || _config.fullscreen_mode == "Авто-скрытие") && fsNow;
                             if (!ShouldSuppressTopMostAssertion() && (fsChanged || unchecked(nowFs - _lastTopmostAssertTick) > 2500))
                             {
                                 _lastTopmostAssertTick = nowFs;
@@ -11839,8 +11844,8 @@ namespace DynamicIslandWin
                     return;
                 }
 
-                // If Page 3 (Screenshot Session Vault & Download Watchdog & Update Center) is active
-                if (_expandedPage == 2)
+                // If Page 2 (Screenshot Session Vault & Download Watchdog & Update Center) is active
+                if (_expandedPage == 1)
                 {
                     if (_watchdog.IsCountdownActive && _rcWatchdogCancelCountdownBtn.Contains(pt))
                     {
@@ -12034,7 +12039,7 @@ namespace DynamicIslandWin
                 }
                 if (_rcExpandedVaultBtn.Width > 0 && _rcExpandedVaultBtn.Contains(pt))
                 {
-                    _expandedPage = 2;
+                    _expandedPage = 1;
                     RenderLayeredFrame();
                     return;
                 }
