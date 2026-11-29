@@ -8749,11 +8749,9 @@ namespace DynamicIslandWin
                     }
                 }
 
-                using (var cBr = new SolidBrush(active ? ColAccent : ColTextDim))
                 using (var nBr = new SolidBrush(active ? ColTextMain : ColTextMuted))
                 {
-                    g.DrawString(_railCodes[i], _fMonoTiny, cBr, new RectangleF(tRc.X + 7f, tRc.Y, 22f, bh), _sfLeft);
-                    g.DrawString(_railTitles[i], _fChip, nBr, new RectangleF(tRc.X + 27f, tRc.Y, tRc.Width - 30f, bh), _sfLeft);
+                    g.DrawString(_railTitles[i], _fChip, nBr, new RectangleF(tRc.X + 4f, tRc.Y, tRc.Width - 8f, bh), _sfCenter);
                 }
 
                 int capturedIdx = i;
@@ -8801,7 +8799,7 @@ namespace DynamicIslandWin
         private void PaintDeck01PhysicsAndShape(Graphics g)
         {
             var leftCell = new RectangleF(14f, 308f, 488f, 318f);
-            DrawBentoCell(g, leftCell, "01.A", "ГЕОМЕТРИЯ И ПРОПОРЦИИ КАПСУЛЫ", "PRECISION RULERS");
+            DrawBentoCell(g, leftCell, "ГЕОМЕТРИЯ И ПРОПОРЦИИ КАПСУЛЫ", "PRECISION RULERS");
 
             float gx = leftCell.X + 10f;
             float gy = leftCell.Y + 32f;
@@ -8836,7 +8834,7 @@ namespace DynamicIslandWin
                 () => _cfg.ui_scale_percent, v => _cfg.ui_scale_percent = v);
 
             var springCell = new RectangleF(510f, 308f, 356f, 214f);
-            DrawBentoCell(g, springCell, "01.B", "ОСЦИЛЛОГРАФ ПРУЖИНЫ", "DAMPED SPRING");
+            DrawBentoCell(g, springCell, "ОСЦИЛЛОГРАФ ПРУЖИНЫ", "DAMPED SPRING");
 
             DrawLiveSpringOscilloscope(g, new RectangleF(springCell.X + 10f, springCell.Y + 30f, springCell.Width - 20f, 56f));
 
@@ -8855,7 +8853,7 @@ namespace DynamicIslandWin
                 () => _cfg.collapse_delay_ms, v => _cfg.collapse_delay_ms = v);
 
             var trigCell = new RectangleF(510f, 530f, 356f, 96f);
-            DrawBentoCell(g, trigCell, "01.C", "ТАКТИЛЬНЫЙ ОТКЛИК", "INPUT TRIGGERS");
+            DrawBentoCell(g, trigCell, "ТАКТИЛЬНЫЙ ОТКЛИК", "INPUT TRIGGERS");
 
             DrawSegmentedToggle(g, new RectangleF(trigCell.X + 10f, trigCell.Y + 30f, trigCell.Width - 20f, 28f),
                 "РАСКРЫВАТЬ ПРИ НАВЕДЕНИИ (HOVER)", _cfg.expand_on_hover, v => _cfg.expand_on_hover = v);
@@ -8866,7 +8864,7 @@ namespace DynamicIslandWin
         private void PaintDeck02ModulesAndAudio(Graphics g)
         {
             var slotBay = new RectangleF(14f, 308f, 514f, 318f);
-            DrawBentoCell(g, slotBay, "02.A", "СЛОТЫ МОДУЛЕЙ И ВИДЖЕТОВ", "CLICK = LATCH  •  ⚙ = TUNE");
+            DrawBentoCell(g, slotBay, "СЛОТЫ МОДУЛЕЙ И ВИДЖЕТОВ", "CLICK = LATCH  •  ⚙ = TUNE");
 
             float cx = slotBay.X + 10f;
             float cy = slotBay.Y + 32f;
@@ -8875,51 +8873,51 @@ namespace DynamicIslandWin
             float gapY = 6f;
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx, cy, cW, cH),
-                "MOD-01", "МЕДИА В КАПСУЛЕ", _cfg.show_compact_cover ? ("АКТИВЕН • EQ " + (_cfg.eq_style ?? "5 Полос")) : "ОТКЛЮЧЕН",
+                "МЕДИА В КАПСУЛЕ", _cfg.show_compact_cover ? ("АКТИВЕН • EQ " + (_cfg.eq_style ?? "5 Полос")) : "ОТКЛЮЧЕН",
                 _cfg.show_compact_cover, true, _inspectorSubMode == 1,
                 () => _cfg.show_compact_cover = !_cfg.show_compact_cover, () => _inspectorSubMode = 1);
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx + cW + 8f, cy, cW, cH),
-                "MOD-02", "ТАЙМЕР ПОМОДОРО", _cfg.pomodoro_minutes + " МИН • " + (_cfg.timer_sound_preset ?? "Apple Radar"),
+                "ТАЙМЕР ПОМОДОРО", _cfg.pomodoro_minutes + " МИН • " + (_cfg.timer_sound_preset ?? "Apple Radar"),
                 _cfg.timer_sound_preset != "Без звука", true, _inspectorSubMode == 0,
                 () => _inspectorSubMode = 0, () => _inspectorSubMode = 0);
 
             cy += cH + gapY;
             DrawModuleCartridgeSlot(g, new RectangleF(cx, cy, cW, cH),
-                "MOD-03", "LIVE УВЕДОМЛЕНИЯ", _cfg.enable_live_activities ? "ВСПЛЫВАЮЩИЕ БАННЕРЫ" : "БЕЗ БАННЕРОВ",
+                "LIVE УВЕДОМЛЕНИЯ", _cfg.enable_live_activities ? "ВСПЛЫВАЮЩИЕ БАННЕРЫ" : "БЕЗ БАННЕРОВ",
                 _cfg.enable_live_activities, false, false,
                 () => _cfg.enable_live_activities = !_cfg.enable_live_activities, null);
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx + cW + 8f, cy, cW, cH),
-                "MOD-04", "ЧАСЫ КАПСУЛЫ", _cfg.show_clock ? "СЛЕВА • ФОРМАТ 24Ч" : "СКРЫТЫ",
+                "ЧАСЫ КАПСУЛЫ", _cfg.show_clock ? "СЛЕВА • ФОРМАТ 24Ч" : "СКРЫТЫ",
                 _cfg.show_clock, false, false,
                 () => _cfg.show_clock = !_cfg.show_clock, null);
 
             cy += cH + gapY;
             DrawModuleCartridgeSlot(g, new RectangleF(cx, cy, cW, cH),
-                "MOD-05", "ЗАРЯД БАТАРЕИ", _cfg.show_battery ? "МОНИТОРИНГ ПИТАНИЯ" : "СКРЫТ",
+                "ЗАРЯД БАТАРЕИ", _cfg.show_battery ? "МОНИТОРИНГ ПИТАНИЯ" : "СКРЫТ",
                 _cfg.show_battery, false, false,
                 () => _cfg.show_battery = !_cfg.show_battery, null);
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx + cW + 8f, cy, cW, cH),
-                "MOD-06", "МИКРОФОН COREAUDIO", _cfg.enable_mic_indicator ? "LED + БЫСТРЫЙ МЬЮТ" : "ВЫКЛЮЧЕН",
+                "МИКРОФОН COREAUDIO", _cfg.enable_mic_indicator ? "LED + БЫСТРЫЙ МЬЮТ" : "ВЫКЛЮЧЕН",
                 _cfg.enable_mic_indicator, false, false,
                 () => _cfg.enable_mic_indicator = !_cfg.enable_mic_indicator, null);
 
             cy += cH + gapY;
             DrawModuleCartridgeSlot(g, new RectangleF(cx, cy, cW, cH),
-                "MOD-07", "ПОЛКА DROPZONE", _cfg.show_dropzone ? "БУФЕР ФАЙЛОВ DRAG&DROP" : "ВЫКЛЮЧЕНА",
+                "ПОЛКА DROPZONE", _cfg.show_dropzone ? "БУФЕР ФАЙЛОВ DRAG&DROP" : "ВЫКЛЮЧЕНА",
                 _cfg.show_dropzone, false, false,
                 () => _cfg.show_dropzone = !_cfg.show_dropzone, null);
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx + cW + 8f, cy, cW, cH),
-                "MOD-08", "ТЕЛЕМЕТРИЯ & VAULT", _cfg.show_telemetry ? ("CPU/RAM + " + (_cfg.watchdog_action ?? "Сон")) : "СКРЫТА",
+                "ТЕЛЕМЕТРИЯ & VAULT", _cfg.show_telemetry ? ("CPU/RAM + " + (_cfg.watchdog_action ?? "Сон")) : "СКРЫТА",
                 _cfg.show_telemetry, true, _inspectorSubMode == 3,
                 () => _cfg.show_telemetry = !_cfg.show_telemetry, () => _inspectorSubMode = 3);
 
             var insp = new RectangleF(536f, 308f, 330f, 318f);
             string[] subTabs = { "ТАЙМЕР", "ПЛЕЕР", "ЭКВАЛАЙЗЕР", "СКРИНЫ" };
-            DrawBentoCell(g, insp, "02.B", "ИНСПЕКТОР МОДУЛЯ", "SLOT TUNER");
+            DrawBentoCell(g, insp, "ИНСПЕКТОР МОДУЛЯ", "SLOT TUNER");
 
             float sx = insp.X + 10f;
             float sy = insp.Y + 30f;
@@ -9251,7 +9249,7 @@ namespace DynamicIslandWin
         private void PaintDeck03ScreenAndModes(Graphics g)
         {
             var padCell = new RectangleF(14f, 308f, 446f, 318f);
-            DrawBentoCell(g, padCell, "03.A", "SPATIAL MONITOR PAD", "2D COORDINATE DECK");
+            DrawBentoCell(g, padCell, "SPATIAL MONITOR PAD", "2D COORDINATE DECK");
 
             Screen[] screens = Screen.AllScreens;
             int monCount = Math.Max(1, screens.Length);
@@ -9260,7 +9258,7 @@ namespace DynamicIslandWin
             for (int i = 0; i < monCount; i++)
             {
                 monVals[i] = i.ToString();
-                monLbls[i] = string.Format("DISPLAY {0:00} ({1}×{2})", i + 1, screens[i].Bounds.Width, screens[i].Bounds.Height);
+                monLbls[i] = string.Format("DISPLAY {0} ({1}×{2})", i + 1, screens[i].Bounds.Width, screens[i].Bounds.Height);
             }
 
             float px = padCell.X + 10f;
@@ -9289,7 +9287,7 @@ namespace DynamicIslandWin
                 () => _cfg.top_margin, v => _cfg.top_margin = v);
 
             var modeCell = new RectangleF(468f, 308f, 398f, 318f);
-            DrawBentoCell(g, modeCell, "03.B", "ИГРОВОЙ РЕЖИМ, ВИДЕО И ПРИЗРАК", "D3D • VIDEO • TOP");
+            DrawBentoCell(g, modeCell, "ИГРОВОЙ РЕЖИМ, ВИДЕО И ПРИЗРАК", "D3D • VIDEO • TOP");
 
             float mx = modeCell.X + 10f;
             float mw = modeCell.Width - 20f;
@@ -9354,7 +9352,7 @@ namespace DynamicIslandWin
         private void PaintDeck04SkinAndSystem(Graphics g)
         {
             var palCell = new RectangleF(14f, 308f, 456f, 318f);
-            DrawBentoCell(g, palCell, "04.A", "ПАЛИТРА АКЦЕНТОВ И ОПТИКА КАПСУЛЫ", "COLOR & OPTICS");
+            DrawBentoCell(g, palCell, "ПАЛИТРА АКЦЕНТОВ И ОПТИКА КАПСУЛЫ", "COLOR & OPTICS");
 
             float px = palCell.X + 10f;
             float pw = palCell.Width - 20f;
@@ -9464,7 +9462,7 @@ namespace DynamicIslandWin
 
             var skinCell = new RectangleF(478f, 308f, 388f, 204f);
             string bgName = string.IsNullOrEmpty(_cfg.custom_bg_path) ? "PURE #000000" : Path.GetFileName(_cfg.custom_bg_path);
-            DrawBentoCell(g, skinCell, "04.B", "КАСТОМНЫЙ GIF / ФОТО СКИН", bgName);
+            DrawBentoCell(g, skinCell, "КАСТОМНЫЙ GIF / ФОТО СКИН", bgName);
 
             float sx = skinCell.X + 10f;
             float sw = skinCell.Width - 20f;
@@ -9509,7 +9507,7 @@ namespace DynamicIslandWin
                 () => _cfg.custom_bg_dim_percent, v => _cfg.custom_bg_dim_percent = v);
 
             var sysCell = new RectangleF(478f, 520f, 388f, 106f);
-            DrawBentoCell(g, sysCell, "04.C", "СИСТЕМА И ОБНОВЛЕНИЯ", "v" + UpdateManager.CurrentVersionStr);
+            DrawBentoCell(g, sysCell, "СИСТЕМА И ОБНОВЛЕНИЯ", "v" + UpdateManager.CurrentVersionStr);
 
             float bx = sysCell.X + 10f;
             float bw = sysCell.Width - 20f;
