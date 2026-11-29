@@ -323,7 +323,7 @@ namespace DynamicIslandWin
             autostart = false;
             fullscreen_mode = "Неоновая телеметрия";
             enable_ghost_mode = false;
-            enable_mic_indicator = true;
+            enable_mic_indicator = false;
             enable_screenshot_vault = true;
             enable_download_watchdog = false;
             watchdog_action = "Сон";
@@ -1129,61 +1129,18 @@ namespace DynamicIslandWin
         [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
     }
 
-    public enum MicCaptureSummaryState
-    {
-        Idle = 0,
-        ActiveUnmuted = 1,
-        PartiallyMuted = 2,
-        AllMuted = 3
-    }
-
-    public sealed class MicCaptureAppItem
-    {
-        public uint ProcessId;
-        public string UniqueTargetKey = "";
-        public string SessionInstanceId = "";
-        public string DeviceId = "";
-        public string DeviceName = "";
-        public string ProcessKey = "";
-        public string ProcessName = "";
-        public string DisplayName = "";
-        public string ExecutablePath = "";
-        public bool IsCapturingNow;
-        public bool IsMuted;
-        public bool SupportsMute = true;
-        public bool IsSharedOsCaptureBus = false;
-        public int SharedBusAppCount = 1;
-        public int SessionCount = 1;
-    }
-
     public sealed class CoreAudioBridge : IDisposable
     {
         private IAudioEndpointVolume _endpoint;
         private IAudioMeterInformation _meter;
         private IAudioSessionManager2 _sessionMgr;
-        private IAudioEndpointVolume _micEndpoint;
-        private IAudioSessionManager2 _micSessionMgr;
         private AudioVolumeNotifySink _renderSink;
-        private AudioVolumeNotifySink _micSink;
         public event Action OnAudioEndpointChanged;
 
         public int LastVolume { get; private set; }
         public bool LastMuted { get; private set; }
         public int LastMusicVolume { get; private set; }
         public bool LastMusicMuted { get; private set; }
-        public bool IsMicActive { get; private set; }
-        public bool IsMicMuted { get; private set; }
-        public bool IsMicPartiallyMuted { get; private set; }
-        public int ActiveMicAppCount { get; private set; }
-        public int MutedMicAppCount { get; private set; }
-        public MicCaptureSummaryState MicSummaryState { get; private set; }
-        public string ActiveMicAppName { get; private set; }
-
-        private readonly object _micLock = new object();
-        private readonly HashSet<string> _desiredMutedMicApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> _micFriendlyNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private List<MicCaptureAppItem> _cachedMicApps = new List<MicCaptureAppItem>();
-
         private static readonly string[] MusicProcessKeywords = new string[]
         {
             "яндекс", "yandex", "spotify", "aimp", "foobar", "vlc", "potplayer",
@@ -1423,766 +1380,6 @@ namespace DynamicIslandWin
             }
         }
 
-        private void EnsureMicEndpoint()
-        {
-            if (_micEndpoint != null && _micSessionMgr != null) return;
-            try
-            {
-                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                IMMDevice capDevice;
-                // dataFlow = 1 (eCapture), role = 2 (eCommunications) with fallback to 1 (eConsole)
-                if (enumerator.GetDefaultAudioEndpoint(1, 2, out capDevice) != 0 || capDevice == null)
-                    enumerator.GetDefaultAudioEndpoint(1, 1, out capDevice);
-
-                if (capDevice != null)
-                {
-                    Guid iidVol = typeof(IAudioEndpointVolume).GUID;
-                    object objVol;
-                    if (capDevice.Activate(ref iidVol, 23, IntPtr.Zero, out objVol) == 0 && objVol != null)
-                    {
-                        _micEndpoint = (IAudioEndpointVolume)objVol;
-                        _micSink = new AudioVolumeNotifySink(() =>
-                        {
-                            RefreshMicrophoneState();
-                            if (OnAudioEndpointChanged != null) OnAudioEndpointChanged();
-                        });
-                        try { _micEndpoint.RegisterControlChangeNotify(_micSink); } catch { }
-                    }
-
-                    Guid iidSes = typeof(IAudioSessionManager2).GUID;
-                    object objSes;
-                    if (capDevice.Activate(ref iidSes, 23, IntPtr.Zero, out objSes) == 0 && objSes != null)
-                        _micSessionMgr = (IAudioSessionManager2)objSes;
-                }
-            }
-            catch { _micEndpoint = null; _micSessionMgr = null; }
-        }
-
-        private string ResolveFriendlyMicAppName(uint pid, string procName, string exePath)
-        {
-            string key = (procName ?? "").Trim();
-            if (string.IsNullOrEmpty(key)) return "Приложение";
-            lock (_micLock)
-            {
-                string cached;
-                if (_micFriendlyNames.TryGetValue(key, out cached) && !string.IsNullOrEmpty(cached))
-                    return cached;
-            }
-
-            string low = key.ToLowerInvariant();
-            string friendly = "";
-            if (low == "discord" || low == "discordptb" || low == "discordcanary") friendly = "Discord";
-            else if (low == "telegram" || low == "ayugram" || low == "kotatogram") friendly = "Telegram";
-            else if (low == "chrome") friendly = "Google Chrome";
-            else if (low == "msedge") friendly = "Microsoft Edge";
-            else if (low == "firefox") friendly = "Mozilla Firefox";
-            else if (low == "opera" || low == "opera_gx") friendly = "Opera";
-            else if (low == "browser" || low == "yandex") friendly = "Яндекс Браузер";
-            else if (low == "brave") friendly = "Brave";
-            else if (low == "vivaldi") friendly = "Vivaldi";
-            else if (low == "obs64" || low == "obs32" || low == "obs") friendly = "OBS Studio";
-            else if (low == "teams" || low == "ms-teams") friendly = "Microsoft Teams";
-            else if (low == "zoom") friendly = "Zoom";
-            else if (low == "cs2") friendly = "Counter-Strike 2";
-            else if (low == "dota2") friendly = "Dota 2";
-            else if (low == "valorant-win64-shipping" || low == "valorant") friendly = "VALORANT";
-            else if (low == "r5apex") friendly = "Apex Legends";
-            else if (low == "rustclient") friendly = "Rust";
-            else if (low == "gta5" || low == "gta5_enhanced") friendly = "GTA V";
-
-            if (string.IsNullOrEmpty(friendly) && !string.IsNullOrEmpty(exePath) && File.Exists(exePath))
-            {
-                try
-                {
-                    var vi = FileVersionInfo.GetVersionInfo(exePath);
-                    if (vi != null && !string.IsNullOrWhiteSpace(vi.FileDescription))
-                    {
-                        string desc = vi.FileDescription.Trim();
-                        if (desc.Length >= 2 && desc.Length <= 42) friendly = desc;
-                    }
-                }
-                catch { }
-            }
-            if (string.IsNullOrEmpty(friendly))
-            {
-                try
-                {
-                    Process p = Process.GetProcessById((int)pid);
-                    if (p != null && !string.IsNullOrWhiteSpace(p.MainWindowTitle))
-                    {
-                        string wt = p.MainWindowTitle.Trim();
-                        if (wt.Length > 34) wt = wt.Substring(0, 33) + "…";
-                        friendly = wt;
-                    }
-                }
-                catch { }
-            }
-            if (string.IsNullOrEmpty(friendly)) friendly = key;
-
-            lock (_micLock)
-            {
-                if (_micFriendlyNames.Count > 128) _micFriendlyNames.Clear();
-                _micFriendlyNames[key] = friendly;
-            }
-            return friendly;
-        }
-
-        [DllImport("ole32.dll")]
-        private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
-
-        [DllImport("ole32.dll")]
-        private static extern int PropVariantClear(ref PROPVARIANT_RAW pvar);
-
-        private string _lastMicDebugSnapshot = "";
-        private int _lastMicDebugTick = 0;
-
-        private static void WriteMicDebugLog(string snapshot, ref string lastSnap, ref int lastTick)
-        {
-            int now = Environment.TickCount;
-            if (snapshot == lastSnap && unchecked(now - lastTick) < 15000) return;
-            lastSnap = snapshot;
-            lastTick = now;
-            try
-            {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DynamicIslandWin");
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                string logPath = Path.Combine(dir, "mic_debug.log");
-                string entry = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + snapshot + Environment.NewLine;
-                var fi = new FileInfo(logPath);
-                if (fi.Exists && fi.Length > 256 * 1024)
-                    File.WriteAllText(logPath, entry, Encoding.UTF8);
-                else
-                    File.AppendAllText(logPath, entry, Encoding.UTF8);
-            }
-            catch { }
-        }
-
-        private static string TryGetDeviceFriendlyName(IMMDevice dev)
-        {
-            if (dev == null) return "UnknownEndpoint";
-            try
-            {
-                IPropertyStore store;
-                if (dev.OpenPropertyStore(0 /* STGM_READ */, out store) == 0 && store != null)
-                {
-                    var pkey = new PROPERTYKEY
-                    {
-                        fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
-                        pid = 14 // PKEY_Device_FriendlyName
-                    };
-                    PROPVARIANT_RAW pv;
-                    if (store.GetValue(ref pkey, out pv) == 0)
-                    {
-                        try
-                        {
-                            if (pv.vt == 31 && pv.p != IntPtr.Zero) // VT_LPWSTR
-                                return Marshal.PtrToStringUni(pv.p) ?? "Endpoint";
-                        }
-                        finally
-                        {
-                            try { PropVariantClear(ref pv); } catch { }
-                        }
-                    }
-                }
-            }
-            catch { }
-            return "CaptureEndpoint";
-        }
-
-        private static bool IsProcessAliveOrProtected(uint pid)
-        {
-            if (pid == 0) return false;
-            IntPtr h = NativeWin32.OpenProcessLimited(pid);
-            if (h != IntPtr.Zero)
-            {
-                uint code;
-                bool ok = NativeWin32.GetExitCodeProcess(h, out code);
-                NativeWin32.CloseHandleNative(h);
-                return !ok || code == 259; // STILL_ACTIVE = 259
-            }
-            int err = Marshal.GetLastWin32Error();
-            return err == 5; // ERROR_ACCESS_DENIED -> elevated/anti-cheat process IS alive!
-        }
-
-        private static string ExtractSessionFallbackName(IAudioSessionControl2 ctrl2, uint pid)
-        {
-            if (ctrl2 != null)
-            {
-                try
-                {
-                    string disp;
-                    if (ctrl2.GetDisplayName(out disp) == 0 && !string.IsNullOrWhiteSpace(disp) && !disp.StartsWith("@", StringComparison.Ordinal))
-                        return disp.Trim();
-                }
-                catch { }
-                try
-                {
-                    string sid;
-                    if (ctrl2.GetSessionIdentifier(out sid) == 0 && !string.IsNullOrWhiteSpace(sid))
-                    {
-                        int exeIdx = sid.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
-                        if (exeIdx > 0)
-                        {
-                            int slash = sid.LastIndexOf('\\', exeIdx);
-                            if (slash >= 0 && exeIdx > slash + 1)
-                                return sid.Substring(slash + 1, exeIdx - slash - 1);
-                        }
-                    }
-                }
-                catch { }
-            }
-            return "PID_" + pid;
-        }
-
-        private struct CaptureDeviceHandle
-        {
-            public string DeviceId;
-            public string FriendlyName;
-            public IAudioEndpointVolume EndpointVol;
-            public IAudioSessionManager2 SessionMgr;
-        }
-
-        private readonly Dictionary<string, bool> _deviceSupportsPerSessionIsolation = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, float> _savedSessionVolumes = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
-
-        private List<CaptureDeviceHandle> GetAllCaptureDevices()
-        {
-            try { CoInitializeEx(IntPtr.Zero, 0); } catch { }
-            var list = new List<CaptureDeviceHandle>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                Guid iidSessionMgr2 = typeof(IAudioSessionManager2).GUID;
-                Guid iidEndpointVol = typeof(IAudioEndpointVolume).GUID;
-
-                IMMDeviceCollection collection;
-                int hrEnum = enumerator.EnumAudioEndpoints(1 /* eCapture */, 1 /* DEVICE_STATE_ACTIVE */, out collection);
-                if (hrEnum == 0 && collection != null)
-                {
-                    uint cnt = 0;
-                    collection.GetCount(out cnt);
-                    for (uint i = 0; i < cnt; i++)
-                    {
-                        IMMDevice dev;
-                        if (collection.Item(i, out dev) != 0 || dev == null) continue;
-                        string devId = "";
-                        try { dev.GetId(out devId); } catch { devId = ""; }
-                        if (string.IsNullOrEmpty(devId)) devId = "dev_" + i;
-                        if (!seen.Add(devId)) continue;
-
-                        string friendly = TryGetDeviceFriendlyName(dev);
-                        object oMgr;
-                        int hrAct = dev.Activate(ref iidSessionMgr2, 23 /* CLSCTX_ALL */, IntPtr.Zero, out oMgr);
-                        var mgr = oMgr as IAudioSessionManager2;
-                        if (hrAct != 0 || mgr == null) continue;
-
-                        object oEp = null;
-                        try { dev.Activate(ref iidEndpointVol, 23, IntPtr.Zero, out oEp); } catch { }
-                        list.Add(new CaptureDeviceHandle
-                        {
-                            DeviceId = devId,
-                            FriendlyName = friendly,
-                            EndpointVol = oEp as IAudioEndpointVolume,
-                            SessionMgr = mgr
-                        });
-                    }
-                }
-
-                int[] roles = new int[] { 0, 2, 1 };
-                for (int r = 0; r < roles.Length; r++)
-                {
-                    IMMDevice defDev;
-                    if (enumerator.GetDefaultAudioEndpoint(1, roles[r], out defDev) == 0 && defDev != null)
-                    {
-                        string devId = "";
-                        try { defDev.GetId(out devId); } catch { devId = ""; }
-                        if (string.IsNullOrEmpty(devId)) devId = "def_role_" + roles[r];
-                        if (!seen.Add(devId)) continue;
-
-                        string friendly = TryGetDeviceFriendlyName(defDev);
-                        object oMgr;
-                        if (defDev.Activate(ref iidSessionMgr2, 23, IntPtr.Zero, out oMgr) == 0 && oMgr is IAudioSessionManager2)
-                        {
-                            object oEp = null;
-                            try { defDev.Activate(ref iidEndpointVol, 23, IntPtr.Zero, out oEp); } catch { }
-                            list.Add(new CaptureDeviceHandle
-                            {
-                                DeviceId = devId,
-                                FriendlyName = friendly + " [Role" + roles[r] + "]",
-                                EndpointVol = oEp as IAudioEndpointVolume,
-                                SessionMgr = (IAudioSessionManager2)oMgr
-                            });
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                WriteMicDebugLog("ENUM_ERROR: " + ex.GetType().Name + ": " + ex.Message, ref _lastMicDebugSnapshot, ref _lastMicDebugTick);
-            }
-            return list;
-        }
-
-        private bool CheckEndpointPerSessionIsolation(CaptureDeviceHandle dev, List<ISimpleAudioVolume> siblingVols)
-        {
-            if (siblingVols == null || siblingVols.Count < 2) return true;
-            lock (_micLock)
-            {
-                bool cached;
-                if (_deviceSupportsPerSessionIsolation.TryGetValue(dev.DeviceId, out cached))
-                    return cached;
-            }
-
-            // Live micro-probe (sub-millisecond, 2% delta, immediately restored):
-            // In Windows WASAPI eCapture, AudioSrv couples ISimpleAudioVolume::SetMasterVolume/SetMute directly to IAudioEndpointVolume
-            // and all sibling sessions on the same endpoint. Verify empirically once per DeviceId.
-            bool isolated = false;
-            try
-            {
-                ISimpleAudioVolume v0 = siblingVols[0];
-                ISimpleAudioVolume v1 = siblingVols[1];
-                float orig0 = 1f, orig1 = 1f, origEp = 1f;
-                v0.GetMasterVolume(out orig0);
-                v1.GetMasterVolume(out orig1);
-                if (dev.EndpointVol != null) dev.EndpointVol.GetMasterVolumeLevelScalar(out origEp);
-
-                if (orig0 > 0.15f && orig1 > 0.15f)
-                {
-                    Guid ctx = Guid.NewGuid();
-                    float testVal = Math.Max(0.05f, orig0 - 0.08f);
-                    try
-                    {
-                        v0.SetMasterVolume(testVal, ref ctx);
-                        float after1 = orig1, afterEp = origEp;
-                        v1.GetMasterVolume(out after1);
-                        if (dev.EndpointVol != null) dev.EndpointVol.GetMasterVolumeLevelScalar(out afterEp);
-                        isolated = (Math.Abs(after1 - orig1) < 0.02f) && (dev.EndpointVol == null || Math.Abs(afterEp - origEp) < 0.02f);
-                    }
-                    finally
-                    {
-                        v0.SetMasterVolume(orig0, ref ctx);
-                        if (dev.EndpointVol != null) dev.EndpointVol.SetMasterVolumeLevelScalar(origEp, ref ctx);
-                    }
-                }
-            }
-            catch { isolated = false; }
-
-            lock (_micLock)
-            {
-                _deviceSupportsPerSessionIsolation[dev.DeviceId] = isolated;
-            }
-            return isolated;
-        }
-
-        public void RefreshMicrophoneState()
-        {
-            EnsureMicEndpoint();
-            var grouped = new Dictionary<string, MicCaptureAppItem>(StringComparer.OrdinalIgnoreCase);
-            uint selfPid = (uint)Process.GetCurrentProcess().Id;
-
-            var devices = GetAllCaptureDevices();
-            var dbg = new StringBuilder();
-            dbg.Append("eCaptureDevices=").Append(devices.Count);
-
-            for (int m = 0; m < devices.Count; m++)
-            {
-                CaptureDeviceHandle dev = devices[m];
-                string devName = dev.FriendlyName;
-                var devAppKeys = new List<string>();
-                var devSimpleVols = new List<ISimpleAudioVolume>();
-                try
-                {
-                    IAudioSessionEnumerator sesEnum;
-                    int hrEnum = dev.SessionMgr.GetSessionEnumerator(out sesEnum);
-                    if (hrEnum != 0 || sesEnum == null)
-                    {
-                        dbg.Append(" | [").Append(devName).Append(": enumHr=0x").Append(hrEnum.ToString("X8")).Append("]");
-                        continue;
-                    }
-                    int count;
-                    if (sesEnum.GetCount(out count) != 0) continue;
-                    dbg.Append(" | [").Append(devName).Append(": sessions=").Append(count);
-
-                    bool epHardwareMuted = false;
-                    float epHardwareVol = 1f;
-                    if (dev.EndpointVol != null)
-                    {
-                        try { dev.EndpointVol.GetMute(out epHardwareMuted); dev.EndpointVol.GetMasterVolumeLevelScalar(out epHardwareVol); } catch { }
-                    }
-
-                    for (int i = 0; i < count; i++)
-                    {
-                        object raw;
-                        if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
-                        var ctrl2 = raw as IAudioSessionControl2;
-                        if (ctrl2 == null) continue;
-                        if (ctrl2.IsSystemSoundsSession() == 0) continue;
-
-                        int state;
-                        if (ctrl2.GetState(out state) != 0 || state == 2) continue;
-
-                        uint pid;
-                        ctrl2.GetProcessId(out pid);
-                        if (pid == 0 || pid == selfPid) continue;
-                        if (state == 0 && !IsProcessAliveOrProtected(pid)) continue;
-
-                        string procName;
-                        string exePath = SystemSensors.TryQueryProcessPathFast(pid, out procName);
-                        if (string.IsNullOrWhiteSpace(procName))
-                        {
-                            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = ""; }
-                        }
-                        string sesFallback = ExtractSessionFallbackName(ctrl2, pid);
-                        if (string.IsNullOrWhiteSpace(procName))
-                            procName = sesFallback;
-
-                        string procKey = procName.Trim().ToLowerInvariant();
-                        if (procKey == "audiodg" || procKey == "svchost") continue;
-
-                        string sesInstId = "";
-                        try { ctrl2.GetSessionInstanceIdentifier(out sesInstId); } catch { sesInstId = ""; }
-
-                        var simpleVol = raw as ISimpleAudioVolume;
-                        bool sesMuted = epHardwareMuted;
-                        float sesVol = 1f;
-                        bool supportsMute = false;
-                        if (simpleVol != null)
-                        {
-                            devSimpleVols.Add(simpleVol);
-                            try
-                            {
-                                bool mFlag;
-                                if (simpleVol.GetMute(out mFlag) == 0)
-                                {
-                                    supportsMute = true;
-                                    if (mFlag) sesMuted = true;
-                                }
-                                if (simpleVol.GetMasterVolume(out sesVol) == 0)
-                                {
-                                    supportsMute = true;
-                                    if (sesVol <= 0.001f && epHardwareVol > 0.01f) sesMuted = true;
-                                }
-                            }
-                            catch { supportsMute = false; }
-                        }
-
-                        dbg.AppendFormat(" {{pid={0},st={1},app={2},mute={3},vol={4:0.00}}}", pid, state, procName, sesMuted ? 1 : 0, sesVol);
-
-                        string groupKey = dev.DeviceId + "|" + procKey;
-                        bool isActNow = (state == 1);
-                        MicCaptureAppItem item;
-                        if (!grouped.TryGetValue(groupKey, out item))
-                        {
-                            string disp = ResolveFriendlyMicAppName(pid, procName, exePath);
-                            if ((disp == procName || disp.StartsWith("PID_", StringComparison.Ordinal)) &&
-                                !string.IsNullOrEmpty(sesFallback) && !sesFallback.StartsWith("PID_", StringComparison.Ordinal))
-                            {
-                                disp = sesFallback;
-                            }
-                            item = new MicCaptureAppItem
-                            {
-                                ProcessId = pid,
-                                UniqueTargetKey = groupKey,
-                                SessionInstanceId = sesInstId ?? "",
-                                DeviceId = dev.DeviceId,
-                                DeviceName = devName,
-                                ProcessKey = procKey,
-                                ProcessName = procName,
-                                DisplayName = disp,
-                                ExecutablePath = exePath ?? "",
-                                IsCapturingNow = isActNow,
-                                IsMuted = sesMuted,
-                                SupportsMute = supportsMute,
-                                SessionCount = 1
-                            };
-                            grouped[groupKey] = item;
-                            devAppKeys.Add(groupKey);
-                        }
-                        else
-                        {
-                            item.SessionCount++;
-                            if (isActNow) item.IsCapturingNow = true;
-                            if (string.IsNullOrEmpty(item.ExecutablePath) && !string.IsNullOrEmpty(exePath))
-                                item.ExecutablePath = exePath;
-                            if (supportsMute) item.SupportsMute = true;
-                            item.IsMuted = item.IsMuted && sesMuted;
-                        }
-                    }
-
-                    bool canIsolateOnThisDevice = CheckEndpointPerSessionIsolation(dev, devSimpleVols);
-                    int appCountOnDev = devAppKeys.Count;
-                    for (int k = 0; k < devAppKeys.Count; k++)
-                    {
-                        MicCaptureAppItem it = grouped[devAppKeys[k]];
-                        it.SharedBusAppCount = appCountOnDev;
-                        it.IsSharedOsCaptureBus = (appCountOnDev > 1 && !canIsolateOnThisDevice);
-                    }
-                    dbg.AppendFormat(" iso={0}]", canIsolateOnThisDevice ? 1 : 0);
-                }
-                catch (Exception ex)
-                {
-                    dbg.Append(" ERR:").Append(ex.Message).Append("]");
-                }
-            }
-
-            var resultList = new List<MicCaptureAppItem>(grouped.Values);
-            resultList.Sort((a, b) =>
-            {
-                if (a.IsCapturingNow != b.IsCapturingNow) return a.IsCapturingNow ? -1 : 1;
-                return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
-            });
-
-            int totalSessionsApps = resultList.Count;
-            int activelyCapturingCnt = 0;
-            int mutedCnt = 0;
-            string primaryApp = "";
-            for (int i = 0; i < resultList.Count; i++)
-            {
-                if (resultList[i].IsCapturingNow)
-                {
-                    activelyCapturingCnt++;
-                    if (string.IsNullOrEmpty(primaryApp)) primaryApp = resultList[i].DisplayName;
-                }
-                if (resultList[i].IsMuted) mutedCnt++;
-            }
-            if (string.IsNullOrEmpty(primaryApp) && resultList.Count > 0)
-                primaryApp = resultList[0].DisplayName;
-
-            MicCaptureSummaryState summary;
-            if (totalSessionsApps == 0) summary = MicCaptureSummaryState.Idle;
-            else if (mutedCnt >= totalSessionsApps) summary = MicCaptureSummaryState.AllMuted;
-            else if (mutedCnt > 0) summary = MicCaptureSummaryState.PartiallyMuted;
-            else if (activelyCapturingCnt > 0) summary = MicCaptureSummaryState.ActiveUnmuted;
-            else summary = MicCaptureSummaryState.Idle;
-
-            lock (_micLock)
-            {
-                _cachedMicApps = resultList;
-            }
-
-            ActiveMicAppCount = totalSessionsApps;
-            MutedMicAppCount = mutedCnt;
-            MicSummaryState = summary;
-            IsMicActive = activelyCapturingCnt > 0 || mutedCnt > 0;
-            IsMicPartiallyMuted = (summary == MicCaptureSummaryState.PartiallyMuted);
-            IsMicMuted = (summary == MicCaptureSummaryState.AllMuted);
-            ActiveMicAppName = primaryApp;
-
-            dbg.AppendFormat(" => apps={0}, activeNow={1}, muted={2}", totalSessionsApps, activelyCapturingCnt, mutedCnt);
-            WriteMicDebugLog(dbg.ToString(), ref _lastMicDebugSnapshot, ref _lastMicDebugTick);
-        }
-
-        public List<MicCaptureAppItem> GetActiveMicCaptureApps(bool refreshNow = true)
-        {
-            if (refreshNow) RefreshMicrophoneState();
-            lock (_micLock)
-            {
-                return new List<MicCaptureAppItem>(_cachedMicApps);
-            }
-        }
-
-        private void EnsureHardwareMicUnmutedIfNeeded()
-        {
-            if (_micEndpoint == null) EnsureMicEndpoint();
-            if (_micEndpoint == null) return;
-            try
-            {
-                bool hwMuted;
-                if (_micEndpoint.GetMute(out hwMuted) == 0 && hwMuted)
-                {
-                    Guid ctx = Guid.Empty;
-                    _micEndpoint.SetMute(false, ref ctx);
-                }
-            }
-            catch { }
-        }
-
-        public bool SetAppMicrophoneMute(MicCaptureAppItem targetApp, bool mute)
-        {
-            if (targetApp == null) return false;
-            // Honest OS guard: if Windows Core Audio couples all eCapture sessions on this physical microphone
-            // and multiple apps are sharing it, refuse to fake per-app mute so sibling apps are NEVER muted!
-            if (targetApp.IsSharedOsCaptureBus)
-                return false;
-
-            bool anyApplied = false;
-            uint selfPid = (uint)Process.GetCurrentProcess().Id;
-            var devices = GetAllCaptureDevices();
-            for (int m = 0; m < devices.Count; m++)
-            {
-                CaptureDeviceHandle dev = devices[m];
-                if (!string.IsNullOrEmpty(targetApp.DeviceId) &&
-                    !string.Equals(dev.DeviceId, targetApp.DeviceId, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                bool devIsolated = true;
-                lock (_micLock)
-                {
-                    bool c;
-                    if (_deviceSupportsPerSessionIsolation.TryGetValue(dev.DeviceId, out c)) devIsolated = c;
-                }
-
-                try
-                {
-                    IAudioSessionEnumerator sesEnum;
-                    if (dev.SessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
-                    int count;
-                    if (sesEnum.GetCount(out count) != 0) continue;
-
-                    for (int i = 0; i < count; i++)
-                    {
-                        object raw;
-                        if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
-                        var ctrl2 = raw as IAudioSessionControl2;
-                        var simpleVol = raw as ISimpleAudioVolume;
-                        if (ctrl2 == null || simpleVol == null) continue;
-                        if (ctrl2.IsSystemSoundsSession() == 0) continue;
-
-                        int state;
-                        if (ctrl2.GetState(out state) != 0 || state == 2) continue;
-
-                        uint pid;
-                        ctrl2.GetProcessId(out pid);
-                        if (pid == 0 || pid == selfPid) continue;
-
-                        string sesInstId = "";
-                        try { ctrl2.GetSessionInstanceIdentifier(out sesInstId); } catch { sesInstId = ""; }
-
-                        string procName;
-                        SystemSensors.TryQueryProcessPathFast(pid, out procName);
-                        if (string.IsNullOrWhiteSpace(procName))
-                        {
-                            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = ""; }
-                        }
-                        if (string.IsNullOrWhiteSpace(procName))
-                            procName = ExtractSessionFallbackName(ctrl2, pid);
-
-                        bool matchSession = (pid == targetApp.ProcessId) ||
-                            (!string.IsNullOrEmpty(targetApp.SessionInstanceId) && string.Equals(sesInstId, targetApp.SessionInstanceId, StringComparison.OrdinalIgnoreCase)) ||
-                            string.Equals((procName ?? "").Trim(), targetApp.ProcessKey, StringComparison.OrdinalIgnoreCase);
-
-                        if (matchSession)
-                        {
-                            try
-                            {
-                                Guid ctx = Guid.NewGuid();
-                                string volKey = dev.DeviceId + "|" + pid;
-                                if (devIsolated && targetApp.SharedBusAppCount > 1)
-                                {
-                                    // True per-session driver: attenuate via SetMasterVolume(0f) preserving previous volume
-                                    if (mute)
-                                    {
-                                        float curV = 1f;
-                                        if (simpleVol.GetMasterVolume(out curV) == 0 && curV > 0.02f)
-                                        {
-                                            lock (_micLock) { _savedSessionVolumes[volKey] = curV; }
-                                        }
-                                        if (simpleVol.SetMasterVolume(0.0f, ref ctx) == 0) anyApplied = true;
-                                    }
-                                    else
-                                    {
-                                        float restoreV = 1.0f;
-                                        lock (_micLock)
-                                        {
-                                            float sv;
-                                            if (_savedSessionVolumes.TryGetValue(volKey, out sv) && sv > 0.02f) restoreV = sv;
-                                        }
-                                        simpleVol.SetMute(false, ref ctx);
-                                        if (simpleVol.SetMasterVolume(restoreV, ref ctx) == 0) anyApplied = true;
-                                    }
-                                }
-                                else
-                                {
-                                    // Dedicated single-app endpoint: safe to mute this endpoint's session without touching other mics
-                                    if (!mute && dev.EndpointVol != null)
-                                    {
-                                        try { dev.EndpointVol.SetMute(false, ref ctx); } catch { }
-                                    }
-                                    if (simpleVol.SetMute(mute, ref ctx) == 0)
-                                        anyApplied = true;
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            RefreshMicrophoneState();
-            return anyApplied;
-        }
-
-        public void SetAllAppsMicrophoneMute(bool mute)
-        {
-            if (!mute)
-            {
-                lock (_micLock) { _desiredMutedMicApps.Clear(); }
-                EnsureHardwareMicUnmutedIfNeeded();
-            }
-
-            uint selfPid = (uint)Process.GetCurrentProcess().Id;
-            var devices = GetAllCaptureDevices();
-            for (int m = 0; m < devices.Count; m++)
-            {
-                CaptureDeviceHandle dev = devices[m];
-                Guid ctx = Guid.NewGuid();
-                if (dev.EndpointVol != null)
-                {
-                    try { dev.EndpointVol.SetMute(mute, ref ctx); } catch { }
-                }
-                try
-                {
-                    IAudioSessionEnumerator sesEnum;
-                    if (dev.SessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
-                    int count;
-                    if (sesEnum.GetCount(out count) != 0) continue;
-
-                    for (int i = 0; i < count; i++)
-                    {
-                        object raw;
-                        if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
-                        var ctrl2 = raw as IAudioSessionControl2;
-                        var simpleVol = raw as ISimpleAudioVolume;
-                        if (ctrl2 == null || simpleVol == null) continue;
-                        if (ctrl2.IsSystemSoundsSession() == 0) continue;
-
-                        int state;
-                        if (ctrl2.GetState(out state) != 0 || state == 2) continue;
-
-                        uint pid;
-                        ctrl2.GetProcessId(out pid);
-                        if (pid == 0 || pid == selfPid) continue;
-                        if (state == 0 && !IsProcessAliveOrProtected(pid)) continue;
-
-                        try
-                        {
-                            simpleVol.SetMute(mute, ref ctx);
-                            if (!mute)
-                            {
-                                float curV;
-                                if (simpleVol.GetMasterVolume(out curV) == 0 && curV <= 0.001f)
-                                    simpleVol.SetMasterVolume(1.0f, ref ctx);
-                            }
-                        }
-                        catch { }
-                    }
-                }
-                catch { }
-            }
-
-            RefreshMicrophoneState();
-        }
-
-        public void ToggleMicrophoneMute()
-        {
-            RefreshMicrophoneState();
-            if (ActiveMicAppCount <= 0) return;
-            bool muteAll = (MicSummaryState != MicCaptureSummaryState.AllMuted);
-            SetAllAppsMicrophoneMute(muteAll);
-        }
-
         private static readonly HashSet<string> VideoPlayerProcessStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64",
@@ -2279,12 +1476,9 @@ namespace DynamicIslandWin
         public void Dispose()
         {
             try { if (_endpoint != null && _renderSink != null) _endpoint.UnregisterControlChangeNotify(_renderSink); } catch { }
-            try { if (_micEndpoint != null && _micSink != null) _micEndpoint.UnregisterControlChangeNotify(_micSink); } catch { }
             _endpoint = null;
-            _micEndpoint = null;
             _meter = null;
             _sessionMgr = null;
-            _micSessionMgr = null;
         }
     }
 
@@ -8764,12 +7958,6 @@ namespace DynamicIslandWin
                 leftCur += 40f;
             }
 
-            if (_cfg.enable_mic_indicator)
-            {
-                using (var micBr = new SolidBrush(Color.FromArgb(48, 209, 88)))
-                    g.FillEllipse(micBr, leftCur, pillRc.Y + (pillRc.Height - 6f) / 2f, 6f, 6f);
-                leftCur += 12f;
-            }
 
             if ((_stageMode == StagePreviewMode.Compact || _stageMode == StagePreviewMode.Media) && _cfg.show_compact_cover && pillRc.Width > 170f)
             {
@@ -9053,9 +8241,9 @@ namespace DynamicIslandWin
                 () => _cfg.show_battery = !_cfg.show_battery, null);
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx + cW + 8f, cy, cW, cH),
-                "МИКРОФОН COREAUDIO", _cfg.enable_mic_indicator ? "LED + БЫСТРЫЙ МЬЮТ" : "ВЫКЛЮЧЕН",
-                _cfg.enable_mic_indicator, false, false,
-                () => _cfg.enable_mic_indicator = !_cfg.enable_mic_indicator, null);
+                "ХРАНИЛИЩЕ СКРИНШОТОВ", _cfg.enable_screenshot_vault ? "АВТОПЕРЕХВАТ БУФЕРА" : "ВЫКЛЮЧЕНО",
+                _cfg.enable_screenshot_vault, true, _inspectorSubMode == 3,
+                () => _cfg.enable_screenshot_vault = !_cfg.enable_screenshot_vault, () => _inspectorSubMode = 3);
 
             cy += cH + gapY;
             DrawModuleCartridgeSlot(g, new RectangleF(cx, cy, cW, cH),
@@ -9462,9 +8650,6 @@ namespace DynamicIslandWin
                 "РЕЖИМ «ПРИЗРАКА» (20% OPACITY • ПРОПУСК КЛИКОВ)", _cfg.enable_ghost_mode, v => _cfg.enable_ghost_mode = v);
             my += 33f;
 
-            DrawSegmentedToggle(g, new RectangleF(mx, my, mw, 28f),
-                "ИНДИКАТОР И 1-CLICK МЬЮТ МИКРОФОНА", _cfg.enable_mic_indicator, v => _cfg.enable_mic_indicator = v);
-            my += 33f;
 
             DrawSegmentedToggle(g, new RectangleF(mx, my, mw, 28f),
                 "ПРИОРИТЕТ ЯНДЕКС МУЗЫКИ / SPOTIFY", _cfg.prefer_music_players, v => _cfg.prefer_music_players = v);
@@ -9811,486 +8996,6 @@ namespace DynamicIslandWin
             base.OnFormClosing(e);
         }
     }
-    // =========================================================================
-    public sealed class MicCapturePopupForm : Form
-    {
-        private const int LogicalW = 336;
-        private readonly CoreAudioBridge _audio;
-        private readonly IslandConfigData _cfg;
-        private readonly Action _onChanged;
-        private readonly System.Windows.Forms.Timer _pollTimer;
-        private readonly Dictionary<string, Bitmap> _icoCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-
-        private List<MicCaptureAppItem> _apps = new List<MicCaptureAppItem>();
-        private float _dpiScale = 1.0f;
-        private int _logicalH = 150;
-        private float _scrollY = 0f;
-        private float _maxScrollY = 0f;
-        private PointF _mousePt = new PointF(-999f, -999f);
-
-        private sealed class PopupHit { public RectangleF Rect; public Action Click; }
-        private readonly List<PopupHit> _hits = new List<PopupHit>();
-
-        private readonly Font _fHead = new Font("Consolas", 10.8f, FontStyle.Bold, GraphicsUnit.Pixel);
-        private readonly Font _fApp = new Font("Segoe UI Semibold", 12.0f, FontStyle.Bold, GraphicsUnit.Pixel);
-        private readonly Font _fSub = new Font("Segoe UI", 10.4f, FontStyle.Regular, GraphicsUnit.Pixel);
-        private readonly Font _fBtn = new Font("Consolas", 10.6f, FontStyle.Bold, GraphicsUnit.Pixel);
-        private readonly StringFormat _sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-        private readonly StringFormat _sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
-
-        public MicCapturePopupForm(CoreAudioBridge audio, IslandConfigData cfg, Action onChanged)
-        {
-            _audio = audio;
-            _cfg = cfg;
-            _onChanged = onChanged;
-
-            Text = "Dynamic Island — Микрофон по приложениям";
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            TopMost = true;
-            DoubleBuffered = true;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-            BackColor = Color.FromArgb(12, 14, 20);
-
-            RefreshAppsList(true);
-
-            _pollTimer = new System.Windows.Forms.Timer { Interval = 450 };
-            _pollTimer.Tick += (s, e) =>
-            {
-                if (!IsDisposed && Visible)
-                {
-                    RefreshAppsList(true);
-                    Invalidate();
-                    if (_onChanged != null) _onChanged();
-                }
-            };
-            _pollTimer.Start();
-
-            Deactivate += (s, e) =>
-            {
-                if (!IsDisposed) { try { Close(); } catch { } }
-            };
-            KeyPreview = true;
-            KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.Escape) Close();
-            };
-        }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
-                return cp;
-            }
-        }
-
-        public void PositionBelowAnchor(Point anchorCenterScreen)
-        {
-            UpdateScaleAndHeight();
-            Rectangle wa = Screen.FromPoint(anchorCenterScreen).WorkingArea;
-            int x = Math.Max(wa.Left + 8, Math.Min(wa.Right - Width - 8, anchorCenterScreen.X - Width / 2));
-            int y = Math.Max(wa.Top + 6, Math.Min(wa.Bottom - Height - 8, anchorCenterScreen.Y));
-            Location = new Point(x, y);
-        }
-
-        private void RefreshAppsList(bool queryAudio)
-        {
-            _apps = _audio.GetActiveMicCaptureApps(queryAudio);
-            UpdateScaleAndHeight();
-        }
-
-        private bool HasAnySharedOsBus()
-        {
-            if (_apps == null) return false;
-            for (int i = 0; i < _apps.Count; i++)
-                if (_apps[i].IsSharedOsCaptureBus) return true;
-            return false;
-        }
-
-        private void UpdateScaleAndHeight()
-        {
-            float dpi = 96f;
-            try { if (IsHandleCreated) { uint wd = NativeWin32.GetDpiForWindow(Handle); if (wd >= 72 && wd <= 384) dpi = wd; } } catch { }
-            if (dpi == 96f) { try { using (Graphics g = CreateGraphics()) dpi = g.DpiX; } catch { } }
-            float uiFactor = _cfg != null ? (1.0f + ((_cfg.ui_scale_percent - 100f) / 100f) * 0.35f) : 1.0f;
-            _dpiScale = Math.Max(0.85f, Math.Min(1.75f, (dpi / 96f) * Math.Max(0.88f, Math.Min(1.25f, uiFactor))));
-
-            int rows = Math.Max(1, Math.Min(6, _apps.Count));
-            int contentH = (_apps.Count == 0) ? 58 : (_apps.Count * 44);
-            int viewH = (_apps.Count == 0) ? 58 : (rows * 44);
-            _maxScrollY = Math.Max(0f, contentH - viewH);
-            _scrollY = Math.Max(0f, Math.Min(_maxScrollY, _scrollY));
-            int sharedNoticeH = HasAnySharedOsBus() ? 40 : 0;
-            _logicalH = 82 + viewH + sharedNoticeH + 12;
-
-            int cw = (int)Math.Round(LogicalW * _dpiScale);
-            int ch = (int)Math.Round(_logicalH * _dpiScale);
-            if (ClientSize.Width != cw || ClientSize.Height != ch)
-            {
-                ClientSize = new Size(cw, ch);
-                int rad = Math.Max(10, (int)Math.Round(13f * _dpiScale));
-                Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, Width + 1, Height + 1, rad, rad));
-            }
-        }
-
-        private Bitmap GetCachedAppIcon(string exePath)
-        {
-            if (string.IsNullOrEmpty(exePath)) return null;
-            Bitmap cached;
-            if (_icoCache.TryGetValue(exePath, out cached)) return cached;
-            Bitmap bmp = null;
-            try
-            {
-                if (File.Exists(exePath))
-                {
-                    using (Icon ico = Icon.ExtractAssociatedIcon(exePath))
-                    {
-                        if (ico != null)
-                        {
-                            bmp = new Bitmap(24, 24, PixelFormat.Format32bppPArgb);
-                            using (Graphics g = Graphics.FromImage(bmp))
-                            {
-                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                g.DrawIcon(ico, new Rectangle(0, 0, 24, 24));
-                            }
-                        }
-                    }
-                }
-            }
-            catch { }
-            _icoCache[exePath] = bmp;
-            return bmp;
-        }
-
-        private static GraphicsPath RoundRect(RectangleF r, float rad)
-        {
-            float d = Math.Min(rad * 2f, Math.Min(r.Width, r.Height));
-            var p = new GraphicsPath();
-            if (d <= 1f) { p.AddRectangle(r); return p; }
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            g.ScaleTransform(_dpiScale, _dpiScale);
-            _hits.Clear();
-
-            Color acc1, acc2;
-            ColorThemeUtils.ResolveIslandThemeAccents(_cfg != null ? _cfg.theme_preset : "Dinasmic Neon", 255, out acc1, out acc2);
-
-            Color colBg = Color.FromArgb(12, 14, 21);
-            Color colHead = Color.FromArgb(17, 20, 29);
-            Color colCard = Color.FromArgb(22, 26, 37);
-            Color colCardHov = Color.FromArgb(30, 35, 49);
-            Color colBorder = Color.FromArgb(38, 255, 255, 255);
-            Color colWhite = Color.FromArgb(246, 247, 252);
-            Color colMuted = Color.FromArgb(156, 163, 182);
-
-            using (var bBg = new SolidBrush(colBg))
-                g.FillRectangle(bBg, 0, 0, LogicalW, _logicalH);
-
-            using (var bHead = new SolidBrush(colHead))
-            using (var pDiv = new Pen(colBorder, 1f))
-            {
-                g.FillRectangle(bHead, 0, 0, LogicalW, 34);
-                g.DrawLine(pDiv, 0, 34, LogicalW, 34);
-            }
-
-            MicCaptureSummaryState sum = _audio.MicSummaryState;
-            Color ledCol = sum == MicCaptureSummaryState.AllMuted ? Color.FromArgb(255, 69, 58)
-                         : (sum == MicCaptureSummaryState.PartiallyMuted ? Color.FromArgb(245, 158, 11)
-                         : (sum == MicCaptureSummaryState.ActiveUnmuted ? Color.FromArgb(48, 209, 88) : colMuted));
-
-            using (var ledBr = new SolidBrush(ledCol))
-            using (var tBr = new SolidBrush(colWhite))
-            using (var mBr = new SolidBrush(colMuted))
-            {
-                g.FillEllipse(ledBr, 12f, 13f, 8f, 8f);
-                g.DrawString("МИКРОФОН ПО ПРИЛОЖЕНИЯМ", _fHead, tBr, new RectangleF(25f, 0f, 205f, 34f), _sfL);
-                string cntTxt = string.Format("{0} АКТ • {1} МЬЮТ", _audio.ActiveMicAppCount, _audio.MutedMicAppCount);
-                g.DrawString(cntTxt, _fBtn, mBr, new RectangleF(LogicalW - 122f, 0f, 88f, 34f), _sfC);
-            }
-
-            var closeRc = new RectangleF(LogicalW - 30f, 6f, 22f, 22f);
-            bool closeHov = closeRc.Contains(_mousePt);
-            using (GraphicsPath cp = RoundRect(closeRc, 5f))
-            using (var cb = new SolidBrush(closeHov ? Color.FromArgb(56, 255, 69, 58) : colCard))
-            using (var tb = new SolidBrush(colWhite))
-            {
-                g.FillPath(cb, cp);
-                g.DrawString("✕", _fBtn, tb, closeRc, _sfC);
-            }
-            _hits.Add(new PopupHit { Rect = closeRc, Click = () => Close() });
-
-            // Top Dedicated "Mute All At Once" / "Unmute All" Button
-            var muteAllRc = new RectangleF(10f, 42f, LogicalW - 20f, 30f);
-            bool allMutedNow = (_apps.Count > 0 && sum == MicCaptureSummaryState.AllMuted);
-            bool maHov = muteAllRc.Contains(_mousePt);
-            Color maBg = _apps.Count == 0
-                ? colCard
-                : (allMutedNow
-                    ? (maHov ? Color.FromArgb(62, 48, 209, 88) : Color.FromArgb(42, 48, 209, 88))
-                    : (maHov ? Color.FromArgb(72, 255, 69, 58) : Color.FromArgb(48, 255, 69, 58)));
-            Color maBd = _apps.Count == 0
-                ? colBorder
-                : (allMutedNow ? Color.FromArgb(175, 48, 209, 88) : Color.FromArgb(185, 255, 69, 58));
-            string maText = _apps.Count == 0
-                ? "НЕТ АКТИВНЫХ СЕССИЙ ЗАХВАТА"
-                : (allMutedNow ? ("🎙 РАЗМУТИТЬ ВСЁ СРАЗУ (" + _apps.Count + ")") : ("🔇 ЗАМУТИТЬ ВСЁ СРАЗУ (" + _apps.Count + ")"));
-
-            using (GraphicsPath mp = RoundRect(muteAllRc, 7f))
-            using (var mb = new SolidBrush(maBg))
-            using (var mPen = new Pen(maBd, 1.1f))
-            using (var mt = new SolidBrush(_apps.Count == 0 ? colMuted : colWhite))
-            {
-                g.FillPath(mb, mp);
-                g.DrawPath(mPen, mp);
-                g.DrawString(maText, _fBtn, mt, muteAllRc, _sfC);
-            }
-            if (_apps.Count > 0)
-            {
-                bool targetMuteAll = !allMutedNow;
-                _hits.Add(new PopupHit
-                {
-                    Rect = muteAllRc,
-                    Click = () =>
-                    {
-                        _audio.SetAllAppsMicrophoneMute(targetMuteAll);
-                        RefreshAppsList(false);
-                        if (_onChanged != null) _onChanged();
-                        Invalidate();
-                    }
-                });
-            }
-
-            // Per-App List Viewport
-            bool showSharedNotice = HasAnySharedOsBus();
-            float listTop = 80f;
-            float listH = _logicalH - listTop - (showSharedNotice ? 48f : 10f);
-            var viewRc = new RectangleF(10f, listTop, LogicalW - 20f, listH);
-
-            if (_apps.Count == 0)
-            {
-                using (GraphicsPath ep = RoundRect(viewRc, 8f))
-                using (var eb = new SolidBrush(colCard))
-                using (var ePen = new Pen(colBorder, 1f))
-                using (var et = new SolidBrush(colMuted))
-                {
-                    g.FillPath(eb, ep);
-                    g.DrawPath(ePen, ep);
-                    g.DrawString("Сейчас ни одна программа или игра", _fSub, et, new RectangleF(viewRc.X, viewRc.Y + 11f, viewRc.Width, 16f), _sfC);
-                    g.DrawString("не использует ваш микрофон.", _fSub, et, new RectangleF(viewRc.X, viewRc.Y + 28f, viewRc.Width, 16f), _sfC);
-                }
-            }
-            else
-            {
-                Region prevClip = g.Clip;
-                g.SetClip(viewRc);
-                for (int i = 0; i < _apps.Count; i++)
-                {
-                    MicCaptureAppItem app = _apps[i];
-                    float ry = listTop + i * 44f - _scrollY;
-                    if (ry + 40f < listTop || ry > viewRc.Bottom) continue;
-
-                    bool canToggleSingle = app.SupportsMute && !app.IsSharedOsCaptureBus;
-                    var rowRc = new RectangleF(10f, ry, LogicalW - 20f, 40f);
-                    bool rHov = canToggleSingle && rowRc.Contains(_mousePt);
-                    using (GraphicsPath rp = RoundRect(rowRc, 8f))
-                    using (var rb = new SolidBrush(rHov ? colCardHov : colCard))
-                    using (var rPen = new Pen(app.IsMuted ? Color.FromArgb(95, 255, 69, 58) : colBorder, 1f))
-                    {
-                        g.FillPath(rb, rp);
-                        g.DrawPath(rPen, rp);
-                    }
-
-                    Bitmap ico = GetCachedAppIcon(app.ExecutablePath);
-                    var icoRc = new RectangleF(rowRc.X + 8f, rowRc.Y + 8f, 24f, 24f);
-                    if (ico != null)
-                    {
-                        g.DrawImage(ico, icoRc);
-                    }
-                    else
-                    {
-                        using (GraphicsPath ip = RoundRect(icoRc, 6f))
-                        using (var ib = new SolidBrush(Color.FromArgb(45, acc1.R, acc1.G, acc1.B)))
-                        using (var it = new SolidBrush(colWhite))
-                        {
-                            g.FillPath(ib, ip);
-                            string ini = app.DisplayName.Substring(0, Math.Min(2, app.DisplayName.Length)).ToUpperInvariant();
-                            g.DrawString(ini, _fBtn, it, icoRc, _sfC);
-                        }
-                    }
-
-                    var toggleRc = new RectangleF(rowRc.Right - 88f, rowRc.Y + 7f, 80f, 26f);
-                    float txtW = Math.Max(60f, toggleRc.Left - (icoRc.Right + 8f) - 6f);
-                    string subTxt;
-                    Color subCol;
-                    if (!app.SupportsMute)
-                    {
-                        subTxt = "Мьют сессии недоступен";
-                        subCol = colMuted;
-                    }
-                    else if (app.IsSharedOsCaptureBus)
-                    {
-                        subTxt = app.IsMuted
-                            ? "● Выкл весь микрофон (ОС)"
-                            : (app.IsCapturingNow ? "● Активен • общий поток ОС" : "○ Готов • общий поток ОС");
-                        subCol = app.IsMuted
-                            ? Color.FromArgb(255, 95, 86)
-                            : (app.IsCapturingNow ? Color.FromArgb(48, 209, 88) : colMuted);
-                    }
-                    else
-                    {
-                        subTxt = app.IsMuted
-                            ? (_apps.Count > 1 ? "● Замучен этот вход" : "● Микрофон отключён")
-                            : (app.IsCapturingNow ? "● Микрофон активен" : "○ Сессия готова");
-                        subCol = app.IsMuted
-                            ? Color.FromArgb(255, 95, 86)
-                            : (app.IsCapturingNow ? Color.FromArgb(48, 209, 88) : colMuted);
-                    }
-
-                    using (var nb = new SolidBrush(colWhite))
-                    using (var sb = new SolidBrush(subCol))
-                    {
-                        g.DrawString(app.DisplayName, _fApp, nb, new RectangleF(icoRc.Right + 8f, rowRc.Y + 4f, txtW, 17f), _sfL);
-                        g.DrawString(subTxt, _fSub, sb, new RectangleF(icoRc.Right + 8f, rowRc.Y + 20f, txtW, 15f), _sfL);
-                    }
-
-                    Color tBg, tBd, tFg;
-                    string tLbl;
-                    if (!app.SupportsMute)
-                    {
-                        tBg = Color.FromArgb(25, 255, 255, 255);
-                        tBd = colBorder;
-                        tFg = colMuted;
-                        tLbl = "LOCKED";
-                    }
-                    else if (app.IsSharedOsCaptureBus)
-                    {
-                        tBg = app.IsMuted ? Color.FromArgb(38, 255, 69, 58) : Color.FromArgb(32, 245, 158, 11);
-                        tBd = app.IsMuted ? Color.FromArgb(120, 255, 69, 58) : Color.FromArgb(115, 245, 158, 11);
-                        tFg = app.IsMuted ? Color.FromArgb(255, 130, 120) : Color.FromArgb(252, 211, 77);
-                        tLbl = app.IsMuted ? "🔇 ОБЩИЙ" : "ОБЩИЙ ОС";
-                    }
-                    else
-                    {
-                        tBg = app.IsMuted ? Color.FromArgb(55, 255, 69, 58) : Color.FromArgb(42, 48, 209, 88);
-                        tBd = app.IsMuted ? Color.FromArgb(185, 255, 69, 58) : Color.FromArgb(170, 48, 209, 88);
-                        tFg = colWhite;
-                        tLbl = app.IsMuted ? "🔇 МЬЮТ" : "🎙 ВКЛ";
-                    }
-
-                    using (GraphicsPath tp = RoundRect(toggleRc, 6f))
-                    using (var tb = new SolidBrush(tBg))
-                    using (var tPen = new Pen(tBd, 1f))
-                    using (var tt = new SolidBrush(tFg))
-                    {
-                        g.FillPath(tb, tp);
-                        g.DrawPath(tPen, tp);
-                        g.DrawString(tLbl, _fBtn, tt, toggleRc, _sfC);
-                    }
-
-                    if (canToggleSingle)
-                    {
-                        MicCaptureAppItem capturedApp = app;
-                        bool nextMute = !app.IsMuted;
-                        _hits.Add(new PopupHit
-                        {
-                            Rect = rowRc,
-                            Click = () =>
-                            {
-                                _audio.SetAppMicrophoneMute(capturedApp, nextMute);
-                                RefreshAppsList(false);
-                                if (_onChanged != null) _onChanged();
-                                Invalidate();
-                            }
-                        });
-                    }
-                }
-                g.Clip = prevClip;
-            }
-
-            if (showSharedNotice)
-            {
-                var noteRc = new RectangleF(10f, _logicalH - 42f, LogicalW - 20f, 34f);
-                using (GraphicsPath np = RoundRect(noteRc, 7f))
-                using (var nb = new SolidBrush(Color.FromArgb(24, 245, 158, 11)))
-                using (var nPen = new Pen(Color.FromArgb(72, 245, 158, 11), 1f))
-                using (var nt = new SolidBrush(Color.FromArgb(236, 205, 130)))
-                {
-                    g.FillPath(nb, np);
-                    g.DrawPath(nPen, np);
-                    g.DrawString("ОС Windows связывает поток одного микрофона для всех программ.", _fSub, nt, new RectangleF(noteRc.X + 6f, noteRc.Y + 3f, noteRc.Width - 12f, 14f), _sfC);
-                    g.DrawString("Раздельный мут: хоткеем в приложении или через вирт. кабель.", _fSub, nt, new RectangleF(noteRc.X + 6f, noteRc.Y + 17f, noteRc.Width - 12f, 14f), _sfC);
-                }
-            }
-
-            using (GraphicsPath fp = RoundRect(new RectangleF(0.5f, 0.5f, LogicalW - 1f, _logicalH - 1f), 12f))
-            using (var fPen = new Pen(Color.FromArgb(64, acc1.R, acc1.G, acc1.B), 1f))
-                g.DrawPath(fPen, fp);
-        }
-
-        private PointF ToLogical(Point p)
-        {
-            float s = Math.Max(0.5f, _dpiScale);
-            return new PointF(p.X / s, p.Y / s);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            _mousePt = ToLogical(e.Location);
-            Invalidate();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
-            PointF pt = ToLogical(e.Location);
-            for (int i = 0; i < _hits.Count; i++)
-            {
-                if (_hits[i].Rect.Contains(pt))
-                {
-                    _hits[i].Click();
-                    return;
-                }
-            }
-        }
-
-        protected override void OnMouseWheel(MouseEventArgs e)
-        {
-            base.OnMouseWheel(e);
-            if (_maxScrollY <= 0f || e.Delta == 0) return;
-            _scrollY = Math.Max(0f, Math.Min(_maxScrollY, _scrollY - Math.Sign(e.Delta) * 28f));
-            Invalidate();
-        }
-
-        protected override void OnFormClosed(FormClosedEventArgs e)
-        {
-            try { _pollTimer.Stop(); _pollTimer.Dispose(); } catch { }
-            foreach (var kv in _icoCache)
-            {
-                if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
-            }
-            _icoCache.Clear();
-            base.OnFormClosed(e);
-        }
-    }
-
     public sealed class IslandContextMenuItem
     {
         public string Text;
@@ -10534,14 +9239,13 @@ namespace DynamicIslandWin
         private long _centerHoverStartTick = 0;
         private float _fullscreenAutoHideFactor = 1.0f;
         private float _fullscreenLiftOffsetY = 0.0f;
-        private float _micPulsePhase = 0.0f;
         private float _downloadWavePhase = 0.0f;
         private readonly long _startupTick = Environment.TickCount;
         private long _lastAutoUpdateCheckTick = 0;
         private bool _initialUpdateCheckDone = false;
 
         private RectangleF _rcPageLeftArrow, _rcPageRightArrow;
-        private RectangleF _rcCompactMicBtn, _rcExpandedMicBtn, _rcExpandedVaultBtn, _rcExpandedWatchdogBtn;
+        private RectangleF _rcExpandedVaultBtn, _rcExpandedWatchdogBtn;
         private RectangleF _rcVaultDeleteSelectedBtn, _rcVaultClearAllBtn;
         private RectangleF _rcWatchdogToggleBtn, _rcWatchdogActionBtn, _rcWatchdogCancelCountdownBtn;
         private RectangleF _rcUpdateApplyBtn, _rcUpdateLaterBtn;
@@ -10602,7 +9306,6 @@ namespace DynamicIslandWin
         private Color _smoothCoverEq2 = Color.FromArgb(236, 72, 153);
         private Color _smoothCoverEq3 = Color.FromArgb(168, 85, 247);
         private float _layoutScale = 1.0f;
-        private MicCapturePopupForm _micPopup = null;
         private int _dockScrollOffset = 0;
         private RectangleF _rcDockRowArea = RectangleF.Empty;
 
@@ -11377,12 +10080,7 @@ namespace DynamicIslandWin
                 }
             }
 
-            // MODULE 2 & 5: Pulsing Microphone Glow & Download Watchdog Border Wave
-            if (_config.enable_mic_indicator && _audio.IsMicActive && _audio.MicSummaryState != MicCaptureSummaryState.AllMuted)
-            {
-                _micPulsePhase += (_audio.MicSummaryState == MicCaptureSummaryState.PartiallyMuted) ? 0.07f : 0.11f;
-                needsRedraw = true;
-            }
+            // MODULE 5: Download Watchdog Border Wave
             if (_watchdog.IsActiveDownloadDetected || _watchdog.IsWatchdogArmed || _watchdog.IsCountdownActive)
             {
                 float speedBoost = Math.Min(4.0f, Math.Max(0.4f, _watchdog.CurrentDownMBps * 0.25f));
@@ -11595,7 +10293,6 @@ namespace DynamicIslandWin
             bool activeVisuals = _isAnimating || _isHovered || _lctrlHeld || _isResizingWithLCtrl ||
                                  _mode != IslandMode.Idle || _bgEngine.IsAnimated ||
                                  (_currentMedia.IsPlaying && (_config.eq_style != "Выкл" || _config.exp_eq_style != "Выкл")) ||
-                                 (_config.enable_mic_indicator && _audio.IsMicActive && !_audio.IsMicMuted) ||
                                  _watchdog.IsActiveDownloadDetected || _watchdog.IsCountdownActive || _updater.IsDownloading;
 
             int desiredInterval = (activeVisuals || cursorNearTop) ? 14 : 220;
@@ -11774,12 +10471,6 @@ namespace DynamicIslandWin
 
                     // MODULE 1: Async Micro-Telemetry (CPU/GPU Temp & Ping every 2s)
                     _microTelemetry.SampleAsyncIfNeeded(cpuVal, _isFullscreenAppActive);
-
-                    // MODULE 2: CoreAudio Microphone Active Session & Mute detection
-                    if (_config.enable_mic_indicator)
-                    {
-                        _audio.RefreshMicrophoneState();
-                    }
 
                     // Universal Video Playback Auto-Hide detection (SMTC MediaPlaybackType.Video + Local Video Players + Fullscreen Browser Video)
                     bool videoPlayingNow = false;
@@ -12010,32 +10701,14 @@ namespace DynamicIslandWin
                         RenderLayeredFrame();
                         return;
                     }
-                    if (_config.enable_mic_indicator && _rcCompactMicBtn.Width > 0 && _rcCompactMicBtn.Contains(pt))
-                    {
-                        ToggleMicCapturePopup(new Point(Left + (int)(_rcCompactMicBtn.X + _rcCompactMicBtn.Width * 0.5f), Top + (int)pill.Bottom + 6));
-                        return;
-                    }
                     ExpandIsland();
                 }
                 else if (e.Button == MouseButtons.Right)
                 {
-                    if (_config.enable_mic_indicator && _rcCompactMicBtn.Width > 0 && _rcCompactMicBtn.Contains(pt))
-                    {
-                        _audio.ToggleMicrophoneMute();
-                        TriggerLiveActivity(_audio.MicSummaryState == MicCaptureSummaryState.AllMuted ? "🔇 Все приложения в мьюте" : "🎙 Все приложения размучены", 1600);
-                        RenderLayeredFrame();
-                        return;
-                    }
                     OpenSettingsDialog();
                 }
                 else if (e.Button == MouseButtons.Middle)
                 {
-                    if (_config.enable_mic_indicator && _rcCompactMicBtn.Width > 0 && _rcCompactMicBtn.Contains(pt))
-                    {
-                        _audio.ToggleMicrophoneMute();
-                        RenderLayeredFrame();
-                        return;
-                    }
                     MultiPlayerMediaController.ActivatePlayerWindowAsync(_currentMedia);
                 }
                 return;
@@ -12243,11 +10916,6 @@ namespace DynamicIslandWin
                     PromptAddAppViaExplorer();
                     return;
                 }
-                if (_rcExpandedMicBtn.Width > 0 && _rcExpandedMicBtn.Contains(pt))
-                {
-                    ToggleMicCapturePopup(new Point(Left + (int)(_rcExpandedMicBtn.X + _rcExpandedMicBtn.Width * 0.5f), Top + (int)pill.Bottom + 6));
-                    return;
-                }
                 if (_rcExpandedVaultBtn.Width > 0 && _rcExpandedVaultBtn.Contains(pt))
                 {
                     _expandedPage = 1;
@@ -12280,12 +10948,6 @@ namespace DynamicIslandWin
                             return;
                         }
                     }
-                    return;
-                }
-                if (_rcExpandedMicBtn.Width > 0 && _rcExpandedMicBtn.Contains(pt))
-                {
-                    _audio.ToggleMicrophoneMute();
-                    RenderLayeredFrame();
                     return;
                 }
                 if (_rcPlayerBadge.Contains(pt) || _rcSongClickZone.Contains(pt))
@@ -13097,40 +11759,6 @@ namespace DynamicIslandWin
             GetThemeAccentColors(a, out eq1, out eq2);
         }
 
-        private void ToggleMicCapturePopup(Point anchorScreenPt)
-        {
-            if (_micPopup != null && !_micPopup.IsDisposed)
-            {
-                try { _micPopup.Close(); } catch { }
-                _micPopup = null;
-                return;
-            }
-
-            Interlocked.Increment(ref _ownDialogOrMenuDepth);
-            _collapseTimer.Stop();
-            var pop = new MicCapturePopupForm(_audio, _config, () =>
-            {
-                _bgStateDirty = true;
-                RenderLayeredFrame();
-            });
-            _micPopup = pop;
-            pop.FormClosed += (s, e) =>
-            {
-                if (ReferenceEquals(_micPopup, pop)) _micPopup = null;
-                if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
-                    Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
-                if (!_isHovered && _mode == IslandMode.Expanded)
-                {
-                    _collapseTimer.Interval = Math.Max(180, _config.collapse_delay_ms);
-                    _collapseTimer.Start();
-                }
-                AssertIslandTopMostSafe(false, false);
-                RenderLayeredFrame();
-            };
-            pop.PositionBelowAnchor(anchorScreenPt);
-            pop.Show();
-        }
-
         private void GetExpandedEqualizerPalette(int alpha, out Color c1, out Color c2, out Color c3, out bool useThreeStops)
         {
             int a = Math.Max(0, Math.Min(255, alpha));
@@ -13175,22 +11803,6 @@ namespace DynamicIslandWin
             c3 = c2;
         }
 
-        private static void DrawVectorMicIcon3State(Graphics g, RectangleF rc, MicCaptureSummaryState state, Color color)
-        {
-            DrawVectorMicIcon(g, rc, state == MicCaptureSummaryState.AllMuted, color);
-            if (state == MicCaptureSummaryState.PartiallyMuted)
-            {
-                float bx = rc.Right - 5.2f;
-                float by = rc.Bottom - 5.2f;
-                using (var bg = new SolidBrush(Color.FromArgb(color.A, 14, 16, 22)))
-                using (var fg = new SolidBrush(Color.FromArgb(color.A, 255, 179, 25)))
-                {
-                    g.FillEllipse(bg, bx - 0.8f, by - 0.8f, 5.6f, 5.6f);
-                    g.FillEllipse(fg, bx, by, 4.0f, 4.0f);
-                }
-            }
-        }
-
         private RectangleF ApplyMicroInteraction(Graphics g, RectangleF rc, float cornerRadius, int alpha, Color accentCol, bool isCircle = false)
         {
             bool hovered = rc.Width > 0 && rc.Contains(_clientCursorPt);
@@ -13219,27 +11831,6 @@ namespace DynamicIslandWin
                 }
             }
             return adj;
-        }
-
-        private static void DrawVectorMicIcon(Graphics g, RectangleF rc, bool muted, Color color)
-        {
-            float cx = rc.X + rc.Width * 0.5f;
-            float cy = rc.Y + rc.Height * 0.5f;
-            using (var pen = new Pen(color, 1.35f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-            using (var br = new SolidBrush(color))
-            {
-                var headRc = new RectangleF(cx - 2.3f, cy - 5.4f, 4.6f, 6.8f);
-                using (GraphicsPath hp = CreateRoundedRectPath(headRc, 2.3f))
-                    g.FillPath(br, hp);
-                g.DrawArc(pen, cx - 4.4f, cy - 3.6f, 8.8f, 7.2f, 0, 180);
-                g.DrawLine(pen, cx, cy + 3.6f, cx, cy + 5.6f);
-                g.DrawLine(pen, cx - 2.4f, cy + 5.6f, cx + 2.4f, cy + 5.6f);
-                if (muted)
-                {
-                    using (var slashPen = new Pen(Color.FromArgb(color.A, 255, 69, 58), 1.65f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                        g.DrawLine(slashPen, cx - 5.2f, cy - 4.8f, cx + 5.2f, cy + 4.8f);
-                }
-            }
         }
 
         private static void DrawVectorCameraIcon(Graphics g, RectangleF rc, Color color)
@@ -13568,28 +12159,6 @@ namespace DynamicIslandWin
                             g.DrawPath(neonPen, capsulePath);
                     }
 
-                    // MODULE 2: 3-State Per-App Microphone Contour (Green = Active, Amber = Partial Mute, Red = All Muted)
-                    if (_config.enable_mic_indicator && _audio.MicSummaryState != MicCaptureSummaryState.Idle)
-                    {
-                        if (_audio.MicSummaryState == MicCaptureSummaryState.AllMuted)
-                        {
-                            using (var mutePen = new Pen(Color.FromArgb(225, 255, 69, 58), 1.65f))
-                                g.DrawPath(mutePen, capsulePath);
-                        }
-                        else if (_audio.MicSummaryState == MicCaptureSummaryState.PartiallyMuted)
-                        {
-                            int ambA = 135 + (int)(85 * (0.5f + 0.5f * (float)Math.Sin(_micPulsePhase)));
-                            using (var partPen = new Pen(Color.FromArgb(Math.Min(255, ambA), 245, 158, 11), 1.70f))
-                                g.DrawPath(partPen, capsulePath);
-                        }
-                        else
-                        {
-                            int pulseA = 110 + (int)(115 * (0.5f + 0.5f * (float)Math.Sin(_micPulsePhase)));
-                            using (var micPen = new Pen(Color.FromArgb(Math.Min(255, pulseA), 48, 209, 88), 1.75f))
-                                g.DrawPath(micPen, capsulePath);
-                        }
-                    }
-
                     // MODULE 5: Download Watchdog Animated Neon Wave Contour
                     if (_watchdog.IsActiveDownloadDetected || _watchdog.IsWatchdogArmed || _watchdog.IsCountdownActive)
                     {
@@ -13704,7 +12273,6 @@ namespace DynamicIslandWin
             GetThemeAccentColors(alpha, out acc1, out acc2);
             bool hasCustomBg = ShouldRenderCustomBackground();
 
-            _rcCompactMicBtn = RectangleF.Empty;
 
             // MODULE 5: Urgent 15s Download Watchdog Countdown in Compact Mode
             if (_watchdog.IsCountdownActive)
@@ -13743,27 +12311,7 @@ namespace DynamicIslandWin
                 DrawContrastText(g, leftText, _fontMonoCompact, leftCol, new RectangleF(leftX, pill.Top, clockW + 8f, pill.Height), _sfLeft);
             }
 
-            // MODULE 2: Compact 3-State Microphone Button (Left-click = Per-App Selector, Right-click = Mute All)
-            if (_config.enable_mic_indicator && _audio.MicSummaryState != MicCaptureSummaryState.Idle)
-            {
-                float micW = Math.Max(22f, 22f * Math.Min(1.20f, cs));
-                float micH = Math.Max(20f, Math.Min(pill.Height - 6f, 20f * Math.Min(1.20f, cs)));
-                float micX = leftX + clockW + 2f;
-                _rcCompactMicBtn = new RectangleF(micX, pill.Top + (pill.Height - micH) / 2f, micW, micH);
-                Color micCol = _audio.MicSummaryState == MicCaptureSummaryState.AllMuted
-                    ? Color.FromArgb(alpha, 255, 69, 58)
-                    : (_audio.MicSummaryState == MicCaptureSummaryState.PartiallyMuted
-                        ? Color.FromArgb(alpha, 245, 158, 11)
-                        : Color.FromArgb(alpha, 48, 209, 88));
-                using (GraphicsPath mp = CreateRoundedRectPath(_rcCompactMicBtn, 6f))
-                using (var mb = new SolidBrush(Color.FromArgb((int)(alpha * 0.24f), micCol.R, micCol.G, micCol.B)))
-                {
-                    g.FillPath(mb, mp);
-                }
-                DrawVectorMicIcon3State(g, _rcCompactMicBtn, _audio.MicSummaryState, micCol);
-                clockW += micW + 4f;
-            }
-            else if (_watchdog.IsActiveDownloadDetected && _watchdog.CurrentDownMBps >= 0.5f)
+            if (_watchdog.IsActiveDownloadDetected && _watchdog.CurrentDownMBps >= 0.5f)
             {
                 float dlX = leftX + clockW + 2f;
                 var dlRc = new RectangleF(dlX, pill.Top, 54f, pill.Height);
@@ -14718,35 +13266,8 @@ namespace DynamicIslandWin
 
                 float wdW = compactQuickPills ? Math.Max(42f, 44f * rs) : Math.Max(64f, 68f * Math.Min(1.20f, rs));
                 float vtW = compactQuickPills ? Math.Max(40f, 42f * rs) : Math.Max(58f, 62f * Math.Min(1.20f, rs));
-                float mcW = compactQuickPills ? Math.Max(42f, 44f * rs) : Math.Max(62f, 66f * Math.Min(1.20f, rs));
-
                 _rcExpandedWatchdogBtn = new RectangleF(rightX - wdW, qPillY, wdW, qPillH);
                 _rcExpandedVaultBtn = new RectangleF(_rcExpandedWatchdogBtn.Left - 5f - vtW, qPillY, vtW, qPillH);
-                _rcExpandedMicBtn = new RectangleF(_rcExpandedVaultBtn.Left - 5f - mcW, qPillY, mcW, qPillH);
-
-                // 1) Microphone Per-App Selector Pill (Always Visible & Protected, 3-State Synced!)
-                MicCaptureSummaryState micSt = _audio.MicSummaryState;
-                Color micC = micSt == MicCaptureSummaryState.AllMuted
-                    ? Color.FromArgb(alpha, 255, 69, 58)
-                    : (micSt == MicCaptureSummaryState.PartiallyMuted
-                        ? Color.FromArgb(alpha, 245, 158, 11)
-                        : (micSt == MicCaptureSummaryState.ActiveUnmuted
-                            ? Color.FromArgb(alpha, 48, 209, 88)
-                            : colMuted));
-                using (GraphicsPath mp = CreateRoundedRectPath(_rcExpandedMicBtn, 9f))
-                {
-                    g.FillPath(brBento, mp);
-                    g.DrawPath(penBento, mp);
-                }
-                ApplyMicroInteraction(g, _rcExpandedMicBtn, 9f, alpha, micC);
-                DrawVectorMicIcon3State(g, new RectangleF(_rcExpandedMicBtn.X + 4f, _rcExpandedMicBtn.Y + (qPillH - 20f) * 0.5f, 18f, 20f), micSt, micC);
-                string micPillTxt = compactQuickPills
-                    ? (_audio.ActiveMicAppCount > 0 ? (_audio.ActiveMicAppCount - _audio.MutedMicAppCount) + "/" + _audio.ActiveMicAppCount : "▾")
-                    : (micSt == MicCaptureSummaryState.AllMuted ? "Мьют"
-                        : (micSt == MicCaptureSummaryState.PartiallyMuted ? (_audio.MutedMicAppCount + "/" + _audio.ActiveMicAppCount)
-                        : (_audio.ActiveMicAppCount > 0 ? ("Микр·" + _audio.ActiveMicAppCount) : "Микр")));
-                DrawContrastText(g, micPillTxt, micSt == MicCaptureSummaryState.PartiallyMuted || compactQuickPills ? _fontMono : _fontSmall, micC,
-                    new RectangleF(_rcExpandedMicBtn.X + 21f, _rcExpandedMicBtn.Y, _rcExpandedMicBtn.Width - 22f, qPillH), _sfCenter);
 
                 // 2) Screenshot Vault Pill (Always Visible & Protected)
                 using (GraphicsPath vp = CreateRoundedRectPath(_rcExpandedVaultBtn, 9f))
@@ -14777,7 +13298,7 @@ namespace DynamicIslandWin
                 _dockRects.Clear();
                 float dockBtnSz = Math.Max(28f, Math.Min(36f, row3H));
                 float dockStep = dockBtnSz + 6f;
-                float dockAvailW = Math.Max(dockBtnSz + 4f, _rcExpandedMicBtn.Left - 8f - padX);
+                float dockAvailW = Math.Max(dockBtnSz + 4f, _rcExpandedVaultBtn.Left - 8f - padX);
                 int maxIcons = Math.Max(0, Math.Min(_config.pinned_apps.Count, (int)Math.Floor((dockAvailW - dockBtnSz) / dockStep)));
                 _dockVisibleCount = maxIcons;
                 int maxScrollOff = Math.Max(0, _config.pinned_apps.Count - maxIcons);
@@ -14848,7 +13369,7 @@ namespace DynamicIslandWin
                 }
                 _dockSettleAnimating = anyDockSettling;
 
-                _rcAddAppBtn = new RectangleF(Math.Min(_rcExpandedMicBtn.Left - dockBtnSz - 5f, dockX), curY, dockBtnSz, dockBtnSz);
+                _rcAddAppBtn = new RectangleF(Math.Min(_rcExpandedVaultBtn.Left - dockBtnSz - 5f, dockX), curY, dockBtnSz, dockBtnSz);
                 using (GraphicsPath ap = CreateRoundedRectPath(_rcAddAppBtn, 10f))
                 using (var addPen = new Pen(Color.FromArgb((int)(alpha * 0.45f), acc1.R, acc1.G, acc1.B), 1.1f))
                 using (var plusPen = new Pen(colWhite, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
