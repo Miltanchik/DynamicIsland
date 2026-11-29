@@ -12463,15 +12463,26 @@ namespace DynamicIslandWin
                         {
                             _audio.RefreshMusicVolume(activeSnap.AppId);
                         }
+                        if (unchecked(_optimisticPlayStateUntilTick - Environment.TickCount) > 0 && activeSnap != null && activeSnap.NativeSession != null)
+                        {
+                            activeSnap.IsPlaying = _optimisticPlayValue;
+                        }
+                        string prevMediaSig;
                         lock (_stateLock)
                         {
+                            prevMediaSig = _currentMedia != null ? (_currentMedia.AppId + "::" + _currentMedia.Title + "::" + _currentMedia.Artist + "::" + _currentMedia.IsPlaying) : "";
                             _allPlayers = players;
                             _currentMedia = activeSnap;
                             _currentPlayerIdx = activeIdx;
                         }
+                        string newMediaSig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist + "::" + activeSnap.IsPlaying;
+                        if (!string.Equals(prevMediaSig, newMediaSig, StringComparison.Ordinal))
+                        {
+                            _bgStateDirty = true;
+                        }
                         InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
 
-                        // Continuous 2-Way Favorite Sync (strictly per-track keyed: immediate reset on track change + 450ms DOM settle delay)
+                        // Event-driven 2-Way Favorite Sync (zero continuous UIA polling! Runs once on track settle with rapid-skip cancellation)
                         int nowSync = Environment.TickCount;
                         string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
                         bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
@@ -12489,28 +12500,34 @@ namespace DynamicIslandWin
                                 string expectedKey = activeTrackKey;
                                 ThreadPool.QueueUserWorkItem(__ =>
                                 {
-                                    Thread.Sleep(450);
+                                    Thread.Sleep(380);
                                     if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
                                     MediaSessionSnapshot latestSnap;
                                     lock (_stateLock) { latestSnap = _currentMedia; }
                                     if (latestSnap != null && string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
                                     {
-                                        PlayerFavoriteEngine.RequestSyncStateAsync(latestSnap, settleGen, ApplySyncedFavoriteResult, true);
+                                        PlayerFavoriteEngine.RequestSyncStateAsync(latestSnap, settleGen, res =>
+                                        {
+                                            ApplySyncedFavoriteResult(res);
+                                            // Single delayed retry at +1400ms ONLY if player DOM hadn't settled yet on the first pass
+                                            if (res != null && res.PlayerSupported && !res.SyncedFromPlayer &&
+                                                !_disposing && Volatile.Read(ref _likeActionGeneration) == settleGen)
+                                            {
+                                                ThreadPool.QueueUserWorkItem(___ =>
+                                                {
+                                                    Thread.Sleep(1400);
+                                                    if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
+                                                    MediaSessionSnapshot retrySnap;
+                                                    lock (_stateLock) { retrySnap = _currentMedia; }
+                                                    if (retrySnap != null && string.Equals(PlayerFavoriteEngine.BuildTrackKey(retrySnap), expectedKey, StringComparison.OrdinalIgnoreCase))
+                                                    {
+                                                        PlayerFavoriteEngine.RequestSyncStateAsync(retrySnap, settleGen, ApplySyncedFavoriteResult, false);
+                                                    }
+                                                });
+                                            }
+                                        }, true);
                                     }
                                 });
-                            }
-                        }
-                        else if (!string.IsNullOrEmpty(activeTrackKey))
-                        {
-                            bool knownInSession;
-                            lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
-                            bool needsInitialSync = !knownInSession && _initialLikeSyncAttempts < 8;
-                            int syncIntervalMs = (_mode == IslandMode.Expanded) ? 1800 : (needsInitialSync ? 2000 : 3400);
-                            if (!_isFullscreenAppActive && unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
-                            {
-                                _lastLikeSyncTick = nowSync;
-                                _initialLikeSyncAttempts++;
-                                PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false);
                             }
                         }
                     }
@@ -12562,8 +12579,7 @@ namespace DynamicIslandWin
                     bool videoPlayingNow = false;
                     if (_config.hide_on_video_playback && IsHandleCreated)
                     {
-                        Screen[] vScreens = Screen.AllScreens;
-                        Screen monScr = vScreens.Length > 0 ? vScreens[Math.Max(0, Math.Min(_config.monitor_index, vScreens.Length - 1))] : Screen.PrimaryScreen;
+                        Screen monScr = _cachedActiveScreen ?? Screen.PrimaryScreen;
                         videoPlayingNow = SystemSensors.IsUniversalVideoPlaying(Handle, monScr, _audio);
                     }
                     else
@@ -12620,7 +12636,7 @@ namespace DynamicIslandWin
                 }
                 catch { }
 
-                int waitMs = (_config.hide_on_video_playback && (_isVideoPlayingActive || _hiddenByVideo)) ? 600 : (_hiddenByFullscreen ? 3500 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 1500 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying && !_config.hide_on_video_playback) ? 1800 : 900)));
+                int waitMs = (_hiddenByFullscreen) ? 4000 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2200 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2600 : 1500));
                 _bgWakeEvent.WaitOne(waitMs);
             }
             if (cpuCounter != null) { try { cpuCounter.Dispose(); } catch { } }
