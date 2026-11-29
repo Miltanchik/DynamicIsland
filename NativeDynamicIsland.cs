@@ -10263,7 +10263,13 @@ namespace DynamicIslandWin
         private Color _smoothCoverEq3 = Color.FromArgb(168, 85, 247);
         private float _layoutScale = 1.0f;
         private int _dockScrollOffset = 0;
+        private float _dockStepPx = 40f;
         private RectangleF _rcDockRowArea = RectangleF.Empty;
+        private RectangleF _rcDockScrollPrevBtn = RectangleF.Empty;
+        private RectangleF _rcDockScrollNextBtn = RectangleF.Empty;
+        private string _hoveredDockTooltipText = "";
+        private RectangleF _hoveredDockTooltipAnchor = RectangleF.Empty;
+        private float _dockTooltipAlpha = 0f;
 
         private readonly object _stateLock = new object();
         private string _clockStr = DateTime.Now.ToString("HH:mm");
@@ -11290,6 +11296,26 @@ namespace DynamicIslandWin
                 }
             }
 
+            bool wantDockTip = _isHovered && _mode == IslandMode.Expanded && _expandedPage == 0 &&
+                               !_isAnimating && !_isMousePressed && !_isDraggingDockApp &&
+                               Volatile.Read(ref _ownDialogOrMenuDepth) == 0 &&
+                               !string.IsNullOrEmpty(_hoveredDockTooltipText);
+            float targetTipAlpha = wantDockTip ? 1.0f : 0.0f;
+            if (!wantDockTip)
+            {
+                if (_dockTooltipAlpha > 0.01f) { _dockTooltipAlpha = 0f; needsRedraw = true; }
+            }
+            else if (Math.Abs(_dockTooltipAlpha - targetTipAlpha) > 0.015f)
+            {
+                _dockTooltipAlpha += (targetTipAlpha - _dockTooltipAlpha) * 0.34f;
+                needsRedraw = true;
+            }
+            else if (_dockTooltipAlpha != targetTipAlpha)
+            {
+                _dockTooltipAlpha = targetTipAlpha;
+                needsRedraw = true;
+            }
+
             if (_dockSettleAnimating)
                 needsRedraw = true;
 
@@ -11646,10 +11672,12 @@ namespace DynamicIslandWin
             }
 
             PointF pt = new PointF(e.X, e.Y);
-            if (_mode == IslandMode.Expanded && _expandedPage == 0 && _rcDockRowArea.Width > 0 && _rcDockRowArea.Contains(pt) && _config.pinned_apps.Count > _dockVisibleCount)
+            if (_mode == IslandMode.Expanded && _expandedPage == 0 && _rcDockRowArea.Width > 0 && _rcDockRowArea.Contains(pt) && _config.pinned_apps.Count > _dockVisibleCount && _dockVisibleCount > 0)
             {
-                int maxOff = Math.Max(0, _config.pinned_apps.Count - Math.Max(1, _dockVisibleCount));
-                _dockScrollOffset = Math.Max(0, Math.Min(maxOff, _dockScrollOffset + (e.Delta > 0 ? -1 : 1)));
+                int n = _config.pinned_apps.Count;
+                int step = (e.Delta > 0) ? -1 : 1;
+                _dockScrollOffset = ((_dockScrollOffset + step) % n + n) % n;
+                _dockVisualX.Clear();
                 RenderLayeredFrame();
                 return;
             }
@@ -11900,6 +11928,25 @@ namespace DynamicIslandWin
                 if (_rcPomoBtn.Contains(pt)) { TogglePomodoro(); return; }
                 if (_rcSettingsBtn.Contains(pt)) { OpenSettingsDialog(); return; }
 
+                if (_rcDockScrollPrevBtn.Width > 0 && _rcDockScrollPrevBtn.Contains(pt) && _config.pinned_apps.Count > 0)
+                {
+                    int n = _config.pinned_apps.Count;
+                    _dockScrollOffset = ((_dockScrollOffset - 1) % n + n) % n;
+                    _dockVisualX.Clear();
+                    _dockTooltipAlpha = 0f;
+                    RenderLayeredFrame();
+                    return;
+                }
+                if (_rcDockScrollNextBtn.Width > 0 && _rcDockScrollNextBtn.Contains(pt) && _config.pinned_apps.Count > 0)
+                {
+                    int n = _config.pinned_apps.Count;
+                    _dockScrollOffset = ((_dockScrollOffset + 1) % n + n) % n;
+                    _dockVisualX.Clear();
+                    _dockTooltipAlpha = 0f;
+                    RenderLayeredFrame();
+                    return;
+                }
+
                 for (int di = 0; di < _dockRects.Count; di++)
                 {
                     if (_dockRects[di].Key.Contains(pt))
@@ -11910,6 +11957,8 @@ namespace DynamicIslandWin
                         _dockGrabOffsetX = pt.X - _dockRects[di].Key.X;
                         _dockDragCurrentX = _dockRects[di].Key.X;
                         _isDraggingDockApp = false;
+                        _dockTooltipAlpha = 0f;
+                        _hoveredDockTooltipText = "";
                         _collapseTimer.Stop();
                         RenderLayeredFrame();
                         return;
@@ -12032,16 +12081,23 @@ namespace DynamicIslandWin
                 if (_isDraggingDockApp)
                 {
                     _dockDragCurrentX = e.X - _dockGrabOffsetX;
-                    int visCount = Math.Min(_dockVisibleCount, _config.pinned_apps.Count);
-                    if (visCount > 1 && _pressedDockIndex >= 0 && _pressedDockIndex < visCount)
+                    int totalApps = _config.pinned_apps.Count;
+                    int visCount = Math.Min(_dockVisibleCount, totalApps);
+                    float stepPx = Math.Max(28f, _dockStepPx);
+                    if (visCount > 1 && _pressedDockIndex >= 0 && _pressedDockIndex < visCount && totalApps > 1)
                     {
-                        int targetSlot = Math.Max(0, Math.Min(visCount - 1, (int)Math.Round((_dockDragCurrentX - _dockRowStartX) / 40f)));
+                        int targetSlot = Math.Max(0, Math.Min(visCount - 1, (int)Math.Round((_dockDragCurrentX - _dockRowStartX) / stepPx)));
                         if (targetSlot != _pressedDockIndex)
                         {
-                            PinnedAppItem moving = _config.pinned_apps[_pressedDockIndex];
-                            _config.pinned_apps.RemoveAt(_pressedDockIndex);
-                            _config.pinned_apps.Insert(targetSlot, moving);
-                            _pressedDockIndex = targetSlot;
+                            int srcListIdx = ((_dockScrollOffset + _pressedDockIndex) % totalApps + totalApps) % totalApps;
+                            int dstListIdx = ((_dockScrollOffset + targetSlot) % totalApps + totalApps) % totalApps;
+                            if (srcListIdx != dstListIdx)
+                            {
+                                PinnedAppItem tmpItem = _config.pinned_apps[srcListIdx];
+                                _config.pinned_apps[srcListIdx] = _config.pinned_apps[dstListIdx];
+                                _config.pinned_apps[dstListIdx] = tmpItem;
+                                _pressedDockIndex = targetSlot;
+                            }
                         }
                     }
                     WakeRenderLoop();
@@ -12651,31 +12707,32 @@ namespace DynamicIslandWin
             var menu = new IslandContextMenuForm();
             menu.AddItem("Запустить " + item.name, () => LaunchPinnedApp(item));
             int idx = _config.pinned_apps.FindIndex(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
-            if (idx > 0)
+            if (_config.pinned_apps.Count > 1 && idx >= 0)
             {
                 menu.AddItem("← Переместить левее", () =>
                 {
                     int cur = _config.pinned_apps.FindIndex(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
-                    if (cur > 0)
+                    int n = _config.pinned_apps.Count;
+                    if (cur >= 0 && n > 1)
                     {
+                        int dst = (cur - 1 + n) % n;
                         var mv = _config.pinned_apps[cur];
-                        _config.pinned_apps.RemoveAt(cur);
-                        _config.pinned_apps.Insert(cur - 1, mv);
+                        _config.pinned_apps[cur] = _config.pinned_apps[dst];
+                        _config.pinned_apps[dst] = mv;
                         ConfigManager.Save(_config);
                         RenderLayeredFrame();
                     }
                 });
-            }
-            if (idx >= 0 && idx < _config.pinned_apps.Count - 1)
-            {
                 menu.AddItem("→ Переместить правее", () =>
                 {
                     int cur = _config.pinned_apps.FindIndex(x => string.Equals(x.target_path, item.target_path, StringComparison.OrdinalIgnoreCase));
-                    if (cur >= 0 && cur < _config.pinned_apps.Count - 1)
+                    int n = _config.pinned_apps.Count;
+                    if (cur >= 0 && n > 1)
                     {
+                        int dst = (cur + 1) % n;
                         var mv = _config.pinned_apps[cur];
-                        _config.pinned_apps.RemoveAt(cur);
-                        _config.pinned_apps.Insert(cur + 1, mv);
+                        _config.pinned_apps[cur] = _config.pinned_apps[dst];
+                        _config.pinned_apps[dst] = mv;
                         ConfigManager.Save(_config);
                         RenderLayeredFrame();
                     }
@@ -13259,7 +13316,14 @@ namespace DynamicIslandWin
 
                 float expandedAlpha = Math.Max(0f, Math.Min(1f, (_curProg - 0.32f) / 0.68f));
                 if (expandedAlpha > 0.02f)
+                {
                     PaintExpandedDashboard(g, pill, (int)(expandedAlpha * 255));
+                    if (_expandedPage == 0 && _dockTooltipAlpha > 0.03f && !string.IsNullOrEmpty(_hoveredDockTooltipText))
+                    {
+                        try { g.ResetClip(); } catch { }
+                        PaintDockHoverTooltip(g, (int)Math.Round(expandedAlpha * _dockTooltipAlpha * 255f));
+                    }
+                }
 
                 if (_lctrlHeld && _config.enable_lctrl_resize)
                     PaintLCtrlResizeOverlay(g, pill, radius);
@@ -13291,6 +13355,57 @@ namespace DynamicIslandWin
             {
                 if (screenDc != IntPtr.Zero) NativeWin32.ReleaseDC(IntPtr.Zero, screenDc);
             }
+        }
+
+        private void PaintDockHoverTooltip(Graphics g, int alpha)
+        {
+            if (alpha < 8 || string.IsNullOrEmpty(_hoveredDockTooltipText) || _hoveredDockTooltipAnchor.Width <= 0f)
+                return;
+
+            string text = _hoveredDockTooltipText.Trim();
+            if (text.Length > 42) text = text.Substring(0, 41) + "…";
+
+            Font tipFont = _fontSmall ?? SystemFonts.MenuFont;
+            SizeF measured = g.MeasureString(text, tipFont, 320);
+            float padH = 10f;
+            float tipW = Math.Max(42f, (float)Math.Ceiling(measured.Width) + padH * 2f);
+            float tipH = Math.Max(22f, (float)Math.Ceiling(measured.Height) + 7f);
+
+            float anchorCx = _hoveredDockTooltipAnchor.X + _hoveredDockTooltipAnchor.Width * 0.5f;
+            float tipX = Math.Max(10f, Math.Min(CanvasW - tipW - 10f, anchorCx - tipW * 0.5f));
+            bool placeAbove = (_hoveredDockTooltipAnchor.Top - tipH - 7f) >= 4f;
+            float tipY = placeAbove
+                ? (_hoveredDockTooltipAnchor.Top - tipH - 6.5f)
+                : (_hoveredDockTooltipAnchor.Bottom + 6.5f);
+
+            var tipRc = new RectangleF(tipX, tipY, tipW, tipH);
+            Color acc1, acc2;
+            GetThemeAccentColors(alpha, out acc1, out acc2);
+
+            // Soft floating drop shadow (rendered on transparent per-pixel DIB outside pill clip!)
+            var shRc = new RectangleF(tipRc.X + 1.0f, tipRc.Y + 2.4f, tipRc.Width, tipRc.Height);
+            using (GraphicsPath sp = CreateRoundedRectPath(shRc, 7.5f))
+            using (var sb = new SolidBrush(Color.FromArgb((int)(alpha * 0.52f), 2, 4, 12)))
+                g.FillPath(sb, sp);
+
+            int bgA = Math.Min(246, (int)(alpha * 0.96f));
+            using (GraphicsPath tp = CreateRoundedRectPath(tipRc, 7.5f))
+            using (var bgBr = new SolidBrush(Color.FromArgb(bgA, 14, 17, 26)))
+            using (var bdPen = new Pen(Color.FromArgb((int)(alpha * 0.62f), acc1.R, acc1.G, acc1.B), 1.0f))
+            {
+                g.FillPath(bgBr, tp);
+                g.DrawPath(bdPen, tp);
+            }
+
+            // Crisp pointer caret pointing at the hovered dock shortcut
+            float caretX = Math.Max(tipRc.Left + 10f, Math.Min(tipRc.Right - 10f, anchorCx));
+            PointF[] caretPts = placeAbove
+                ? new PointF[] { new PointF(caretX - 4.2f, tipRc.Bottom - 0.5f), new PointF(caretX + 4.2f, tipRc.Bottom - 0.5f), new PointF(caretX, tipRc.Bottom + 4.2f) }
+                : new PointF[] { new PointF(caretX - 4.2f, tipRc.Top + 0.5f), new PointF(caretX + 4.2f, tipRc.Top + 0.5f), new PointF(caretX, tipRc.Top - 4.2f) };
+            using (var cb = new SolidBrush(Color.FromArgb(bgA, 14, 17, 26)))
+                g.FillPolygon(cb, caretPts);
+
+            DrawContrastText(g, text, tipFont, Color.FromArgb(alpha, 245, 247, 252), tipRc, _sfCenter);
         }
 
         private void PaintLCtrlResizeOverlay(Graphics g, RectangleF pill, float radius)
@@ -14365,29 +14480,55 @@ namespace DynamicIslandWin
                 DrawContrastText(g, wdTxt, _watchdog.IsCountdownActive ? _fontMono : _fontSmall, wdC,
                     new RectangleF(_rcExpandedWatchdogBtn.X + 21f, _rcExpandedWatchdogBtn.Y, _rcExpandedWatchdogBtn.Width - 22f, qPillH), _sfCenter);
 
-                // 4) Left Side Flexible App Dock + Protected [ + ] Button
+                // 4) Left Side Unlimited App Dock (Cyclic Scroll + Hover Tooltips) + Protected [ + ] Button
                 _dockRects.Clear();
+                _rcDockScrollPrevBtn = RectangleF.Empty;
+                _rcDockScrollNextBtn = RectangleF.Empty;
+                string foundHoverTip = "";
+                RectangleF foundHoverRect = RectangleF.Empty;
+
+                int totalApps = _config.pinned_apps.Count;
                 float dockBtnSz = Math.Max(28f, Math.Min(36f, row3H));
                 float dockStep = dockBtnSz + 6f;
+                _dockStepPx = dockStep;
                 float dockAvailW = Math.Max(dockBtnSz + 4f, _rcExpandedVaultBtn.Left - 8f - padX);
-                int maxIcons = Math.Max(0, Math.Min(_config.pinned_apps.Count, (int)Math.Floor((dockAvailW - dockBtnSz) / dockStep)));
-                _dockVisibleCount = maxIcons;
-                int maxScrollOff = Math.Max(0, _config.pinned_apps.Count - maxIcons);
-                if (_dockScrollOffset > maxScrollOff) _dockScrollOffset = maxScrollOff;
-                if (_isDraggingDockApp) _dockScrollOffset = 0;
 
-                float dockX = padX;
-                _dockRowStartX = padX;
-                _rcDockRowArea = new RectangleF(padX, curY, dockAvailW, row3H);
+                int rawMaxIcons = Math.Max(0, (int)Math.Floor((dockAvailW - dockBtnSz) / dockStep));
+                bool hasCyclicOverflow = totalApps > rawMaxIcons && rawMaxIcons > 0;
+                float chevW = hasCyclicOverflow ? 14f : 0f;
+                float iconsAvailW = hasCyclicOverflow ? Math.Max(dockBtnSz, dockAvailW - dockBtnSz - chevW * 2f - 6f) : (dockAvailW - dockBtnSz);
+                int maxIcons = totalApps == 0 ? 0 : (hasCyclicOverflow ? Math.Max(1, (int)Math.Floor((iconsAvailW + 6f) / dockStep)) : Math.Min(totalApps, rawMaxIcons));
+                if (maxIcons > totalApps) maxIcons = totalApps;
+                hasCyclicOverflow = totalApps > maxIcons && maxIcons > 0;
+                if (!hasCyclicOverflow) chevW = 0f;
+
+                _dockVisibleCount = maxIcons;
+                if (totalApps <= 0) _dockScrollOffset = 0;
+                else _dockScrollOffset = ((_dockScrollOffset % totalApps) + totalApps) % totalApps;
+
+                float curDockLeft = padX;
+                if (hasCyclicOverflow)
+                {
+                    _rcDockScrollPrevBtn = new RectangleF(curDockLeft, curY + (dockBtnSz - 24f) * 0.5f, chevW, 24f);
+                    bool hovPrev = _isHovered && _rcDockScrollPrevBtn.Contains(_clientCursorPt);
+                    using (GraphicsPath lp = CreateRoundedRectPath(_rcDockScrollPrevBtn, 6f))
+                    using (var lb = new SolidBrush(Color.FromArgb((int)(alpha * (hovPrev ? 0.34f : 0.16f)), hovPrev ? acc1.R : (byte)255, hovPrev ? acc1.G : (byte)255, hovPrev ? acc1.B : (byte)255)))
+                        g.FillPath(lb, lp);
+                    DrawContrastText(g, "‹", _fontTitle, hovPrev ? colWhite : colMuted, _rcDockScrollPrevBtn, _sfCenter);
+                    curDockLeft = _rcDockScrollPrevBtn.Right + 3f;
+                }
+
+                float dockX = curDockLeft;
+                _dockRowStartX = curDockLeft;
+                _rcDockRowArea = new RectangleF(padX, curY - 2f, dockAvailW, row3H + 4f);
                 bool anyDockSettling = false;
                 PinnedAppItem draggedDockObj = null;
 
                 for (int visI = 0; visI < maxIcons; visI++)
                 {
-                    int appIdx = visI + _dockScrollOffset;
-                    if (appIdx < 0 || appIdx >= _config.pinned_apps.Count) break;
+                    int appIdx = (_dockScrollOffset + visI) % totalApps;
                     PinnedAppItem item = _config.pinned_apps[appIdx];
-                    float slotX = padX + visI * dockStep;
+                    float slotX = curDockLeft + visI * dockStep;
                     var slotHitRc = new RectangleF(slotX, curY, dockBtnSz, dockBtnSz);
                     _dockRects.Add(new KeyValuePair<RectangleF, PinnedAppItem>(slotHitRc, item));
 
@@ -14428,7 +14569,14 @@ namespace DynamicIslandWin
                     }
 
                     if (!_isDraggingDockApp)
+                    {
                         ApplyMicroInteraction(g, btnRc, 10f, alpha, acc1);
+                        if (_isHovered && !_isMousePressed && slotHitRc.Contains(_clientCursorPt) && !string.IsNullOrWhiteSpace(item.name))
+                        {
+                            foundHoverTip = item.name;
+                            foundHoverRect = btnRc;
+                        }
+                    }
                     Bitmap icoBmp = GetAppIconBitmap(item.target_path);
                     float icoPad = Math.Max(4f, (dockBtnSz - 22f) * 0.5f);
                     if (icoBmp != null)
@@ -14439,6 +14587,27 @@ namespace DynamicIslandWin
                     dockX += dockStep;
                 }
                 _dockSettleAnimating = anyDockSettling;
+
+                if (hasCyclicOverflow)
+                {
+                    _rcDockScrollNextBtn = new RectangleF(dockX - 2f, curY + (dockBtnSz - 24f) * 0.5f, chevW, 24f);
+                    bool hovNext = _isHovered && _rcDockScrollNextBtn.Contains(_clientCursorPt);
+                    using (GraphicsPath np = CreateRoundedRectPath(_rcDockScrollNextBtn, 6f))
+                    using (var nb = new SolidBrush(Color.FromArgb((int)(alpha * (hovNext ? 0.34f : 0.16f)), hovNext ? acc1.R : (byte)255, hovNext ? acc1.G : (byte)255, hovNext ? acc1.B : (byte)255)))
+                        g.FillPath(nb, np);
+                    DrawContrastText(g, "›", _fontTitle, hovNext ? colWhite : colMuted, _rcDockScrollNextBtn, _sfCenter);
+                    dockX = _rcDockScrollNextBtn.Right + 4f;
+                }
+
+                if (!string.Equals(_hoveredDockTooltipText, foundHoverTip, StringComparison.Ordinal))
+                {
+                    _hoveredDockTooltipText = foundHoverTip;
+                    if (string.IsNullOrEmpty(foundHoverTip)) _dockTooltipAlpha = 0f;
+                    else _dockTooltipAlpha = Math.Max(0.25f, _dockTooltipAlpha);
+                    WakeRenderLoop();
+                }
+                if (!string.IsNullOrEmpty(foundHoverTip))
+                    _hoveredDockTooltipAnchor = foundHoverRect;
 
                 _rcAddAppBtn = new RectangleF(Math.Min(_rcExpandedVaultBtn.Left - dockBtnSz - 5f, dockX), curY, dockBtnSz, dockBtnSz);
                 using (GraphicsPath ap = CreateRoundedRectPath(_rcAddAppBtn, 10f))
@@ -14452,18 +14621,19 @@ namespace DynamicIslandWin
                     g.DrawLine(plusPen, pcx - 5.2f, pcy, pcx + 5.2f, pcy);
                     g.DrawLine(plusPen, pcx, pcy - 5.2f, pcx, pcy + 5.2f);
                 }
+                ApplyMicroInteraction(g, _rcAddAppBtn, 10f, alpha, acc1);
 
-                if (_config.pinned_apps.Count > maxIcons && maxIcons > 0)
+                if (hasCyclicOverflow)
                 {
-                    string pageHint = string.Format("{0}/{1}", _dockScrollOffset + maxIcons, _config.pinned_apps.Count);
+                    string pageHint = string.Format("↻{0}", totalApps);
                     var hintRc = new RectangleF(_rcAddAppBtn.X, _rcAddAppBtn.Bottom - 10f, dockBtnSz, 10f);
                     DrawContrastText(g, pageHint, _fontSmall, acc1, hintRc, _sfCenter);
                 }
 
                 if (_isDraggingDockApp && draggedDockObj != null)
                 {
-                    float minDragX = padX - 4f;
-                    float maxDragX = padX + Math.Max(0, maxIcons - 1) * dockStep + 4f;
+                    float minDragX = curDockLeft - 4f;
+                    float maxDragX = curDockLeft + Math.Max(0, maxIcons - 1) * dockStep + 4f;
                     float floatX = Math.Max(minDragX, Math.Min(maxDragX, _dockDragCurrentX));
                     var dragRc = new RectangleF(floatX - 1f, curY - 3.5f, dockBtnSz + 2f, dockBtnSz + 2f);
                     var dragShadowRc = new RectangleF(dragRc.X + 1.5f, dragRc.Y + 3f, dragRc.Width, dragRc.Height);
