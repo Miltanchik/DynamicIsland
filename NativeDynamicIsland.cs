@@ -7948,7 +7948,7 @@ namespace DynamicIslandWin
 
         private void DoOpenReleases()
         {
-            try { Process.Start(new ProcessStartInfo(_um.ReleasePageUrl) { UseShellExecute = true }); } catch { }
+            try { using (Process.Start(new ProcessStartInfo(_um.ReleasePageUrl) { UseShellExecute = true })) { } } catch { }
         }
 
         private void ApplyUpdateDialogScale()
@@ -7969,7 +7969,7 @@ namespace DynamicIslandWin
             {
                 ClientSize = new Size(cw, ch);
                 int r = Math.Max(12, (int)Math.Round(16f * _dpiScale));
-                Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, Width + 1, Height + 1, r, r));
+                NativeWin32.SetRoundedRegionSafe(this, Width + 1, Height + 1, r);
             }
         }
 
@@ -8063,11 +8063,13 @@ namespace DynamicIslandWin
                 _maxScroll = Math.Max(0f, sz.Height - view.Height + 6f);
                 _scroll = Math.Max(0f, Math.Min(_maxScroll, _scroll));
 
-                Region prev = g.Clip;
-                g.SetClip(view);
-                using (var nb = new SolidBrush(Color.FromArgb(226, 228, 236)))
-                    g.DrawString(notes, _fBody, nb, new RectangleF(view.X, view.Y - _scroll, view.Width, sz.Height + 4f));
-                g.Clip = prev;
+                using (Region prev = g.Clip)
+                {
+                    g.SetClip(view);
+                    using (var nb = new SolidBrush(Color.FromArgb(226, 228, 236)))
+                        g.DrawString(notes, _fBody, nb, new RectangleF(view.X, view.Y - _scroll, view.Width, sz.Height + 4f));
+                    g.Clip = prev;
+                }
 
                 if (_maxScroll > 1f)
                 {
@@ -8103,9 +8105,10 @@ namespace DynamicIslandWin
             {
                 using (var tb = new SolidBrush(ColText))
                 using (var mb = new SolidBrush(ColMuted))
+                using (var ab = new SolidBrush(ColAccent))
                 {
                     g.DrawString(st == UpdateCheckState.Installing ? "УСТАНОВКА ОБНОВЛЕНИЯ" : "ЗАГРУЗКА ОБНОВЛЕНИЯ", _fMono, tb, new RectangleF(body.X, body.Y + 60, body.Width, 24), _sfC);
-                    g.DrawString("v" + UpdateManager.CurrentVersionStr + "  →  v" + _um.LatestVersionStr, _fHuge, new SolidBrush(ColAccent), new RectangleF(body.X, body.Y + 90, body.Width, 40), _sfC);
+                    g.DrawString("v" + UpdateManager.CurrentVersionStr + "  →  v" + _um.LatestVersionStr, _fHuge, ab, new RectangleF(body.X, body.Y + 90, body.Width, 40), _sfC);
                     g.DrawString(_um.StatusText, _fTiny, mb, new RectangleF(body.X, body.Y + 138, body.Width, 18), _sfC);
                 }
                 var track = new RectangleF(body.X + 20, body.Y + 168, body.Width - 40, 10);
@@ -8136,8 +8139,8 @@ namespace DynamicIslandWin
             using (var hb = new SolidBrush(headCol))
                 g.DrawString(head, _fHead, hb, new RectangleF(body.X, body.Y + 58, body.Width, 34), _sfC);
             using (var sb = new SolidBrush(ColMuted))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
             {
-                var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near };
                 g.DrawString(sub, _fBody, sb, new RectangleF(body.X + 24, body.Y + 104, body.Width - 48, 90), sf);
             }
             if (st == UpdateCheckState.Checking)
@@ -8147,10 +8150,12 @@ namespace DynamicIslandWin
                 float ph = (Environment.TickCount % 1100) / 1100f;
                 float w = track.Width * 0.30f;
                 float x = track.X + (track.Width + w) * ph - w;
-                Region prev = g.Clip;
-                g.SetClip(track);
-                using (var ab = new SolidBrush(ColAccent)) g.FillRectangle(ab, x, track.Y, w, track.Height);
-                g.Clip = prev;
+                using (Region prev = g.Clip)
+                {
+                    g.SetClip(track);
+                    using (var ab = new SolidBrush(ColAccent)) g.FillRectangle(ab, x, track.Y, w, track.Height);
+                    g.Clip = prev;
+                }
                 return;
             }
 
@@ -8854,10 +8859,16 @@ namespace DynamicIslandWin
                 Point oldCenter = new Point(Left + Width / 2, Top + Height / 2);
                 ClientSize = new Size(targetW, targetH);
                 int rad = Math.Max(8, (int)Math.Round(10f * _renderScale));
-                Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, Width + 1, Height + 1, rad, rad));
+                NativeWin32.SetRoundedRegionSafe(this, Width + 1, Height + 1, rad);
                 if (_inlineBox != null)
                 {
-                    try { _inlineBox.Font = new Font("Consolas", Math.Max(10f, 12.6f * _renderScale), FontStyle.Bold, GraphicsUnit.Pixel); } catch { }
+                    try
+                    {
+                        Font oldFont = _inlineBox.Font;
+                        _inlineBox.Font = new Font("Consolas", Math.Max(10f, 12.6f * _renderScale), FontStyle.Bold, GraphicsUnit.Pixel);
+                        if (oldFont != null) oldFont.Dispose();
+                    }
+                    catch { }
                 }
                 if (preserveCenter && IsHandleCreated && !_draggingSlider_ActiveSafe())
                 {
@@ -9502,7 +9513,7 @@ namespace DynamicIslandWin
                 g.DrawPath(sPen, sp);
             }
 
-            Region prevClip = g.Clip;
+            using (Region prevClip = g.Clip)
             using (GraphicsPath clipPath = SharpRoundRect(stageRc, 6f))
             {
                 g.SetClip(clipPath);
@@ -10909,6 +10920,12 @@ namespace DynamicIslandWin
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             try { _stageTimer.Stop(); _stageTimer.Dispose(); } catch { }
+            try { _stageBgPreview.Dispose(); } catch { }
+            try { _fConsoleBrand.Dispose(); _fBentoHeader.Dispose(); _fLabel.Dispose(); _fSub.Dispose(); _fChip.Dispose(); _fMonoBig.Dispose(); _fMonoVal.Dispose(); _fMonoTiny.Dispose(); } catch { }
+            try { _sfLeft.Dispose(); _sfCenter.Dispose(); _sfRight.Dispose(); } catch { }
+            try { if (_inlineBox != null && _inlineBox.Font != null) _inlineBox.Font.Dispose(); } catch { }
+            try { if (Icon != null) { Icon oldIco = Icon; Icon = null; oldIco.Dispose(); } } catch { }
+            try { if (Region != null) { Region oldRgn = Region; Region = null; oldRgn.Dispose(); } } catch { }
             TimerSoundEngine.StopAlert();
             base.OnFormClosing(e);
         }
@@ -10984,7 +11001,7 @@ namespace DynamicIslandWin
             int y = Math.Max(wa.Top + 4, Math.Min(wa.Bottom - totalH - 4, screenPt.Y));
             Size = new Size(MenuW, totalH);
             Location = new Point(x, y);
-            try { Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, MenuW + 1, totalH + 1, 12, 12)); } catch { }
+            NativeWin32.SetRoundedRegionSafe(this, MenuW + 1, totalH + 1, 12);
             Show();
             Activate();
         }
@@ -11090,6 +11107,7 @@ namespace DynamicIslandWin
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             try { _font.Dispose(); _sf.Dispose(); } catch { }
+            try { if (Region != null) { Region oldRgn = Region; Region = null; oldRgn.Dispose(); } } catch { }
             base.OnFormClosed(e);
         }
     }
