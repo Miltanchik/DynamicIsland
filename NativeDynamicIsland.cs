@@ -1634,15 +1634,27 @@ namespace DynamicIslandWin
             return "PID_" + pid;
         }
 
-        private List<KeyValuePair<string, IAudioSessionManager2>> GetAllCaptureSessionManagers()
+        private struct CaptureDeviceHandle
+        {
+            public string DeviceId;
+            public string FriendlyName;
+            public IAudioEndpointVolume EndpointVol;
+            public IAudioSessionManager2 SessionMgr;
+        }
+
+        private readonly Dictionary<string, bool> _deviceSupportsPerSessionIsolation = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, float> _savedSessionVolumes = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+
+        private List<CaptureDeviceHandle> GetAllCaptureDevices()
         {
             try { CoInitializeEx(IntPtr.Zero, 0); } catch { }
-            var list = new List<KeyValuePair<string, IAudioSessionManager2>>();
+            var list = new List<CaptureDeviceHandle>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
                 Guid iidSessionMgr2 = typeof(IAudioSessionManager2).GUID;
+                Guid iidEndpointVol = typeof(IAudioEndpointVolume).GUID;
 
                 IMMDeviceCollection collection;
                 int hrEnum = enumerator.EnumAudioEndpoints(1 /* eCapture */, 1 /* DEVICE_STATE_ACTIVE */, out collection);
@@ -1656,18 +1668,27 @@ namespace DynamicIslandWin
                         if (collection.Item(i, out dev) != 0 || dev == null) continue;
                         string devId = "";
                         try { dev.GetId(out devId); } catch { devId = ""; }
-                        if (!string.IsNullOrEmpty(devId) && !seen.Add(devId)) continue;
+                        if (string.IsNullOrEmpty(devId)) devId = "dev_" + i;
+                        if (!seen.Add(devId)) continue;
 
                         string friendly = TryGetDeviceFriendlyName(dev);
                         object oMgr;
                         int hrAct = dev.Activate(ref iidSessionMgr2, 23 /* CLSCTX_ALL */, IntPtr.Zero, out oMgr);
                         var mgr = oMgr as IAudioSessionManager2;
-                        if (hrAct == 0 && mgr != null)
-                            list.Add(new KeyValuePair<string, IAudioSessionManager2>(friendly, mgr));
+                        if (hrAct != 0 || mgr == null) continue;
+
+                        object oEp = null;
+                        try { dev.Activate(ref iidEndpointVol, 23, IntPtr.Zero, out oEp); } catch { }
+                        list.Add(new CaptureDeviceHandle
+                        {
+                            DeviceId = devId,
+                            FriendlyName = friendly,
+                            EndpointVol = oEp as IAudioEndpointVolume,
+                            SessionMgr = mgr
+                        });
                     }
                 }
 
-                // Fallback: also probe default eCapture roles (eConsole=0, eMultimedia=1, eCommunications=2) if unseen
                 int[] roles = new int[] { 0, 2, 1 };
                 for (int r = 0; r < roles.Length; r++)
                 {
@@ -1676,11 +1697,23 @@ namespace DynamicIslandWin
                     {
                         string devId = "";
                         try { defDev.GetId(out devId); } catch { devId = ""; }
-                        if (!string.IsNullOrEmpty(devId) && !seen.Add(devId)) continue;
+                        if (string.IsNullOrEmpty(devId)) devId = "def_role_" + roles[r];
+                        if (!seen.Add(devId)) continue;
+
                         string friendly = TryGetDeviceFriendlyName(defDev);
                         object oMgr;
                         if (defDev.Activate(ref iidSessionMgr2, 23, IntPtr.Zero, out oMgr) == 0 && oMgr is IAudioSessionManager2)
-                            list.Add(new KeyValuePair<string, IAudioSessionManager2>(friendly + " [Role" + roles[r] + "]", (IAudioSessionManager2)oMgr));
+                        {
+                            object oEp = null;
+                            try { defDev.Activate(ref iidEndpointVol, 23, IntPtr.Zero, out oEp); } catch { }
+                            list.Add(new CaptureDeviceHandle
+                            {
+                                DeviceId = devId,
+                                FriendlyName = friendly + " [Role" + roles[r] + "]",
+                                EndpointVol = oEp as IAudioEndpointVolume,
+                                SessionMgr = (IAudioSessionManager2)oMgr
+                            });
+                        }
                     }
                 }
             }
@@ -1691,24 +1724,77 @@ namespace DynamicIslandWin
             return list;
         }
 
+        private bool CheckEndpointPerSessionIsolation(CaptureDeviceHandle dev, List<ISimpleAudioVolume> siblingVols)
+        {
+            if (siblingVols == null || siblingVols.Count < 2) return true;
+            lock (_micLock)
+            {
+                bool cached;
+                if (_deviceSupportsPerSessionIsolation.TryGetValue(dev.DeviceId, out cached))
+                    return cached;
+            }
+
+            // Live micro-probe (sub-millisecond, 2% delta, immediately restored):
+            // In Windows WASAPI eCapture, AudioSrv couples ISimpleAudioVolume::SetMasterVolume/SetMute directly to IAudioEndpointVolume
+            // and all sibling sessions on the same endpoint. Verify empirically once per DeviceId.
+            bool isolated = false;
+            try
+            {
+                ISimpleAudioVolume v0 = siblingVols[0];
+                ISimpleAudioVolume v1 = siblingVols[1];
+                float orig0 = 1f, orig1 = 1f, origEp = 1f;
+                v0.GetMasterVolume(out orig0);
+                v1.GetMasterVolume(out orig1);
+                if (dev.EndpointVol != null) dev.EndpointVol.GetMasterVolumeLevelScalar(out origEp);
+
+                if (orig0 > 0.15f && orig1 > 0.15f)
+                {
+                    Guid ctx = Guid.NewGuid();
+                    float testVal = Math.Max(0.05f, orig0 - 0.08f);
+                    try
+                    {
+                        v0.SetMasterVolume(testVal, ref ctx);
+                        float after1 = orig1, afterEp = origEp;
+                        v1.GetMasterVolume(out after1);
+                        if (dev.EndpointVol != null) dev.EndpointVol.GetMasterVolumeLevelScalar(out afterEp);
+                        isolated = (Math.Abs(after1 - orig1) < 0.02f) && (dev.EndpointVol == null || Math.Abs(afterEp - origEp) < 0.02f);
+                    }
+                    finally
+                    {
+                        v0.SetMasterVolume(orig0, ref ctx);
+                        if (dev.EndpointVol != null) dev.EndpointVol.SetMasterVolumeLevelScalar(origEp, ref ctx);
+                    }
+                }
+            }
+            catch { isolated = false; }
+
+            lock (_micLock)
+            {
+                _deviceSupportsPerSessionIsolation[dev.DeviceId] = isolated;
+            }
+            return isolated;
+        }
+
         public void RefreshMicrophoneState()
         {
             EnsureMicEndpoint();
             var grouped = new Dictionary<string, MicCaptureAppItem>(StringComparer.OrdinalIgnoreCase);
             uint selfPid = (uint)Process.GetCurrentProcess().Id;
 
-            var mgrs = GetAllCaptureSessionManagers();
+            var devices = GetAllCaptureDevices();
             var dbg = new StringBuilder();
-            dbg.Append("eCaptureDevices=").Append(mgrs.Count);
+            dbg.Append("eCaptureDevices=").Append(devices.Count);
 
-            for (int m = 0; m < mgrs.Count; m++)
+            for (int m = 0; m < devices.Count; m++)
             {
-                string devName = mgrs[m].Key;
-                IAudioSessionManager2 mgr = mgrs[m].Value;
+                CaptureDeviceHandle dev = devices[m];
+                string devName = dev.FriendlyName;
+                var devAppKeys = new List<string>();
+                var devSimpleVols = new List<ISimpleAudioVolume>();
                 try
                 {
                     IAudioSessionEnumerator sesEnum;
-                    int hrEnum = mgr.GetSessionEnumerator(out sesEnum);
+                    int hrEnum = dev.SessionMgr.GetSessionEnumerator(out sesEnum);
                     if (hrEnum != 0 || sesEnum == null)
                     {
                         dbg.Append(" | [").Append(devName).Append(": enumHr=0x").Append(hrEnum.ToString("X8")).Append("]");
@@ -1718,24 +1804,27 @@ namespace DynamicIslandWin
                     if (sesEnum.GetCount(out count) != 0) continue;
                     dbg.Append(" | [").Append(devName).Append(": sessions=").Append(count);
 
+                    bool epHardwareMuted = false;
+                    float epHardwareVol = 1f;
+                    if (dev.EndpointVol != null)
+                    {
+                        try { dev.EndpointVol.GetMute(out epHardwareMuted); dev.EndpointVol.GetMasterVolumeLevelScalar(out epHardwareVol); } catch { }
+                    }
+
                     for (int i = 0; i < count; i++)
                     {
                         object raw;
                         if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
                         var ctrl2 = raw as IAudioSessionControl2;
                         if (ctrl2 == null) continue;
-                        int hrSys = ctrl2.IsSystemSoundsSession();
-                        if (hrSys == 0) continue; // S_OK (0) == System Sounds Session -> skip
+                        if (ctrl2.IsSystemSoundsSession() == 0) continue;
 
                         int state;
-                        if (ctrl2.GetState(out state) != 0) continue;
-                        if (state == 2) continue; // Skip AudioSessionStateExpired (2)
+                        if (ctrl2.GetState(out state) != 0 || state == 2) continue;
 
                         uint pid;
                         ctrl2.GetProcessId(out pid);
                         if (pid == 0 || pid == selfPid) continue;
-
-                        // For inactive (0) sessions, skip if process already exited so dead apps don't linger
                         if (state == 0 && !IsProcessAliveOrProtected(pid)) continue;
 
                         string procName;
@@ -1751,34 +1840,39 @@ namespace DynamicIslandWin
                         string procKey = procName.Trim().ToLowerInvariant();
                         if (procKey == "audiodg" || procKey == "svchost") continue;
 
+                        string sesInstId = "";
+                        try { ctrl2.GetSessionInstanceIdentifier(out sesInstId); } catch { sesInstId = ""; }
+
                         var simpleVol = raw as ISimpleAudioVolume;
-                        bool sesMuted = false;
+                        bool sesMuted = epHardwareMuted;
+                        float sesVol = 1f;
                         bool supportsMute = false;
                         if (simpleVol != null)
                         {
+                            devSimpleVols.Add(simpleVol);
                             try
                             {
-                                bool wantForceMute;
-                                lock (_micLock) { wantForceMute = _desiredMutedMicApps.Contains(procKey); }
-                                if (simpleVol.GetMute(out sesMuted) == 0)
+                                bool mFlag;
+                                if (simpleVol.GetMute(out mFlag) == 0)
                                 {
                                     supportsMute = true;
-                                    if (wantForceMute && !sesMuted)
-                                    {
-                                        Guid ctx = Guid.Empty;
-                                        if (simpleVol.SetMute(true, ref ctx) == 0)
-                                            sesMuted = true;
-                                    }
+                                    if (mFlag) sesMuted = true;
+                                }
+                                if (simpleVol.GetMasterVolume(out sesVol) == 0)
+                                {
+                                    supportsMute = true;
+                                    if (sesVol <= 0.001f && epHardwareVol > 0.01f) sesMuted = true;
                                 }
                             }
                             catch { supportsMute = false; }
                         }
 
-                        dbg.AppendFormat(" {{pid={0},st={1},app={2},mute={3}}}", pid, state, procName, sesMuted ? 1 : 0);
+                        dbg.AppendFormat(" {{pid={0},st={1},app={2},mute={3},vol={4:0.00}}}", pid, state, procName, sesMuted ? 1 : 0, sesVol);
 
+                        string groupKey = dev.DeviceId + "|" + procKey;
                         bool isActNow = (state == 1);
                         MicCaptureAppItem item;
-                        if (!grouped.TryGetValue(procKey, out item))
+                        if (!grouped.TryGetValue(groupKey, out item))
                         {
                             string disp = ResolveFriendlyMicAppName(pid, procName, exePath);
                             if ((disp == procName || disp.StartsWith("PID_", StringComparison.Ordinal)) &&
@@ -1789,6 +1883,10 @@ namespace DynamicIslandWin
                             item = new MicCaptureAppItem
                             {
                                 ProcessId = pid,
+                                UniqueTargetKey = groupKey,
+                                SessionInstanceId = sesInstId ?? "",
+                                DeviceId = dev.DeviceId,
+                                DeviceName = devName,
                                 ProcessKey = procKey,
                                 ProcessName = procName,
                                 DisplayName = disp,
@@ -1798,7 +1896,8 @@ namespace DynamicIslandWin
                                 SupportsMute = supportsMute,
                                 SessionCount = 1
                             };
-                            grouped[procKey] = item;
+                            grouped[groupKey] = item;
+                            devAppKeys.Add(groupKey);
                         }
                         else
                         {
@@ -1810,7 +1909,16 @@ namespace DynamicIslandWin
                             item.IsMuted = item.IsMuted && sesMuted;
                         }
                     }
-                    dbg.Append("]");
+
+                    bool canIsolateOnThisDevice = CheckEndpointPerSessionIsolation(dev, devSimpleVols);
+                    int appCountOnDev = devAppKeys.Count;
+                    for (int k = 0; k < devAppKeys.Count; k++)
+                    {
+                        MicCaptureAppItem it = grouped[devAppKeys[k]];
+                        it.SharedBusAppCount = appCountOnDev;
+                        it.IsSharedOsCaptureBus = (appCountOnDev > 1 && !canIsolateOnThisDevice);
+                    }
+                    dbg.AppendFormat(" iso={0}]", canIsolateOnThisDevice ? 1 : 0);
                 }
                 catch (Exception ex)
                 {
@@ -1876,7 +1984,6 @@ namespace DynamicIslandWin
 
         private void EnsureHardwareMicUnmutedIfNeeded()
         {
-            // Never mute the physical endpoint globally; only clear legacy hardware mute when user explicitly unmutes an app
             if (_micEndpoint == null) EnsureMicEndpoint();
             if (_micEndpoint == null) return;
             try
@@ -1891,26 +1998,35 @@ namespace DynamicIslandWin
             catch { }
         }
 
-        public bool SetAppMicrophoneMute(string processKey, bool mute)
+        public bool SetAppMicrophoneMute(MicCaptureAppItem targetApp, bool mute)
         {
-            if (string.IsNullOrWhiteSpace(processKey)) return false;
-            string normKey = processKey.Trim().ToLowerInvariant();
-            lock (_micLock)
-            {
-                if (mute) _desiredMutedMicApps.Add(normKey);
-                else _desiredMutedMicApps.Remove(normKey);
-            }
-            if (!mute) EnsureHardwareMicUnmutedIfNeeded();
+            if (targetApp == null) return false;
+            // Honest OS guard: if Windows Core Audio couples all eCapture sessions on this physical microphone
+            // and multiple apps are sharing it, refuse to fake per-app mute so sibling apps are NEVER muted!
+            if (targetApp.IsSharedOsCaptureBus)
+                return false;
 
             bool anyApplied = false;
             uint selfPid = (uint)Process.GetCurrentProcess().Id;
-            var mgrs = GetAllCaptureSessionManagers();
-            for (int m = 0; m < mgrs.Count; m++)
+            var devices = GetAllCaptureDevices();
+            for (int m = 0; m < devices.Count; m++)
             {
+                CaptureDeviceHandle dev = devices[m];
+                if (!string.IsNullOrEmpty(targetApp.DeviceId) &&
+                    !string.Equals(dev.DeviceId, targetApp.DeviceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool devIsolated = true;
+                lock (_micLock)
+                {
+                    bool c;
+                    if (_deviceSupportsPerSessionIsolation.TryGetValue(dev.DeviceId, out c)) devIsolated = c;
+                }
+
                 try
                 {
                     IAudioSessionEnumerator sesEnum;
-                    if (mgrs[m].Value.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
+                    if (dev.SessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
                     int count;
                     if (sesEnum.GetCount(out count) != 0) continue;
 
@@ -1930,6 +2046,9 @@ namespace DynamicIslandWin
                         ctrl2.GetProcessId(out pid);
                         if (pid == 0 || pid == selfPid) continue;
 
+                        string sesInstId = "";
+                        try { ctrl2.GetSessionInstanceIdentifier(out sesInstId); } catch { sesInstId = ""; }
+
                         string procName;
                         SystemSensors.TryQueryProcessPathFast(pid, out procName);
                         if (string.IsNullOrWhiteSpace(procName))
@@ -1939,13 +2058,50 @@ namespace DynamicIslandWin
                         if (string.IsNullOrWhiteSpace(procName))
                             procName = ExtractSessionFallbackName(ctrl2, pid);
 
-                        if (string.Equals((procName ?? "").Trim(), normKey, StringComparison.OrdinalIgnoreCase))
+                        bool matchSession = (pid == targetApp.ProcessId) ||
+                            (!string.IsNullOrEmpty(targetApp.SessionInstanceId) && string.Equals(sesInstId, targetApp.SessionInstanceId, StringComparison.OrdinalIgnoreCase)) ||
+                            string.Equals((procName ?? "").Trim(), targetApp.ProcessKey, StringComparison.OrdinalIgnoreCase);
+
+                        if (matchSession)
                         {
                             try
                             {
-                                Guid ctx = Guid.Empty;
-                                if (simpleVol.SetMute(mute, ref ctx) == 0)
-                                    anyApplied = true;
+                                Guid ctx = Guid.NewGuid();
+                                string volKey = dev.DeviceId + "|" + pid;
+                                if (devIsolated && targetApp.SharedBusAppCount > 1)
+                                {
+                                    // True per-session driver: attenuate via SetMasterVolume(0f) preserving previous volume
+                                    if (mute)
+                                    {
+                                        float curV = 1f;
+                                        if (simpleVol.GetMasterVolume(out curV) == 0 && curV > 0.02f)
+                                        {
+                                            lock (_micLock) { _savedSessionVolumes[volKey] = curV; }
+                                        }
+                                        if (simpleVol.SetMasterVolume(0.0f, ref ctx) == 0) anyApplied = true;
+                                    }
+                                    else
+                                    {
+                                        float restoreV = 1.0f;
+                                        lock (_micLock)
+                                        {
+                                            float sv;
+                                            if (_savedSessionVolumes.TryGetValue(volKey, out sv) && sv > 0.02f) restoreV = sv;
+                                        }
+                                        simpleVol.SetMute(false, ref ctx);
+                                        if (simpleVol.SetMasterVolume(restoreV, ref ctx) == 0) anyApplied = true;
+                                    }
+                                }
+                                else
+                                {
+                                    // Dedicated single-app endpoint: safe to mute this endpoint's session without touching other mics
+                                    if (!mute && dev.EndpointVol != null)
+                                    {
+                                        try { dev.EndpointVol.SetMute(false, ref ctx); } catch { }
+                                    }
+                                    if (simpleVol.SetMute(mute, ref ctx) == 0)
+                                        anyApplied = true;
+                                }
                             }
                             catch { }
                         }
@@ -1967,13 +2123,19 @@ namespace DynamicIslandWin
             }
 
             uint selfPid = (uint)Process.GetCurrentProcess().Id;
-            var mgrs = GetAllCaptureSessionManagers();
-            for (int m = 0; m < mgrs.Count; m++)
+            var devices = GetAllCaptureDevices();
+            for (int m = 0; m < devices.Count; m++)
             {
+                CaptureDeviceHandle dev = devices[m];
+                Guid ctx = Guid.NewGuid();
+                if (dev.EndpointVol != null)
+                {
+                    try { dev.EndpointVol.SetMute(mute, ref ctx); } catch { }
+                }
                 try
                 {
                     IAudioSessionEnumerator sesEnum;
-                    if (mgrs[m].Value.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
+                    if (dev.SessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) continue;
                     int count;
                     if (sesEnum.GetCount(out count) != 0) continue;
 
@@ -1994,30 +2156,15 @@ namespace DynamicIslandWin
                         if (pid == 0 || pid == selfPid) continue;
                         if (state == 0 && !IsProcessAliveOrProtected(pid)) continue;
 
-                        string procName;
-                        SystemSensors.TryQueryProcessPathFast(pid, out procName);
-                        if (string.IsNullOrWhiteSpace(procName))
-                        {
-                            try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { procName = ""; }
-                        }
-                        if (string.IsNullOrWhiteSpace(procName))
-                            procName = ExtractSessionFallbackName(ctrl2, pid);
-
-                        if (!string.IsNullOrWhiteSpace(procName))
-                        {
-                            string pk = procName.Trim().ToLowerInvariant();
-                            if (pk == "audiodg" || pk == "svchost") continue;
-                            lock (_micLock)
-                            {
-                                if (mute) _desiredMutedMicApps.Add(pk);
-                                else _desiredMutedMicApps.Remove(pk);
-                            }
-                        }
-
                         try
                         {
-                            Guid ctx = Guid.Empty;
                             simpleVol.SetMute(mute, ref ctx);
+                            if (!mute)
+                            {
+                                float curV;
+                                if (simpleVol.GetMasterVolume(out curV) == 0 && curV <= 0.001f)
+                                    simpleVol.SetMasterVolume(1.0f, ref ctx);
+                            }
                         }
                         catch { }
                     }
