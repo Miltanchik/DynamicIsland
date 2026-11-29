@@ -1,8 +1,8 @@
 {
-  "version": "3.5.1",
+  "version": "3.5.2",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "4b091bc4661ae24e299f9908e675ea7804902dc8836b49a9ff06c244634a82bf",
+  "sha256": "87012ba6d086e8b4039a96e2edb3cb60ef4e3bb1e43ba84508db70773ab026a6",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-11-29T18:36:51+03:00",
-  "changelog": "Dynamic Island v3.5.1: исправлен COM/WASAPI перебор всех eCapture-устройств и сессий в Микрофон по приложениям, восстановлена вкладка хранилища скриншотов (индекс 1), исправлен счётчик страниц 2/2, полностью убраны коды [01.A] и цифры 01-04 в настройках с поддержкой клавиш 1-4"
+  "published_at": "2026-11-29T19:12:05+03:00",
+  "changelog": "Dynamic Island v3.5.2: точный таргетинг WASAPI eCapture сессий по DeviceId/PID/SessionInstanceId, авто-детектор связывания входного потока ОС Windows и честная индикация общего микрофонного потока без ложного мьюта соседних программ"
 }
