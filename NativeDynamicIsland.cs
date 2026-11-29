@@ -3976,6 +3976,32 @@ namespace DynamicIslandWin
     [ComImport, Guid("FF48DBA4-60EF-4201-AA87-54103EEF594E")]
     internal class CUIAutomationLegacyComObject { }
 
+    [ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    internal interface IAccessibleNative
+    {
+        [PreserveSig] int get_accParent([MarshalAs(UnmanagedType.IDispatch)] out object ppdispParent);
+        [PreserveSig] int get_accChildCount(out int pcountChildren);
+        [PreserveSig] int get_accChild([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.IDispatch)] out object ppdispChild);
+        [PreserveSig] int get_accName([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] out string pszName);
+        [PreserveSig] int get_accValue([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] out string pszValue);
+        [PreserveSig] int get_accDescription([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] out string pszDescription);
+        [PreserveSig] int get_accRole([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.Struct)] out object pvarRole);
+        [PreserveSig] int get_accState([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.Struct)] out object pvarState);
+        [PreserveSig] int get_accHelp([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] out string pszHelp);
+        [PreserveSig] int get_accHelpTopic([MarshalAs(UnmanagedType.BStr)] out string pszHelpFile, [MarshalAs(UnmanagedType.Struct)] object varChild, out int pidTopic);
+        [PreserveSig] int get_accKeyboardShortcut([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] out string pszKeyboardShortcut);
+        [PreserveSig] int get_accFocus([MarshalAs(UnmanagedType.Struct)] out object pvarChild);
+        [PreserveSig] int get_accSelection([MarshalAs(UnmanagedType.Struct)] out object pvarChildren);
+        [PreserveSig] int get_accDefaultAction([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] out string pszDefaultAction);
+        [PreserveSig] int accSelect(int flagsSelect, [MarshalAs(UnmanagedType.Struct)] object varChild);
+        [PreserveSig] int accLocation(out int pxLeft, out int pyTop, out int pcxWidth, out int pcyHeight, [MarshalAs(UnmanagedType.Struct)] object varChild);
+        [PreserveSig] int accNavigate(int navDir, [MarshalAs(UnmanagedType.Struct)] object varStart, [MarshalAs(UnmanagedType.Struct)] out object pvarEndUpAt);
+        [PreserveSig] int accHitTest(int xLeft, int yTop, [MarshalAs(UnmanagedType.Struct)] out object pvarChild);
+        [PreserveSig] int accDoDefaultAction([MarshalAs(UnmanagedType.Struct)] object varChild);
+        [PreserveSig] int put_accName([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] string szName);
+        [PreserveSig] int put_accValue([MarshalAs(UnmanagedType.Struct)] object varChild, [MarshalAs(UnmanagedType.BStr)] string szValue);
+    }
+
     [ComImport, Guid("B70D9F59-3B5A-4DBA-AB9E-22012F607DF5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IAccessibleAction
     {
@@ -4694,38 +4720,55 @@ namespace DynamicIslandWin
             return winner;
         }
 
+        private static readonly object _boxedChildSelf = 0;
+
         private static void CollectAccButtonsRecursive(
             object acc, int depth, ref int visitedNodes,
             List<CandidateMeta> items, List<int> strongAnchors, List<int> playAnchors)
         {
-            if (acc == null || depth > 26 || visitedNodes > 2400) return;
+            if (acc == null || depth > 24 || visitedNodes > 1100) return;
             visitedNodes++;
 
-            object vSelf = 0;
             int role = 0, state = 0, childCount = 0;
             bool addedSelf = false;
+            var accNat = acc as IAccessibleNative;
             try
             {
-                Type t = acc.GetType();
-                object rObj = t.InvokeMember("accRole", BindingFlags.GetProperty, null, acc, new object[] { vSelf });
-                if (rObj is int) role = (int)rObj;
-                object sObj = t.InvokeMember("accState", BindingFlags.GetProperty, null, acc, new object[] { vSelf });
-                if (sObj is int) state = (int)sObj;
-                object cObj = t.InvokeMember("accChildCount", BindingFlags.GetProperty, null, acc, null);
-                if (cObj is int) childCount = (int)cObj;
+                if (accNat != null)
+                {
+                    object rObj;
+                    if (accNat.get_accRole(_boxedChildSelf, out rObj) == 0 && rObj is int) role = (int)rObj;
+                    object sObj;
+                    if (accNat.get_accState(_boxedChildSelf, out sObj) == 0 && sObj is int) state = (int)sObj;
+                    accNat.get_accChildCount(out childCount);
+                }
+                else
+                {
+                    Type t = acc.GetType();
+                    object rObj = t.InvokeMember("accRole", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf });
+                    if (rObj is int) role = (int)rObj;
+                    object sObj = t.InvokeMember("accState", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf });
+                    if (sObj is int) state = (int)sObj;
+                    object cObj = t.InvokeMember("accChildCount", BindingFlags.GetProperty, null, acc, null);
+                    if (cObj is int) childCount = (int)cObj;
+                }
 
                 if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) &&
                     (role == 30 || role == 41 || role == 42 || role == 1028 || role == 20 || role == 43))
                 {
                     try
                     {
-                        string probeNm = t.InvokeMember("accName", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string;
+                        string probeNm = null;
+                        if (accNat != null) accNat.get_accName(_boxedChildSelf, out probeNm);
+                        else probeNm = acc.GetType().InvokeMember("accName", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf }) as string;
+
                         if (!string.IsNullOrEmpty(probeNm) && Norm(probeNm).Contains(_expectedDomTitleProbe))
                             _domTitleProbeMatched = true;
-                        else if (role == 42 || role == 30)
+                        else if ((role == 42 || role == 30) && accNat != null)
                         {
-                            string probeVal = t.InvokeMember("accValue", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string;
-                            if (!string.IsNullOrEmpty(probeVal) && Norm(probeVal).Contains(_expectedDomTitleProbe))
+                            string probeVal;
+                            if (accNat.get_accValue(_boxedChildSelf, out probeVal) == 0 &&
+                                !string.IsNullOrEmpty(probeVal) && Norm(probeVal).Contains(_expectedDomTitleProbe))
                                 _domTitleProbeMatched = true;
                         }
                     }
@@ -4738,10 +4781,21 @@ namespace DynamicIslandWin
                     if ((state & 0x8000) == 0)
                     {
                         string rawNm = null, rawDesc = null, rawKey = null, rawDef = null;
-                        try { rawNm = t.InvokeMember("accName", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string; } catch { }
-                        try { rawDesc = t.InvokeMember("accDescription", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string; } catch { }
-                        try { rawKey = t.InvokeMember("accKeyboardShortcut", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string; } catch { }
-                        try { rawDef = t.InvokeMember("accDefaultAction", BindingFlags.GetProperty, null, acc, new object[] { vSelf }) as string; } catch { }
+                        if (accNat != null)
+                        {
+                            accNat.get_accName(_boxedChildSelf, out rawNm);
+                            accNat.get_accDescription(_boxedChildSelf, out rawDesc);
+                            accNat.get_accKeyboardShortcut(_boxedChildSelf, out rawKey);
+                            accNat.get_accDefaultAction(_boxedChildSelf, out rawDef);
+                        }
+                        else
+                        {
+                            Type t = acc.GetType();
+                            try { rawNm = t.InvokeMember("accName", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf }) as string; } catch { }
+                            try { rawDesc = t.InvokeMember("accDescription", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf }) as string; } catch { }
+                            try { rawKey = t.InvokeMember("accKeyboardShortcut", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf }) as string; } catch { }
+                            try { rawDef = t.InvokeMember("accDefaultAction", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf }) as string; } catch { }
+                        }
 
                         string ia2Cls, ia2Id;
                         bool ia2Checkable;
@@ -4750,16 +4804,24 @@ namespace DynamicIslandWin
 
                         int lx = 0, ly = 0, lw = 0, lh = 0;
                         bool hasLoc = false;
-                        try
+                        if (accNat != null)
                         {
-                            object[] locArgs = new object[] { 0, 0, 0, 0, vSelf };
-                            ParameterModifier pm = new ParameterModifier(5);
-                            pm[0] = true; pm[1] = true; pm[2] = true; pm[3] = true; pm[4] = false;
-                            t.InvokeMember("accLocation", BindingFlags.InvokeMethod, null, acc, locArgs, new ParameterModifier[] { pm }, null, null);
-                            lx = (int)locArgs[0]; ly = (int)locArgs[1]; lw = (int)locArgs[2]; lh = (int)locArgs[3];
-                            hasLoc = (lw > 0 && lh > 0);
+                            if (accNat.accLocation(out lx, out ly, out lw, out lh, _boxedChildSelf) == 0)
+                                hasLoc = (lw > 0 && lh > 0);
                         }
-                        catch { }
+                        else
+                        {
+                            try
+                            {
+                                object[] locArgs = new object[] { 0, 0, 0, 0, _boxedChildSelf };
+                                ParameterModifier pm = new ParameterModifier(5);
+                                pm[0] = true; pm[1] = true; pm[2] = true; pm[3] = true; pm[4] = false;
+                                acc.GetType().InvokeMember("accLocation", BindingFlags.InvokeMethod, null, acc, locArgs, new ParameterModifier[] { pm }, null, null);
+                                lx = (int)locArgs[0]; ly = (int)locArgs[1]; lw = (int)locArgs[2]; lh = (int)locArgs[3];
+                                hasLoc = (lw > 0 && lh > 0);
+                            }
+                            catch { }
+                        }
 
                         string nmNorm = Norm(rawNm);
                         string descNorm = Norm(rawDesc);
@@ -5937,7 +5999,12 @@ namespace DynamicIslandWin
                 return fullPath;
             }
 
-            try { procNameNoExt = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { }
+            try
+            {
+                using (Process pr = Process.GetProcessById((int)pid))
+                    procNameNoExt = pr.ProcessName ?? "";
+            }
+            catch { }
             return "";
         }
 
@@ -6272,10 +6339,6 @@ namespace DynamicIslandWin
                             {
                                 string pName;
                                 TryQueryProcessPathFast(pid, out pName);
-                                if (string.IsNullOrEmpty(pName))
-                                {
-                                    try { pName = Process.GetProcessById((int)pid).ProcessName ?? ""; } catch { pName = ""; }
-                                }
 
                                 // Resolve UWP ApplicationFrameHost child process (e.g. Microsoft.Media.Player / Video.UI / Unigram)
                                 uint childUwpPid = 0;
@@ -6290,10 +6353,6 @@ namespace DynamicIslandWin
                                         {
                                             childUwpPid = cPid;
                                             TryQueryProcessPathFast(cPid, out childUwpName);
-                                            if (string.IsNullOrEmpty(childUwpName))
-                                            {
-                                                try { childUwpName = Process.GetProcessById((int)cPid).ProcessName ?? ""; } catch { }
-                                            }
                                             return false;
                                         }
                                         return true;
@@ -6803,10 +6862,19 @@ namespace DynamicIslandWin
             });
         }
 
+        private string _cachedTelemetryLine = "";
+        private int _cachedTelHash = int.MinValue;
+
         public string FormatNeonTelemetryLine()
         {
-            return string.Format("CPU {0}% · {1}°C    │    GPU {2}% · {3}°C    │    PING {4} мс",
-                CpuLoadPct, CpuTempC, GpuLoadPct, GpuTempC, PingMs);
+            int h = (CpuLoadPct << 24) ^ (CpuTempC << 16) ^ (GpuLoadPct << 8) ^ GpuTempC ^ (PingMs * 397);
+            if (h != _cachedTelHash || string.IsNullOrEmpty(_cachedTelemetryLine))
+            {
+                _cachedTelHash = h;
+                _cachedTelemetryLine = string.Format("CPU {0}% · {1}°C    │    GPU {2}% · {3}°C    │    PING {4} мс",
+                    CpuLoadPct, CpuTempC, GpuLoadPct, GpuTempC, PingMs);
+            }
+            return _cachedTelemetryLine;
         }
     }
     // =========================================================================
@@ -6834,10 +6902,22 @@ namespace DynamicIslandWin
         {
             if (thumb == null) return;
             _retiredThumbs.Enqueue(thumb);
-            while (_retiredThumbs.Count > 32)
+            while (_retiredThumbs.Count > 6)
             {
                 var old = _retiredThumbs.Dequeue();
                 if (old != null) { try { old.Dispose(); } catch { } }
+            }
+        }
+
+        private void DrainAllRetiredThumbs()
+        {
+            lock (_lock)
+            {
+                while (_retiredThumbs.Count > 0)
+                {
+                    var old = _retiredThumbs.Dequeue();
+                    if (old != null) { try { old.Dispose(); } catch { } }
+                }
             }
         }
         private FileSystemWatcher _watcher;
@@ -6932,10 +7012,14 @@ namespace DynamicIslandWin
                 using (Image img = Clipboard.GetImage())
                 {
                     if (img == null || img.Width < 32 || img.Height < 32) return false;
-                    using (var bmp = new Bitmap(img))
+                    var ownedBmp = new Bitmap(img);
+                    // Offload PNG encoding, disk write, and 512px bicubic resize to ThreadPool so UI thread never stalls!
+                    ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        return StoreCapturedBitmap(bmp);
-                    }
+                        try { StoreCapturedBitmap(ownedBmp); }
+                        finally { try { ownedBmp.Dispose(); } catch { } }
+                    });
+                    return false; // OnScreenshotCaptured event wakes UI once ready
                 }
             }
             catch { return false; }
@@ -7043,6 +7127,16 @@ namespace DynamicIslandWin
             }
         }
 
+        public void FillSnapshotList(List<VaultCaptureItem> dest)
+        {
+            if (dest == null) return;
+            dest.Clear();
+            lock (_lock)
+            {
+                for (int i = 0; i < _items.Count; i++) dest.Add(_items[i]);
+            }
+        }
+
         public int SelectedCount
         {
             get
@@ -7103,6 +7197,7 @@ namespace DynamicIslandWin
             }
             catch { }
             CleanVaultDirectory();
+            DrainAllRetiredThumbs();
         }
     }
 
@@ -7120,18 +7215,20 @@ namespace DynamicIslandWin
         public int CountdownRemainingSec { get; private set; }
         public int IdleLowSeconds { get; private set; }
 
-        private int _consecutiveHighSec = 0;
-        private int _consecutiveLowSec = 0;
+        private float _highAccumSec = 0f;
+        private float _lowAccumSec = 0f;
+        private int _countdownEndTick = 0;
         private int _speedSamplesCount = 0;
         private double _speedSamplesSum = 0.0;
 
         public void UpdateTrafficSample(float downBytesPerSec, float dtSec, int thresholdMBps)
         {
+            float clampedDt = Math.Max(0.05f, Math.Min(5.0f, dtSec));
             float mbps = Math.Max(0f, downBytesPerSec / (1024f * 1024f));
             CurrentDownMBps = mbps;
             if (downBytesPerSec > 32 * 1024)
             {
-                SessionDownloadedMB += (downBytesPerSec * dtSec) / (1024.0 * 1024.0);
+                SessionDownloadedMB += (downBytesPerSec * clampedDt) / (1024.0 * 1024.0);
             }
 
             if (mbps >= 0.15f)
@@ -7144,40 +7241,40 @@ namespace DynamicIslandWin
             float highThresh = Math.Max(0.5f, thresholdMBps);
             if (mbps >= highThresh)
             {
-                _consecutiveHighSec++;
-                if (_consecutiveHighSec >= 5)
+                _highAccumSec += clampedDt;
+                if (_highAccumSec >= 5.0f)
                     IsActiveDownloadDetected = true;
             }
             else
             {
-                _consecutiveHighSec = 0;
+                _highAccumSec = 0f;
                 if (mbps < 0.15f && !IsWatchdogArmed)
                     IsActiveDownloadDetected = false;
             }
 
             if (IsWatchdogArmed && !IsCountdownActive)
             {
-                // Low traffic threshold: < 150 KB/s (0.146 MB/s) for 25 consecutive seconds
                 if (downBytesPerSec < 150 * 1024)
                 {
-                    _consecutiveLowSec++;
-                    IdleLowSeconds = _consecutiveLowSec;
-                    if (_consecutiveLowSec >= 25)
+                    _lowAccumSec += clampedDt;
+                    IdleLowSeconds = (int)Math.Floor(_lowAccumSec);
+                    if (_lowAccumSec >= 25.0f)
                     {
                         IsCountdownActive = true;
                         CountdownRemainingSec = 15;
-                        _consecutiveLowSec = 0;
+                        _countdownEndTick = Environment.TickCount + 15000;
+                        _lowAccumSec = 0f;
                     }
                 }
                 else
                 {
-                    _consecutiveLowSec = 0;
+                    _lowAccumSec = 0f;
                     IdleLowSeconds = 0;
                 }
             }
             else if (!IsWatchdogArmed)
             {
-                _consecutiveLowSec = 0;
+                _lowAccumSec = 0f;
                 IdleLowSeconds = 0;
             }
         }
@@ -7185,13 +7282,15 @@ namespace DynamicIslandWin
         public bool TickCountdownSecond()
         {
             if (!IsCountdownActive) return false;
-            CountdownRemainingSec--;
-            if (CountdownRemainingSec <= 0)
+            int remMs = unchecked(_countdownEndTick - Environment.TickCount);
+            if (remMs <= 0)
             {
+                CountdownRemainingSec = 0;
                 IsCountdownActive = false;
                 IsWatchdogArmed = false;
-                return true; // Execute power action now!
+                return true;
             }
+            CountdownRemainingSec = Math.Max(1, (int)Math.Ceiling(remMs / 1000.0));
             return false;
         }
 
@@ -7199,7 +7298,7 @@ namespace DynamicIslandWin
         {
             IsCountdownActive = false;
             IsWatchdogArmed = false;
-            _consecutiveLowSec = 0;
+            _lowAccumSec = 0f;
             IdleLowSeconds = 0;
         }
 
@@ -7209,7 +7308,7 @@ namespace DynamicIslandWin
             {
                 if (action == "Выключение")
                 {
-                    Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t 0") { CreateNoWindow = true, UseShellExecute = false });
+                    using (Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t 0") { CreateNoWindow = true, UseShellExecute = false })) { }
                 }
                 else if (action == "Гибернация")
                 {
