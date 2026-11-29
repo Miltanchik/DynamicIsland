@@ -2916,9 +2916,62 @@ namespace DynamicIslandWin
             return pbFinal != null && pbFinal.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
         }
 
+        private static string BuildMinimizedLaunchArgs(DiscoveredMusicPlayer player)
+        {
+            string baseArgs = (player != null && player.LaunchArgs != null) ? player.LaunchArgs.Trim() : "";
+            if (player == null || player.IsWebFallback) return baseArgs;
+            string id = (player.Id ?? "").ToLowerInvariant();
+            string target = (player.LaunchTarget ?? "").ToLowerInvariant();
+            if (target.StartsWith("shell:", StringComparison.Ordinal) || target.Contains("://"))
+                return baseArgs;
+
+            if (id.Contains("spotify") || target.EndsWith("spotify.exe", StringComparison.Ordinal))
+            {
+                if (baseArgs.IndexOf("--minimized", StringComparison.OrdinalIgnoreCase) < 0)
+                    return string.IsNullOrEmpty(baseArgs) ? "--minimized" : (baseArgs + " --minimized");
+            }
+            else if (id.Contains("aimp") || target.EndsWith("aimp.exe", StringComparison.Ordinal))
+            {
+                if (baseArgs.IndexOf("/MINIMIZED", StringComparison.OrdinalIgnoreCase) < 0)
+                    return string.IsNullOrEmpty(baseArgs) ? "/MINIMIZED" : (baseArgs + " /MINIMIZED");
+            }
+            else if (id.Contains("vlc") || target.EndsWith("vlc.exe", StringComparison.Ordinal))
+            {
+                if (baseArgs.IndexOf("--qt-start-minimized", StringComparison.OrdinalIgnoreCase) < 0)
+                    return string.IsNullOrEmpty(baseArgs) ? "--qt-start-minimized" : (baseArgs + " --qt-start-minimized");
+            }
+            return baseArgs;
+        }
+
+        private static void EnforceMinimizedNoFocus(IntPtr playerHwnd, IntPtr savedForegroundHwnd)
+        {
+            if (playerHwnd == IntPtr.Zero || !NativeWin32.IsWindow(playerHwnd)) return;
+            try
+            {
+                if (!NativeWin32.IsIconic(playerHwnd))
+                    NativeWin32.ShowWindow(playerHwnd, NativeWin32.SW_SHOWMINNOACTIVE);
+
+                IntPtr curFg = NativeWin32.GetForegroundWindow();
+                uint fgPid = 0, plPid = 0;
+                if (curFg != IntPtr.Zero) NativeWin32.GetWindowThreadProcessId(curFg, out fgPid);
+                NativeWin32.GetWindowThreadProcessId(playerHwnd, out plPid);
+
+                if ((curFg == playerHwnd || (fgPid != 0 && fgPid == plPid)) &&
+                    savedForegroundHwnd != IntPtr.Zero &&
+                    savedForegroundHwnd != playerHwnd &&
+                    NativeWin32.IsWindow(savedForegroundHwnd))
+                {
+                    NativeWin32.SetForegroundWindow(savedForegroundHwnd);
+                }
+            }
+            catch { }
+        }
+
         public static void LaunchPlayerAndAutoPlayAsync(DiscoveredMusicPlayer player, IslandConfigData cfg, CoreAudioBridge audio, string command, Action onReadyWake)
         {
             if (player == null || string.IsNullOrEmpty(player.LaunchTarget)) return;
+            IntPtr savedForegroundHwnd = NativeWin32.GetForegroundWindow();
+
             if (cfg != null)
             {
                 cfg.last_used_music_player_id = player.Id;
@@ -2996,81 +3049,167 @@ namespace DynamicIslandWin
                     return;
                 }
 
-                // 2) Player was closed or minimized to tray without a window -> start / restore process and wait for hydration
+                // 2) Player was closed or minimized to tray without a window -> start minimized & keep user's foreground window focused!
+                bool launchMinimized = !player.IsWebFallback;
                 try
                 {
                     var psi = new ProcessStartInfo
                     {
                         FileName = player.LaunchTarget,
-                        Arguments = player.LaunchArgs ?? "",
-                        UseShellExecute = true
+                        Arguments = BuildMinimizedLaunchArgs(player),
+                        UseShellExecute = true,
+                        WindowStyle = launchMinimized ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Normal
                     };
                     Process.Start(psi);
                 }
                 catch { return; }
 
+                // High-frequency watcher (25ms) to catch Electron / UWP main windows (Yandex Music, Spotify, Media Player)
+                // the instant they appear and force SW_SHOWMINNOACTIVE while preserving the user's active window focus.
+                int watcherStopFlag = 0;
+                int suppressMinimizeUntilTick = 0;
+                if (launchMinimized)
+                {
+                    ThreadPool.QueueUserWorkItem(__ =>
+                    {
+                        int watchStart = Environment.TickCount;
+                        while (Volatile.Read(ref watcherStopFlag) == 0 && unchecked(Environment.TickCount - watchStart) < 9500)
+                        {
+                            try
+                            {
+                                if (unchecked(Environment.TickCount - Volatile.Read(ref suppressMinimizeUntilTick)) >= 0)
+                                {
+                                    IntPtr wh, wr;
+                                    if (IsPlayerProcessRunning(player, out wh, out wr) && wh != IntPtr.Zero)
+                                        EnforceMinimizedNoFocus(wh, savedForegroundHwnd);
+                                }
+                                else if (savedForegroundHwnd != IntPtr.Zero && NativeWin32.IsWindow(savedForegroundHwnd))
+                                {
+                                    IntPtr curFg = NativeWin32.GetForegroundWindow();
+                                    if (curFg != IntPtr.Zero && curFg != savedForegroundHwnd)
+                                    {
+                                        IntPtr wh, wr;
+                                        if (IsPlayerProcessRunning(player, out wh, out wr) && wh == curFg)
+                                            NativeWin32.SetForegroundWindow(savedForegroundHwnd);
+                                    }
+                                }
+                            }
+                            catch { }
+                            Thread.Sleep(25);
+                        }
+                    });
+                }
+
                 int startTick = Environment.TickCount;
                 int windowFirstSeenTick = 0;
                 bool uiaTriedOnce = false;
-                bool uiaTriedSecond = false;
+                bool uiaTriedHydratedWake = false;
                 bool appCmdSentOnce = false;
                 bool spaceFallbackSent = false;
 
-                while (unchecked(Environment.TickCount - startTick) < 13000)
+                try
                 {
-                    Thread.Sleep(340);
-                    try
+                    while (unchecked(Environment.TickCount - startTick) < 13500)
                     {
-                        int sesCnt;
-                        if (TryMatchAndTriggerSmtcSession(player, command, out sesCnt))
+                        Thread.Sleep(280);
+                        try
                         {
-                            if (onReadyWake != null) onReadyWake();
-                            return;
-                        }
-
-                        if (!player.IsWebFallback)
-                        {
-                            if (audio != null && audio.IsAnyAudioSessionActiveForKeywords(player.MatchKeywords))
+                            int sesCnt;
+                            if (TryMatchAndTriggerSmtcSession(player, command, out sesCnt))
                             {
+                                if (launchMinimized)
+                                {
+                                    IntPtr fh, fr;
+                                    if (IsPlayerProcessRunning(player, out fh, out fr) && fh != IntPtr.Zero)
+                                        EnforceMinimizedNoFocus(fh, savedForegroundHwnd);
+                                }
                                 if (onReadyWake != null) onReadyWake();
                                 return;
                             }
 
-                            IntPtr pHwnd, rHwnd;
-                            if (IsPlayerProcessRunning(player, out pHwnd, out rHwnd) && pHwnd != IntPtr.Zero)
+                            if (!player.IsWebFallback)
                             {
-                                if (windowFirstSeenTick == 0) windowFirstSeenTick = Environment.TickCount;
-                                int hydratedMs = unchecked(Environment.TickCount - windowFirstSeenTick);
+                                if (audio != null && audio.IsAnyAudioSessionActiveForKeywords(player.MatchKeywords))
+                                {
+                                    if (launchMinimized)
+                                    {
+                                        IntPtr fh, fr;
+                                        if (IsPlayerProcessRunning(player, out fh, out fr) && fh != IntPtr.Zero)
+                                            EnforceMinimizedNoFocus(fh, savedForegroundHwnd);
+                                    }
+                                    if (onReadyWake != null) onReadyWake();
+                                    return;
+                                }
 
-                                if (!uiaTriedOnce && hydratedMs >= 950)
+                                IntPtr pHwnd, rHwnd;
+                                if (IsPlayerProcessRunning(player, out pHwnd, out rHwnd) && pHwnd != IntPtr.Zero)
                                 {
-                                    uiaTriedOnce = true;
-                                    string dbg1;
-                                    PlayerFavoriteEngine.TryInvokeTransportInPlayerWindow(pHwnd, rHwnd, command, out dbg1);
-                                }
-                                else if (uiaTriedOnce && !uiaTriedSecond && hydratedMs >= 2200)
-                                {
-                                    uiaTriedSecond = true;
-                                    string dbg2;
-                                    if (!PlayerFavoriteEngine.TryInvokeTransportInPlayerWindow(pHwnd, rHwnd, command, out dbg2))
+                                    if (launchMinimized) EnforceMinimizedNoFocus(pHwnd, savedForegroundHwnd);
+                                    if (windowFirstSeenTick == 0) windowFirstSeenTick = Environment.TickCount;
+                                    int hydratedMs = unchecked(Environment.TickCount - windowFirstSeenTick);
+
+                                    if (!uiaTriedOnce && hydratedMs >= 950)
+                                    {
+                                        uiaTriedOnce = true;
+                                        string dbg1;
+                                        if (!PlayerFavoriteEngine.TryInvokeTransportInPlayerWindow(pHwnd, rHwnd, command, out dbg1))
+                                            SendAppCommandPlayToWindow(pHwnd, command);
+                                    }
+                                    else if (uiaTriedOnce && !uiaTriedHydratedWake && hydratedMs >= 2100)
+                                    {
+                                        uiaTriedHydratedWake = true;
+                                        string dbg2;
+                                        bool ok2 = PlayerFavoriteEngine.TryInvokeTransportInPlayerWindow(pHwnd, rHwnd, command, out dbg2);
+                                        if (!ok2 && NativeWin32.IsIconic(pHwnd))
+                                        {
+                                            // If Chromium paused initial React hydration because the window was minimized at frame 0,
+                                            // briefly place it behind at HWND_BOTTOM with SW_SHOWNOACTIVATE (zero focus change!),
+                                            // invoke IA2 Play, and immediately re-minimize via SW_SHOWMINNOACTIVE.
+                                            Interlocked.Exchange(ref suppressMinimizeUntilTick, Environment.TickCount + 520);
+                                            try
+                                            {
+                                                NativeWin32.ShowWindow(pHwnd, NativeWin32.SW_SHOWNOACTIVATE);
+                                                NativeWin32.SetWindowPos(pHwnd, NativeWin32.HWND_BOTTOM, 0, 0, 0, 0,
+                                                    NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE | NativeWin32.SWP_NOOWNERZORDER);
+                                                if (savedForegroundHwnd != IntPtr.Zero && NativeWin32.IsWindow(savedForegroundHwnd))
+                                                    NativeWin32.SetForegroundWindow(savedForegroundHwnd);
+                                                Thread.Sleep(380);
+                                                IntPtr rFresh = MultiPlayerMediaController.FindRenderWidgetChild(pHwnd);
+                                                PlayerFavoriteEngine.TryInvokeTransportInPlayerWindow(pHwnd, rFresh != IntPtr.Zero ? rFresh : rHwnd, command, out dbg2);
+                                            }
+                                            finally
+                                            {
+                                                Interlocked.Exchange(ref suppressMinimizeUntilTick, Environment.TickCount - 10);
+                                                EnforceMinimizedNoFocus(pHwnd, savedForegroundHwnd);
+                                            }
+                                        }
+                                        else if (!ok2)
+                                        {
+                                            SendAppCommandPlayToWindow(pHwnd, command);
+                                        }
+                                    }
+                                    else if (!appCmdSentOnce && hydratedMs >= 3400)
+                                    {
+                                        appCmdSentOnce = true;
                                         SendAppCommandPlayToWindow(pHwnd, command);
-                                }
-                                else if (!appCmdSentOnce && hydratedMs >= 3200)
-                                {
-                                    appCmdSentOnce = true;
-                                    SendAppCommandPlayToWindow(pHwnd, command);
-                                }
-                                else if (!spaceFallbackSent && hydratedMs >= 4200 && command == "play")
-                                {
-                                    spaceFallbackSent = true;
-                                    SendBackgroundSpaceKeyToWindow(pHwnd, rHwnd);
-                                    if (sesCnt == 0)
-                                        NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PLAY_PAUSE);
+                                    }
+                                    else if (!spaceFallbackSent && hydratedMs >= 4400 && command == "play")
+                                    {
+                                        spaceFallbackSent = true;
+                                        SendBackgroundSpaceKeyToWindow(pHwnd, rHwnd);
+                                        if (sesCnt == 0)
+                                            NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PLAY_PAUSE);
+                                    }
                                 }
                             }
                         }
+                        catch { }
                     }
-                    catch { }
+                }
+                finally
+                {
+                    Thread.Sleep(250);
+                    Interlocked.Exchange(ref watcherStopFlag, 1);
                 }
                 if (onReadyWake != null) onReadyWake();
             });
