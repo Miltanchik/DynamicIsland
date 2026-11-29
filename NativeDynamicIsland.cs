@@ -14886,8 +14886,11 @@ namespace DynamicIslandWin
                     if (eqStyleNow == "Волна")
                     {
                         int ptsCount = bars + 2;
-                        PointF[] wavePts1 = new PointF[ptsCount];
-                        PointF[] wavePts2 = new PointF[ptsCount];
+                        if (_compactWavePts1 == null || _compactWavePts1.Length != ptsCount)
+                        {
+                            _compactWavePts1 = new PointF[ptsCount];
+                            _compactWavePts2 = new PointF[ptsCount];
+                        }
                         for (int i = 0; i < ptsCount; i++)
                         {
                             float t = i / (float)(ptsCount - 1);
@@ -14896,18 +14899,20 @@ namespace DynamicIslandWin
                             float amp = _eqBars[bIdx] * env;
                             float s1 = (float)Math.Sin(_eqPhase * 1.35f + i * 1.05f);
                             float s2 = (float)Math.Cos(_eqPhase * 1.05f - i * 0.90f);
-                            wavePts1[i] = new PointF(startX + totalEqW * t, cy + s1 * amp * (maxBarH * 0.52f));
-                            wavePts2[i] = new PointF(startX + totalEqW * t, cy + s2 * amp * (maxBarH * 0.38f));
+                            _compactWavePts1[i] = new PointF(startX + totalEqW * t, cy + s1 * amp * (maxBarH * 0.52f));
+                            _compactWavePts2[i] = new PointF(startX + totalEqW * t, cy + s2 * amp * (maxBarH * 0.38f));
                         }
                         using (var glowPen = new Pen(Color.FromArgb((int)(alpha * 0.48f), eq2.R, eq2.G, eq2.B), 2.3f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                         using (var corePen = new Pen(eq1, 1.55f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                         {
-                            g.DrawCurve(glowPen, wavePts2, 0.48f);
-                            g.DrawCurve(corePen, wavePts1, 0.48f);
+                            g.DrawCurve(glowPen, _compactWavePts2, 0.48f);
+                            g.DrawCurve(corePen, _compactWavePts1, 0.48f);
                         }
                     }
                     else
                     {
+                        if (_tsTempBr1 == null) _tsTempBr1 = new SolidBrush(Color.White);
+                        if (_tsTempBr2 == null) _tsTempBr2 = new SolidBrush(Color.White);
                         for (int i = 0; i < bars; i++)
                         {
                             float t = bars > 1 ? (i / (float)(bars - 1)) : 0f;
@@ -14921,36 +14926,39 @@ namespace DynamicIslandWin
                                 float lift = (level - 0.12f) * (maxBarH * 0.58f);
                                 float topDotY = cy + maxBarH * 0.26f - lift - dotD * 0.5f;
                                 var dotRc = new RectangleF(bx - 0.5f, topDotY, dotD, dotD);
-                                using (var dBr = new SolidBrush(cBar))
-                                using (var baseBr = new SolidBrush(Color.FromArgb((int)(alpha * 0.34f), cBar.R, cBar.G, cBar.B)))
-                                {
-                                    g.FillEllipse(baseBr, bx - 0.2f, cy + maxBarH * 0.30f, barW, barW);
-                                    g.FillEllipse(dBr, dotRc);
-                                    if (hasCustomBg) g.DrawEllipse(shadowPen, dotRc);
-                                }
+                                _tsTempBr1.Color = cBar;
+                                _tsTempBr2.Color = Color.FromArgb((int)(alpha * 0.34f), cBar.R, cBar.G, cBar.B);
+                                g.FillEllipse(_tsTempBr2, bx - 0.2f, cy + maxBarH * 0.30f, barW, barW);
+                                g.FillEllipse(_tsTempBr1, dotRc);
+                                if (hasCustomBg) g.DrawEllipse(shadowPen, dotRc);
                             }
                             else if (eqStyleNow == "Зеркальный")
                             {
                                 float halfH = Math.Max(1.6f, level * maxBarH * 0.50f);
                                 var upRc = new RectangleF(bx, cy - halfH - 0.5f, barW, halfH);
                                 var dnRc = new RectangleF(bx, cy + 0.5f, barW, halfH);
-                                using (var upBr = new SolidBrush(cBar))
-                                using (var dnBr = new SolidBrush(Color.FromArgb((int)(alpha * 0.68f), cBar.R, cBar.G, cBar.B)))
-                                {
-                                    g.FillRectangle(upBr, upRc);
-                                    g.FillRectangle(dnBr, dnRc);
-                                }
+                                _tsTempBr1.Color = cBar;
+                                _tsTempBr2.Color = Color.FromArgb((int)(alpha * 0.68f), cBar.R, cBar.G, cBar.B);
+                                g.FillRectangle(_tsTempBr1, upRc);
+                                g.FillRectangle(_tsTempBr2, dnRc);
                             }
-                            else // "Столбики" (Classic vertical bars anchored at bottom with smooth falloff)
+                            else // "Столбики"
                             {
                                 float bh = Math.Max(2.8f, level * maxBarH);
                                 float bottomY = cy + maxBarH * 0.48f;
-                                var barRc = new RectangleF(bx, bottomY - bh, barW, bh);
-                                using (GraphicsPath bp = CreateRoundedRectPath(barRc, barW * 0.48f))
-                                using (var bBr = new SolidBrush(cBar))
+                                _tsTempBr1.Color = cBar;
+                                float capD = Math.Min(barW, bh);
+                                g.FillEllipse(_tsTempBr1, bx, bottomY - bh, barW, capD);
+                                if (bh > capD)
                                 {
-                                    g.FillPath(bBr, bp);
-                                    if (hasCustomBg) g.DrawPath(shadowPen, bp);
+                                    g.FillRectangle(_tsTempBr1, bx, bottomY - bh + capD * 0.5f, barW, bh - capD);
+                                    g.FillEllipse(_tsTempBr1, bx, bottomY - capD, barW, capD);
+                                }
+                                if (hasCustomBg)
+                                {
+                                    var barRc = new RectangleF(bx, bottomY - bh, barW, bh);
+                                    using (GraphicsPath bp = CreateRoundedRectPath(barRc, barW * 0.48f))
+                                        g.DrawPath(shadowPen, bp);
                                 }
                             }
                         }
@@ -14980,10 +14988,12 @@ namespace DynamicIslandWin
                     {
                         if (_currentMedia.CoverBitmap != null)
                         {
-                            Region oldClip = g.Clip;
-                            g.SetClip(cp);
-                            SafeDrawImage(g, _currentMedia.CoverBitmap, covRc);
-                            g.Clip = oldClip;
+                            using (Region oldClip = g.Clip)
+                            {
+                                g.SetClip(cp);
+                                SafeDrawImage(g, _currentMedia.CoverBitmap, covRc);
+                                g.Clip = oldClip;
+                            }
                         }
                         else
                         {
@@ -15018,9 +15028,8 @@ namespace DynamicIslandWin
             _rcPageLeftArrow = new RectangleF(pill.Left + 2.5f, midY, arrowW, arrowH);
             _rcPageRightArrow = new RectangleF(pill.Right - arrowW - 2.5f, midY, arrowW, arrowH);
 
-            Point localCursor = PointToClient(Cursor.Position);
-            bool hoverL = _rcPageLeftArrow.Contains(localCursor.X, localCursor.Y);
-            bool hoverR = _rcPageRightArrow.Contains(localCursor.X, localCursor.Y);
+            bool hoverL = _rcPageLeftArrow.Contains(_clientCursorPt);
+            bool hoverR = _rcPageRightArrow.Contains(_clientCursorPt);
 
             DrawSingleEdgeChevron(g, _rcPageLeftArrow, true, hoverL, alpha);
             DrawSingleEdgeChevron(g, _rcPageRightArrow, false, hoverR, alpha);
@@ -15130,7 +15139,8 @@ namespace DynamicIslandWin
                     g.DrawPath(penCard, gp);
                 }
 
-                var items = _screenshotVault.GetSnapshotList();
+                _screenshotVault.FillSnapshotList(_reusableVaultList);
+                var items = _reusableVaultList;
                 if (items.Count == 0)
                 {
                     DrawContrastText(g, "Сделайте скриншот (Win + Shift + S или PrtScn) — он мгновенно появится здесь для перетаскивания",
@@ -15154,10 +15164,13 @@ namespace DynamicIslandWin
                     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     g.CompositingQuality = CompositingQuality.HighQuality;
 
-                    using (var thumbWrap = new ImageAttributes())
+                    if (_thumbWrapAttrs == null)
+                    {
+                        _thumbWrapAttrs = new ImageAttributes();
+                        _thumbWrapAttrs.SetWrapMode(WrapMode.TileFlipXY);
+                    }
                     using (var thumbMatte = new SolidBrush(Color.FromArgb((int)(alpha * 0.88f), 7, 9, 14)))
                     {
-                        thumbWrap.SetWrapMode(WrapMode.TileFlipXY);
                         for (int i = 0; i < maxShow; i++)
                         {
                             var it = items[i];
@@ -15169,52 +15182,51 @@ namespace DynamicIslandWin
                                 g.FillPath(thumbMatte, tp);
                                 if (it.Thumbnail != null && it.Thumbnail.Width > 0 && it.Thumbnail.Height > 0)
                                 {
-                                    Region prevC = g.Clip;
-                                    g.SetClip(tp);
-                                    try
+                                    using (Region prevC = g.Clip)
                                     {
-                                        float bw = it.Thumbnail.Width;
-                                        float bh = it.Thumbnail.Height;
-                                        float imgAspect = bw / Math.Max(1f, bh);
-                                        float cardAspect = tRc.Width / Math.Max(1f, tRc.Height);
-                                        float ratioDiff = imgAspect / Math.Max(0.05f, cardAspect);
-
-                                        // Aspect-preserving render: NEVER stretch!
-                                        // Close aspect ratios (0.68x .. 1.48x) use crisp center-crop (aspect-fill);
-                                        // wide/tall snippets use centered aspect-fit so 100% of text/UI stays sharp & readable.
-                                        RectangleF dstRect = tRc;
-                                        RectangleF srcRect = new RectangleF(0, 0, bw, bh);
-                                        if (ratioDiff >= 0.68f && ratioDiff <= 1.48f)
+                                        g.SetClip(tp);
+                                        try
                                         {
-                                            if (imgAspect > cardAspect)
+                                            float bw = it.Thumbnail.Width;
+                                            float bh = it.Thumbnail.Height;
+                                            float imgAspect = bw / Math.Max(1f, bh);
+                                            float cardAspect = tRc.Width / Math.Max(1f, tRc.Height);
+                                            float ratioDiff = imgAspect / Math.Max(0.05f, cardAspect);
+
+                                            RectangleF dstRect = tRc;
+                                            RectangleF srcRect = new RectangleF(0, 0, bw, bh);
+                                            if (ratioDiff >= 0.68f && ratioDiff <= 1.48f)
                                             {
-                                                float cropW = bh * cardAspect;
-                                                srcRect = new RectangleF((bw - cropW) * 0.5f, 0f, cropW, bh);
+                                                if (imgAspect > cardAspect)
+                                                {
+                                                    float cropW = bh * cardAspect;
+                                                    srcRect = new RectangleF((bw - cropW) * 0.5f, 0f, cropW, bh);
+                                                }
+                                                else
+                                                {
+                                                    float cropH = bw / cardAspect;
+                                                    srcRect = new RectangleF(0f, (bh - cropH) * 0.5f, bw, cropH);
+                                                }
                                             }
                                             else
                                             {
-                                                float cropH = bw / cardAspect;
-                                                srcRect = new RectangleF(0f, (bh - cropH) * 0.5f, bw, cropH);
+                                                float fitScale = Math.Min(tRc.Width / bw, tRc.Height / bh);
+                                                float dw = Math.Max(1f, bw * fitScale);
+                                                float dh = Math.Max(1f, bh * fitScale);
+                                                dstRect = new RectangleF(tRc.X + (tRc.Width - dw) * 0.5f, tRc.Y + (tRc.Height - dh) * 0.5f, dw, dh);
                                             }
-                                        }
-                                        else
-                                        {
-                                            float fitScale = Math.Min(tRc.Width / bw, tRc.Height / bh);
-                                            float dw = Math.Max(1f, bw * fitScale);
-                                            float dh = Math.Max(1f, bh * fitScale);
-                                            dstRect = new RectangleF(tRc.X + (tRc.Width - dw) * 0.5f, tRc.Y + (tRc.Height - dh) * 0.5f, dw, dh);
-                                        }
 
-                                        PointF[] dstPts = new PointF[]
-                                        {
-                                            new PointF(dstRect.Left, dstRect.Top),
-                                            new PointF(dstRect.Right, dstRect.Top),
-                                            new PointF(dstRect.Left, dstRect.Bottom)
-                                        };
-                                        g.DrawImage(it.Thumbnail, dstPts, srcRect, GraphicsUnit.Pixel, thumbWrap);
+                                            PointF[] dstPts = new PointF[]
+                                            {
+                                                new PointF(dstRect.Left, dstRect.Top),
+                                                new PointF(dstRect.Right, dstRect.Top),
+                                                new PointF(dstRect.Left, dstRect.Bottom)
+                                            };
+                                            g.DrawImage(it.Thumbnail, dstPts, srcRect, GraphicsUnit.Pixel, _thumbWrapAttrs);
+                                        }
+                                        catch { }
+                                        finally { g.Clip = prevC; }
                                     }
-                                    catch { }
-                                    finally { g.Clip = prevC; }
                                 }
                                 using (var tPen = new Pen(it.IsSelected ? Color.FromArgb(alpha, 56, 189, 248) : cardBorder, it.IsSelected ? 1.8f : 1f))
                                     g.DrawPath(tPen, tp);
@@ -15355,8 +15367,8 @@ namespace DynamicIslandWin
                 {
                     float expRadius = Math.Max(12f, _config.corner_radius);
                     using (GraphicsPath clipCap = CreateRoundedRectPath(pill, expRadius))
+                    using (Region prevClip = g.Clip)
                     {
-                        Region prevClip = g.Clip;
                         g.SetClip(clipCap);
 
                         int barCount = Math.Max(8, Math.Min(_expEqBars.Length, _config.exp_eq_bar_count));
@@ -15370,8 +15382,11 @@ namespace DynamicIslandWin
                         if (expEqStyle == "Волна")
                         {
                             int wCount = barCount + 2;
-                            PointF[] w1 = new PointF[wCount];
-                            PointF[] w2 = new PointF[wCount];
+                            if (_expWavePts1 == null || _expWavePts1.Length != wCount)
+                            {
+                                _expWavePts1 = new PointF[wCount];
+                                _expWavePts2 = new PointF[wCount];
+                            }
                             float baseWaveY = pill.Bottom - Math.Max(12f, maxEqH * 0.42f);
                             for (int i = 0; i < wCount; i++)
                             {
@@ -15379,14 +15394,14 @@ namespace DynamicIslandWin
                                 float env = (float)Math.Sin(t * Math.PI);
                                 int sIdx = Math.Max(0, Math.Min(_expEqBars.Length - 1, (int)Math.Round(t * (barCount - 1))));
                                 float amp = _expEqBars[sIdx] * env;
-                                w1[i] = new PointF(eqLeft + eqSpan * t, baseWaveY + (float)Math.Sin(_eqPhase * 1.25f + i * 0.55f) * amp * (maxEqH * 0.50f));
-                                w2[i] = new PointF(eqLeft + eqSpan * t, baseWaveY + (float)Math.Cos(_eqPhase * 0.95f - i * 0.48f) * amp * (maxEqH * 0.36f));
+                                _expWavePts1[i] = new PointF(eqLeft + eqSpan * t, baseWaveY + (float)Math.Sin(_eqPhase * 1.25f + i * 0.55f) * amp * (maxEqH * 0.50f));
+                                _expWavePts2[i] = new PointF(eqLeft + eqSpan * t, baseWaveY + (float)Math.Cos(_eqPhase * 0.95f - i * 0.48f) * amp * (maxEqH * 0.36f));
                             }
                             float coreStroke = Math.Max(1.6f, barW * 0.46f);
                             if (eqGlow)
                             {
                                 using (var pOuterGlow = new Pen(Color.FromArgb(Math.Max(8, eqBaseAlpha / 3), eqC2.R, eqC2.G, eqC2.B), coreStroke + 3.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                                    g.DrawCurve(pOuterGlow, w1, 0.46f);
+                                    g.DrawCurve(pOuterGlow, _expWavePts1, 0.46f);
                             }
                             using (var lgWave = new LinearGradientBrush(new PointF(eqLeft, baseWaveY), new PointF(eqRight, baseWaveY), eqC1, eqThreeStops ? eqC3 : eqC2))
                             {
@@ -15402,13 +15417,15 @@ namespace DynamicIslandWin
                                 using (var pSec = new Pen(Color.FromArgb(Math.Max(10, (int)(eqBaseAlpha * 0.52f)), eqC2.R, eqC2.G, eqC2.B), Math.Max(1.2f, coreStroke * 0.78f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                                 using (var pCore = new Pen(lgWave, coreStroke) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                                 {
-                                    g.DrawCurve(pSec, w2, 0.46f);
-                                    g.DrawCurve(pCore, w1, 0.46f);
+                                    g.DrawCurve(pSec, _expWavePts2, 0.46f);
+                                    g.DrawCurve(pCore, _expWavePts1, 0.46f);
                                 }
                             }
                         }
                         else
                         {
+                            if (_tsTempBr1 == null) _tsTempBr1 = new SolidBrush(Color.White);
+                            if (_tsTempBr2 == null) _tsTempBr2 = new SolidBrush(Color.White);
                             float mirrorMidY = pill.Bottom - Math.Max(14f, maxEqH * 0.52f);
                             for (int i = 0; i < barCount; i++)
                             {
@@ -15428,16 +15445,24 @@ namespace DynamicIslandWin
                                     var trRc = new RectangleF(bx, pill.Bottom - dSz - 2f, dSz, dSz);
                                     if (eqGlow)
                                     {
-                                        using (var gBr = new SolidBrush(Color.FromArgb(Math.Max(6, eqBaseAlpha / 4), cBlend.R, cBlend.G, cBlend.B)))
-                                            g.FillEllipse(gBr, RectangleF.Inflate(dRc, 2.2f, 2.2f));
+                                        _tsTempBr2.Color = Color.FromArgb(Math.Max(6, eqBaseAlpha / 4), cBlend.R, cBlend.G, cBlend.B);
+                                        g.FillEllipse(_tsTempBr2, RectangleF.Inflate(dRc, 2.2f, 2.2f));
                                     }
-                                    using (GraphicsPath dp = CreateRoundedRectPath(dRc, dSz * 0.5f * eqRoundNorm))
-                                    using (GraphicsPath tp = CreateRoundedRectPath(trRc, dSz * 0.5f * eqRoundNorm))
-                                    using (var dBr = new SolidBrush(cBlend))
-                                    using (var trBr = new SolidBrush(Color.FromArgb(Math.Max(6, eqBaseAlpha / 4), cBlend.R, cBlend.G, cBlend.B)))
+                                    _tsTempBr1.Color = cBlend;
+                                    _tsTempBr2.Color = Color.FromArgb(Math.Max(6, eqBaseAlpha / 4), cBlend.R, cBlend.G, cBlend.B);
+                                    if (eqRoundNorm >= 0.7f)
                                     {
-                                        g.FillPath(trBr, tp);
-                                        g.FillPath(dBr, dp);
+                                        g.FillEllipse(_tsTempBr2, trRc);
+                                        g.FillEllipse(_tsTempBr1, dRc);
+                                    }
+                                    else
+                                    {
+                                        using (GraphicsPath dp = CreateRoundedRectPath(dRc, dSz * 0.5f * eqRoundNorm))
+                                        using (GraphicsPath tp = CreateRoundedRectPath(trRc, dSz * 0.5f * eqRoundNorm))
+                                        {
+                                            g.FillPath(_tsTempBr2, tp);
+                                            g.FillPath(_tsTempBr1, dp);
+                                        }
                                     }
                                 }
                                 else if (expEqStyle == "Зеркальный")
@@ -15447,16 +15472,16 @@ namespace DynamicIslandWin
                                     var dnRc = new RectangleF(bx, mirrorMidY + 0.5f, barW, halfH);
                                     if (eqGlow)
                                     {
-                                        using (var gBr = new SolidBrush(Color.FromArgb(Math.Max(6, eqBaseAlpha / 5), cBlend.R, cBlend.G, cBlend.B)))
-                                            g.FillRectangle(gBr, bx - 1.2f, upRc.Y - 1.2f, barW + 2.4f, halfH * 2f + 3.4f);
+                                        _tsTempBr2.Color = Color.FromArgb(Math.Max(6, eqBaseAlpha / 5), cBlend.R, cBlend.G, cBlend.B);
+                                        g.FillRectangle(_tsTempBr2, bx - 1.2f, upRc.Y - 1.2f, barW + 2.4f, halfH * 2f + 3.4f);
                                     }
+                                    _tsTempBr1.Color = cBlend;
+                                    _tsTempBr2.Color = Color.FromArgb(Math.Max(8, (int)(eqBaseAlpha * 0.48f)), cBlend.R, cBlend.G, cBlend.B);
                                     using (GraphicsPath upP = CreateRoundedRectPath(upRc, cornerR))
                                     using (GraphicsPath dnP = CreateRoundedRectPath(dnRc, cornerR))
-                                    using (var bUp = new SolidBrush(cBlend))
-                                    using (var bDn = new SolidBrush(Color.FromArgb(Math.Max(8, (int)(eqBaseAlpha * 0.48f)), cBlend.R, cBlend.G, cBlend.B)))
                                     {
-                                        g.FillPath(bUp, upP);
-                                        g.FillPath(bDn, dnP);
+                                        g.FillPath(_tsTempBr1, upP);
+                                        g.FillPath(_tsTempBr2, dnP);
                                     }
                                 }
                                 else // "Столбики"
@@ -15466,8 +15491,8 @@ namespace DynamicIslandWin
                                     var bRc = new RectangleF(bx, by, barW, bh);
                                     if (eqGlow)
                                     {
-                                        using (var gBr = new SolidBrush(Color.FromArgb(Math.Max(6, eqBaseAlpha / 5), cBlend.R, cBlend.G, cBlend.B)))
-                                            g.FillRectangle(gBr, bx - 1.3f, by - 1.3f, barW + 2.6f, bh + 2.0f);
+                                        _tsTempBr2.Color = Color.FromArgb(Math.Max(6, eqBaseAlpha / 5), cBlend.R, cBlend.G, cBlend.B);
+                                        g.FillRectangle(_tsTempBr2, bx - 1.3f, by - 1.3f, barW + 2.6f, bh + 2.0f);
                                     }
                                     Color botFade = Color.FromArgb(Math.Max(8, (int)(eqBaseAlpha * 0.28f)), cBlend.R, cBlend.G, cBlend.B);
                                     using (GraphicsPath bp = CreateRoundedRectPath(bRc, cornerR))
@@ -15557,7 +15582,7 @@ namespace DynamicIslandWin
                     float spokeW = Math.Max(1.4f, Math.Min(4.2f, _config.exp_eq_thickness_px * 0.45f));
                     LineCap cap = eqRoundNorm > 0.35f ? LineCap.Round : LineCap.Flat;
 
-                    Region prevMediaClip = g.Clip;
+                    using (Region prevMediaClip = g.Clip)
                     using (GraphicsPath mediaClip = CreateRoundedRectPath(mediaCardRc, 16f))
                     {
                         g.SetClip(mediaClip);
@@ -15592,10 +15617,12 @@ namespace DynamicIslandWin
                 {
                     if (_currentMedia.CoverBitmap != null)
                     {
-                        Region oldClip = g.Clip;
-                        g.SetClip(cp);
-                        SafeDrawImage(g, _currentMedia.CoverBitmap, coverRc);
-                        g.Clip = oldClip;
+                        using (Region oldClip = g.Clip)
+                        {
+                            g.SetClip(cp);
+                            SafeDrawImage(g, _currentMedia.CoverBitmap, coverRc);
+                            g.Clip = oldClip;
+                        }
                     }
                     else
                     {
