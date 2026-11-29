@@ -12059,6 +12059,18 @@ namespace DynamicIslandWin
             }
             else if (e.Button == MouseButtons.Right)
             {
+                if (_expandedPage == 1)
+                {
+                    foreach (var kv in _vaultThumbRects)
+                    {
+                        if (kv.Key.Contains(pt) && kv.Value != null && File.Exists(kv.Value.FilePath))
+                        {
+                            try { Process.Start(new ProcessStartInfo(kv.Value.FilePath) { UseShellExecute = true }); } catch { }
+                            return;
+                        }
+                    }
+                    return;
+                }
                 if (_rcExpandedMicBtn.Width > 0 && _rcExpandedMicBtn.Contains(pt))
                 {
                     _audio.ToggleMicrophoneMute();
@@ -12249,8 +12261,7 @@ namespace DynamicIslandWin
 
         private void CycleExpandedPage(int dir)
         {
-            const int totalPages = 2;
-            _expandedPage = (_expandedPage + dir + totalPages) % totalPages;
+            _expandedPage = (_expandedPage + dir + ExpandedPageCount) % ExpandedPageCount;
             _collapseTimer.Stop();
             if (_mode != IslandMode.Expanded)
                 ExpandIsland();
@@ -13552,7 +13563,7 @@ namespace DynamicIslandWin
             // 2) Far Right: Custom Multi-Style Equalizer (Столбики / Точки / Волна / Зеркальный)
             float eqTotalW = 0f;
             string eqStyleNow = _config.eq_style ?? "Столбики";
-            if ((_mode != IslandMode.Expanded || _expandedPage != 1) && eqStyleNow != "Выкл" && eqStyleNow != "Off")
+            if (eqStyleNow != "Выкл" && eqStyleNow != "Off")
             {
                 Color eq1, eq2;
                 GetEqualizerColors(alpha, out eq1, out eq2);
@@ -13709,6 +13720,22 @@ namespace DynamicIslandWin
 
             DrawSingleEdgeChevron(g, _rcPageLeftArrow, true, hoverL, alpha);
             DrawSingleEdgeChevron(g, _rcPageRightArrow, false, hoverR, alpha);
+
+            // Dynamic page dots indicator (strictly ExpandedPageCount = 2)
+            float dotSz = 4.6f;
+            float dotGap = 5.5f;
+            float totalDotsW = ExpandedPageCount * dotSz + (ExpandedPageCount - 1) * dotGap;
+            float dx = pill.Left + (pill.Width - totalDotsW) * 0.5f;
+            float dy = pill.Bottom - 5.8f;
+            int activePg = Math.Max(0, Math.Min(ExpandedPageCount - 1, _expandedPage));
+            for (int p = 0; p < ExpandedPageCount; p++)
+            {
+                bool isAct = (p == activePg);
+                using (var db = new SolidBrush(Color.FromArgb((int)(alpha * (isAct ? 0.78f : 0.24f)), 245, 247, 255)))
+                {
+                    g.FillEllipse(db, dx + p * (dotSz + dotGap), dy, dotSz, dotSz);
+                }
+            }
         }
 
         private static void DrawSingleEdgeChevron(Graphics g, RectangleF rc, bool isLeft, bool hovered, int alpha)
@@ -13987,8 +14014,8 @@ namespace DynamicIslandWin
                 }
                 else
                 {
-                    string statusLine = string.Format("{0}   •   {1}   •   Страница 3/3 (Alt+Space — Призрак)",
-                        _microTelemetry.FormatNeonTelemetryLine(), _updater.StatusText);
+                    string statusLine = string.Format("{0}   •   {1}   •   Страница {2}/{3} (Alt+Space — Призрак)",
+                        _microTelemetry.FormatNeonTelemetryLine(), _updater.StatusText, _expandedPage + 1, ExpandedPageCount);
                     DrawContrastText(g, statusLine, _fontSmall, colMuted, footerRc, _sfCenter);
                 }
             }
@@ -14016,7 +14043,7 @@ namespace DynamicIslandWin
             float eqRoundNorm = Math.Max(0f, Math.Min(1f, _config.exp_eq_roundness_pct / 100f));
             float eqHeightNorm = Math.Max(0.35f, Math.Min(1.80f, _config.exp_eq_height_pct / 100f));
 
-            if ((_mode != IslandMode.Expanded || _expandedPage != 1) && expEqStyle != "Выкл" && expEqStyle != "Off")
+            if (expEqStyle != "Выкл" && expEqStyle != "Off")
             {
                 GetExpandedEqualizerPalette(eqBaseAlpha, out eqC1, out eqC2, out eqC3, out eqThreeStops);
 
