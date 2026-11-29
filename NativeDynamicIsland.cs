@@ -13688,15 +13688,8 @@ namespace DynamicIslandWin
             float ratio = Math.Max(0f, Math.Min(1f, (x - _rcVolSlider.X) / _rcVolSlider.Width));
             int newVol = (int)Math.Round(ratio * 100f);
             _displayVolume = newVol;  // Instant visual feedback
-            RenderLayeredFrame();
-            // Coalesce WASAPI calls to max 1 per 20ms to avoid lag
-            int now = Environment.TickCount;
-            if (unchecked(now - _pendingVolumeSetMs) >= 20)
-            {
-                _pendingVolumeSetMs = now;
-                int volSnap = newVol;
-                ThreadPool.QueueUserWorkItem(_ => { try { _audio.SetVolume(volSnap); } catch { } });
-            }
+            _audio.SetVolume(newVol); // Non-blocking MTA queue (0ms)
+            RenderDragThrottled();
         }
 
         protected override void OnDragEnter(DragEventArgs drgevent)
@@ -13894,7 +13887,12 @@ namespace DynamicIslandWin
 
         private void LaunchPinnedApp(PinnedAppItem item)
         {
-            try { Process.Start(new ProcessStartInfo(item.target_path) { UseShellExecute = true }); } catch { }
+            if (item == null || string.IsNullOrWhiteSpace(item.target_path)) return;
+            string target = item.target_path;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { using (Process.Start(new ProcessStartInfo(target) { UseShellExecute = true })) { } } catch { }
+            });
         }
 
         private void ShowDockContextMenu(PinnedAppItem item, Point screenPt)
@@ -13953,6 +13951,7 @@ namespace DynamicIslandWin
                     _collapseTimer.Start();
                 }
                 AssertIslandTopMostSafe(false, false);
+                try { BeginInvoke((MethodInvoker)delegate { try { menu.Dispose(); } catch { } }); } catch { }
             };
             menu.ShowAt(screenPt);
         }
@@ -14027,30 +14026,98 @@ namespace DynamicIslandWin
             }
         }
 
-        private Bitmap GetAppIconBitmap(string path)
+        private void PrewarmPinnedAppIconsAsync()
         {
-            if (_iconCache.ContainsKey(path)) return _iconCache[path];
+            if (_config == null || _config.pinned_apps == null || _config.pinned_apps.Count == 0) return;
+            var paths = new List<string>(_config.pinned_apps.Count);
+            for (int i = 0; i < _config.pinned_apps.Count; i++)
+            {
+                string p = _config.pinned_apps[i].target_path;
+                if (!string.IsNullOrWhiteSpace(p)) paths.Add(p);
+            }
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                for (int i = 0; i < paths.Count && !_disposing; i++)
+                    LoadAppIconSyncToCache(paths[i]);
+                if (!_disposing && IsHandleCreated)
+                {
+                    _bgStateDirty = true;
+                    WakeRenderLoop();
+                }
+            });
+        }
+
+        private void LoadAppIconSyncToCache(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            lock (_iconLock)
+            {
+                if (_iconCache.ContainsKey(path)) return;
+            }
             Bitmap bmp = null;
             try
             {
-                if (File.Exists(path))
+                if (!path.StartsWith("http", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
                 {
-                    Icon ico = Icon.ExtractAssociatedIcon(path);
-                    if (ico != null)
+                    using (Icon ico = Icon.ExtractAssociatedIcon(path))
                     {
-                        bmp = new Bitmap(22, 22, PixelFormat.Format32bppPArgb);
-                        using (Graphics g = Graphics.FromImage(bmp))
+                        if (ico != null)
                         {
-                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            g.DrawIcon(ico, new Rectangle(0, 0, 22, 22));
+                            bmp = new Bitmap(22, 22, PixelFormat.Format32bppPArgb);
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                g.DrawIcon(ico, new Rectangle(0, 0, 22, 22));
+                            }
                         }
-                        ico.Dispose();
                     }
                 }
             }
             catch { }
-            _iconCache[path] = bmp;
-            return bmp;
+            lock (_iconLock)
+            {
+                if (_iconCache.Count >= 64)
+                {
+                    foreach (var kv in _iconCache)
+                    {
+                        if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
+                    }
+                    _iconCache.Clear();
+                }
+                _iconCache[path] = bmp;
+                _iconPending.Remove(path);
+            }
+        }
+
+        private Bitmap GetAppIconBitmap(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            bool shouldQueue = false;
+            lock (_iconLock)
+            {
+                Bitmap cached;
+                if (_iconCache.TryGetValue(path, out cached))
+                    return cached;
+                if (!_iconPending.Contains(path))
+                {
+                    _iconPending.Add(path);
+                    shouldQueue = true;
+                }
+            }
+            if (shouldQueue)
+            {
+                string pathCopy = path;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    LoadAppIconSyncToCache(pathCopy);
+                    if (!_disposing && IsHandleCreated)
+                    {
+                        _bgStateDirty = true;
+                        WakeRenderLoop();
+                    }
+                });
+            }
+            return null;
         }        // ---------------------------------------------------------------------
         // Apple Modern Minimalism Bento Renderer (Vector Icons + Zero-Copy DIB)
         // ---------------------------------------------------------------------
