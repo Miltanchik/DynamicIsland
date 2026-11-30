@@ -2856,98 +2856,147 @@ namespace DynamicIslandWin
             if (snap == null) return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string stem = snap.AppId ?? "";
-                if (stem.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    stem = stem.Substring(0, stem.Length - 4);
-
-                var pidSet = new HashSet<uint>();
                 try
                 {
-                    if (!string.IsNullOrEmpty(stem))
+                    string appLow = (snap.AppId ?? "").ToLowerInvariant() + " " + (snap.DisplayAppName ?? "").ToLowerInvariant();
+                    bool isYandex = appLow.Contains("яндекс") || appLow.Contains("yandex");
+                    bool isSpotify = appLow.Contains("spotify");
+
+                    // 1) Fast path via FindPlayerWindowSafe (handles normal, minimized/IsIconic, UWP ApplicationFrameWindow, and Electron windows)
+                    string foundTitle;
+                    IntPtr foundRender;
+                    IntPtr cachedOrFound = FindPlayerWindowSafe(snap, isSpotify, isYandex, out foundTitle, out foundRender);
+                    if (cachedOrFound != IntPtr.Zero && NativeWin32.IsWindow(cachedOrFound))
                     {
-                        Process[] ps1 = Process.GetProcessesByName(stem);
-                        try
+                        bool wasVisible = NativeWin32.IsWindowVisible(cachedOrFound);
+                        NativeWin32.ForceForegroundWindow(cachedOrFound);
+                        if (wasVisible || NativeWin32.IsWindowVisible(cachedOrFound))
                         {
-                            for (int i = 0; i < ps1.Length; i++)
-                            {
-                                pidSet.Add((uint)ps1[i].Id);
-                                if (string.IsNullOrEmpty(snap.ExecutablePath))
-                                {
-                                    try { snap.ExecutablePath = ps1[i].MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
-                                }
-                            }
+                            Thread.Sleep(70);
+                            if (NativeWin32.IsWindowVisible(cachedOrFound) && !NativeWin32.IsIconic(cachedOrFound))
+                                return;
                         }
-                        finally { DisposeProcessArray(ps1); }
                     }
-                    if (pidSet.Count == 0 && (snap.DisplayAppName.Contains("Яндекс") || stem.IndexOf("yandex", StringComparison.OrdinalIgnoreCase) >= 0))
+
+                    string stem = snap.AppId ?? "";
+                    if (stem.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        stem = stem.Substring(0, stem.Length - 4);
+
+                    var pidSet = new HashSet<uint>();
+                    try
                     {
-                        Process[] ps2 = Process.GetProcessesByName("Яндекс Музыка");
-                        try
+                        if (!string.IsNullOrEmpty(stem))
                         {
-                            for (int i = 0; i < ps2.Length; i++)
+                            Process[] ps1 = Process.GetProcessesByName(stem);
+                            try
                             {
-                                pidSet.Add((uint)ps2[i].Id);
-                                if (string.IsNullOrEmpty(snap.ExecutablePath))
+                                for (int i = 0; i < ps1.Length; i++)
                                 {
-                                    try { snap.ExecutablePath = ps2[i].MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                    pidSet.Add((uint)ps1[i].Id);
+                                    if (string.IsNullOrEmpty(snap.ExecutablePath))
+                                    {
+                                        try { snap.ExecutablePath = ps1[i].MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                    }
                                 }
                             }
+                            finally { DisposeProcessArray(ps1); }
                         }
-                        finally { DisposeProcessArray(ps2); }
+                        if (pidSet.Count == 0 && isYandex)
+                        {
+                            foreach (string yn in new[] { "Яндекс Музыка", "YandexMusic" })
+                            {
+                                Process[] ps2 = Process.GetProcessesByName(yn);
+                                try
+                                {
+                                    for (int i = 0; i < ps2.Length; i++)
+                                    {
+                                        pidSet.Add((uint)ps2[i].Id);
+                                        if (string.IsNullOrEmpty(snap.ExecutablePath))
+                                        {
+                                            try { snap.ExecutablePath = ps2[i].MainModule.FileName; _exePathCache[snap.AppId] = snap.ExecutablePath; } catch { }
+                                        }
+                                    }
+                                }
+                                finally { DisposeProcessArray(ps2); }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    IntPtr bestVisibleOrIconicHwnd = IntPtr.Zero;
+                    IntPtr bestHiddenMainHwnd = IntPtr.Zero;
+                    int bestScore = 0;
+
+                    if (pidSet.Count > 0)
+                    {
+                        NativeWin32.EnumWindows((hWnd, lParam) =>
+                        {
+                            uint pid;
+                            NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
+                            if (!pidSet.Contains(pid)) return true;
+
+                            var cls = new StringBuilder(256);
+                            NativeWin32.GetClassName(hWnd, cls, 256);
+                            string clsName = cls.ToString();
+                            if (clsName == "Chrome_WidgetWin_0" || clsName == "IME" || clsName == "MSCTFIME UI") return true;
+
+                            var txt = new StringBuilder(256);
+                            NativeWin32.GetWindowText(hWnd, txt, 256);
+                            string title = txt.ToString();
+
+                            NativeWin32.RECT rc;
+                            NativeWin32.GetWindowRect(hWnd, out rc);
+                            int w = rc.Right - rc.Left;
+                            int h = rc.Bottom - rc.Top;
+                            bool vis = NativeWin32.IsWindowVisible(hWnd);
+                            bool iconic = NativeWin32.IsIconic(hWnd);
+
+                            bool isMainClass = clsName.Contains("Chrome_WidgetWin_1") || clsName.Contains("Qt") ||
+                                               clsName.Contains("AIMP") || clsName == "ApplicationFrameWindow" ||
+                                               clsName.Contains("WinUIDesktopWin32WindowClass");
+
+                            if (vis && (iconic || (w >= 160 && h >= 120)))
+                            {
+                                int sc = (iconic ? 500000 : Math.Max(1, w * h)) + (isMainClass ? 200000 : 0) + (!string.IsNullOrWhiteSpace(title) ? 50000 : 0);
+                                if (sc >= bestScore)
+                                {
+                                    bestScore = sc;
+                                    bestVisibleOrIconicHwnd = hWnd;
+                                }
+                            }
+                            else if (!vis && (isMainClass || !string.IsNullOrWhiteSpace(title)) && (w >= 160 || isMainClass))
+                            {
+                                bestHiddenMainHwnd = hWnd;
+                            }
+                            return true;
+                        }, IntPtr.Zero);
+                    }
+
+                    if (bestVisibleOrIconicHwnd != IntPtr.Zero)
+                    {
+                        NativeWin32.ForceForegroundWindow(bestVisibleOrIconicHwnd);
+                        return;
+                    }
+
+                    if (bestHiddenMainHwnd != IntPtr.Zero)
+                    {
+                        NativeWin32.ForceForegroundWindow(bestHiddenMainHwnd);
+                        Thread.Sleep(90);
+                        if (NativeWin32.IsWindowVisible(bestHiddenMainHwnd) && !NativeWin32.IsIconic(bestHiddenMainHwnd))
+                            return;
+                    }
+
+                    // Tray-closed Electron/single-instance players (Yandex Music, Spotify, AIMP): launching exe triggers native second-instance restore!
+                    if (!string.IsNullOrEmpty(snap.ExecutablePath) && File.Exists(snap.ExecutablePath))
+                    {
+                        try { using (Process.Start(new ProcessStartInfo(snap.ExecutablePath) { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Normal })) { } return; } catch { }
+                    }
+                    if (!string.IsNullOrEmpty(snap.AppId) && snap.AppId.Contains("!"))
+                    {
+                        try { using (Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + snap.AppId) { UseShellExecute = true })) { } } catch { }
                     }
                 }
                 catch { }
-
-                IntPtr bestVisibleHwnd = IntPtr.Zero;
-                IntPtr bestHiddenChromeHwnd = IntPtr.Zero;
-                int largestArea = 0;
-
-                if (pidSet.Count > 0)
-                {
-                    NativeWin32.EnumWindows((hWnd, lParam) =>
-                    {
-                        uint pid;
-                        NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
-                        if (!pidSet.Contains(pid)) return true;
-
-                        var cls = new StringBuilder(256);
-                        NativeWin32.GetClassName(hWnd, cls, 256);
-                        string clsName = cls.ToString();
-
-                        var txt = new StringBuilder(256);
-                        NativeWin32.GetWindowText(hWnd, txt, 256);
-                        string title = txt.ToString();
-
-                        NativeWin32.RECT rc;
-                        NativeWin32.GetWindowRect(hWnd, out rc);
-                        int w = rc.Right - rc.Left;
-                        int h = rc.Bottom - rc.Top;
-                        int area = Math.Max(0, w) * Math.Max(0, h);
-                        bool vis = NativeWin32.IsWindowVisible(hWnd);
-
-                        if (vis && w >= 160 && h >= 120 && area >= largestArea)
-                        {
-                            largestArea = area;
-                            bestVisibleHwnd = hWnd;
-                        }
-                        else if (!vis && (clsName.Contains("Chrome_WidgetWin_1") || clsName.Contains("Qt") || clsName.Contains("AIMP") || !string.IsNullOrWhiteSpace(title)) && w >= 160 && h >= 120)
-                        {
-                            bestHiddenChromeHwnd = hWnd;
-                        }
-                        return true;
-                    }, IntPtr.Zero);
-                }
-
-                if (bestVisibleHwnd != IntPtr.Zero) { NativeWin32.ForceForegroundWindow(bestVisibleHwnd); return; }
-                if (!string.IsNullOrEmpty(snap.ExecutablePath) && File.Exists(snap.ExecutablePath))
-                {
-                    try { using (Process.Start(new ProcessStartInfo(snap.ExecutablePath) { UseShellExecute = true })) { } return; } catch { }
-                }
-                if (bestHiddenChromeHwnd != IntPtr.Zero) { NativeWin32.ForceForegroundWindow(bestHiddenChromeHwnd); return; }
-                if (!string.IsNullOrEmpty(snap.AppId) && snap.AppId.Contains("!"))
-                {
-                    try { using (Process.Start(new ProcessStartInfo("explorer.exe", "shell:AppsFolder\\" + snap.AppId) { UseShellExecute = true })) { } } catch { }
-                }
             });
         }
     }
@@ -3719,6 +3768,92 @@ namespace DynamicIslandWin
                 }
             }
             catch { }
+        }
+
+        public static void BringRunningPlayerToFrontAsync(DiscoveredMusicPlayer player, IntPtr knownWindowHwnd)
+        {
+            if (player == null) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    IntPtr targetHwnd = knownWindowHwnd;
+                    IntPtr renderHwnd;
+                    if (targetHwnd == IntPtr.Zero || !NativeWin32.IsWindow(targetHwnd))
+                        IsPlayerProcessRunning(player, out targetHwnd, out renderHwnd);
+
+                    if (targetHwnd != IntPtr.Zero && NativeWin32.IsWindow(targetHwnd))
+                    {
+                        NativeWin32.ForceForegroundWindow(targetHwnd);
+                        Thread.Sleep(90);
+                        if (NativeWin32.IsWindowVisible(targetHwnd) && !NativeWin32.IsIconic(targetHwnd))
+                            return;
+                    }
+
+                    // If minimized to tray without a visible top-level window, invoke LaunchTarget so single-instance handler pops the window up
+                    if (!string.IsNullOrEmpty(player.LaunchTarget))
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = player.LaunchTarget,
+                            Arguments = player.LaunchArgs ?? "",
+                            UseShellExecute = true,
+                            WindowStyle = ProcessWindowStyle.Normal
+                        };
+                        using (Process.Start(psi)) { }
+                    }
+                }
+                catch { }
+            });
+        }
+
+        public static void LaunchPlayerMinimizedOnlyAsync(DiscoveredMusicPlayer player, IslandConfigData cfg, Action onReadyWake)
+        {
+            if (player == null || string.IsNullOrEmpty(player.LaunchTarget)) return;
+            IntPtr savedForegroundHwnd = NativeWin32.GetForegroundWindow();
+
+            if (cfg != null)
+            {
+                cfg.last_used_music_player_id = player.Id;
+                cfg.last_used_music_player_name = player.DisplayName;
+                if (!player.IsWebFallback && File.Exists(player.LaunchTarget) && player.LaunchTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    cfg.last_used_music_player_path = player.LaunchTarget;
+                ConfigManager.Save(cfg);
+            }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                bool launchMinimized = !player.IsWebFallback;
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = player.LaunchTarget,
+                        Arguments = BuildMinimizedLaunchArgs(player),
+                        UseShellExecute = true,
+                        WindowStyle = launchMinimized ? ProcessWindowStyle.Minimized : ProcessWindowStyle.Normal
+                    };
+                    using (Process.Start(psi)) { }
+                }
+                catch { return; }
+
+                if (launchMinimized)
+                {
+                    int watchStart = Environment.TickCount;
+                    while (unchecked(Environment.TickCount - watchStart) < 7500)
+                    {
+                        try
+                        {
+                            IntPtr wh, wr;
+                            if (IsPlayerProcessRunning(player, out wh, out wr) && wh != IntPtr.Zero)
+                                EnforceMinimizedNoFocus(wh, savedForegroundHwnd);
+                        }
+                        catch { }
+                        Thread.Sleep(30);
+                    }
+                }
+                if (onReadyWake != null) onReadyWake();
+            });
         }
 
         public static void LaunchPlayerAndAutoPlayAsync(DiscoveredMusicPlayer player, IslandConfigData cfg, CoreAudioBridge audio, string command, Action onReadyWake)
