@@ -6840,6 +6840,10 @@ namespace DynamicIslandWin
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+        [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -6900,19 +6904,80 @@ namespace DynamicIslandWin
             return (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
         }
 
-        public static void ForceForegroundWindow(IntPtr hWnd)
+        public static bool ForceForegroundWindow(IntPtr hWnd)
         {
-            if (hWnd == IntPtr.Zero) return;
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return false;
             try
             {
-                if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
-                else ShowWindow(hWnd, SW_SHOW);
-                keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
-                SetForegroundWindow(hWnd);
-                BringWindowToTop(hWnd);
-                keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                bool hasWp = GetWindowPlacement(hWnd, ref wp);
+
+                if (IsIconic(hWnd))
+                {
+                    int restoreCmd = (hasWp && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0) ? SW_SHOWMAXIMIZED : SW_RESTORE;
+                    ShowWindow(hWnd, restoreCmd);
+                }
+                else if (!IsWindowVisible(hWnd))
+                {
+                    ShowWindow(hWnd, SW_SHOW);
+                }
+
+                IntPtr fg = GetForegroundWindow();
+                uint curTid = GetCurrentThreadId();
+                uint fgPid = 0, targetPid = 0;
+                uint fgTid = (fg != IntPtr.Zero) ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+                uint targetTid = GetWindowThreadProcessId(hWnd, out targetPid);
+
+                if (targetPid != 0)
+                {
+                    try { AllowSetForegroundWindow((int)targetPid); } catch { }
+                }
+                try { AllowSetForegroundWindow(-1 /* ASFW_ANY */); } catch { }
+
+                bool attachedFg = false, attachedTarget = false;
+                try
+                {
+                    if (fgTid != 0 && fgTid != curTid)
+                        attachedFg = AttachThreadInput(curTid, fgTid, true);
+                    if (targetTid != 0 && targetTid != curTid && targetTid != fgTid)
+                        attachedTarget = AttachThreadInput(curTid, targetTid, true);
+
+                    BringWindowToTop(hWnd);
+                    SetForegroundWindow(hWnd);
+                    SwitchToThisWindow(hWnd, true);
+                }
+                finally
+                {
+                    if (attachedTarget) { try { AttachThreadInput(curTid, targetTid, false); } catch { } }
+                    if (attachedFg) { try { AttachThreadInput(curTid, fgTid, false); } catch { } }
+                }
+
+                if (GetForegroundWindow() != hWnd)
+                {
+                    keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+                    SetForegroundWindow(hWnd);
+                    BringWindowToTop(hWnd);
+                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                }
+
+                if (GetForegroundWindow() != hWnd)
+                {
+                    long exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE).ToInt64();
+                    bool wasTopMost = (exStyle & WS_EX_TOPMOST) != 0;
+                    SetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    if (!wasTopMost)
+                        SetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(hWnd);
+                    SwitchToThisWindow(hWnd, true);
+                }
+
+                return IsWindowVisible(hWnd) && !IsIconic(hWnd);
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
         }
 
         public static void SetRoundedRegionSafe(Control ctrl, int w, int h, int radius)
