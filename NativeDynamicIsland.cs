@@ -12258,6 +12258,9 @@ namespace DynamicIslandWin
         private int _lastLikeSyncTick = 0;
         private int _likeActionGeneration = 0;
         private int _initialLikeSyncAttempts = 0;
+        private int _lastRecoveryTriggerTick = 0;
+        private string _pendingPassiveUnlikeKey = "";
+        private int _pendingPassiveUnlikeFirstTick = 0;
         private readonly object _likeCacheLock = new object();
         private readonly Dictionary<string, bool> _sessionLikedByTrack = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
@@ -12575,6 +12578,9 @@ namespace DynamicIslandWin
                     {
                         EnsureCachedFonts();
                         PositionOnMonitor(_config.monitor_index);
+                        EvaluateForegroundVideoAndGameFast(Handle);
+                        TriggerPostGameOrVisibilityRecovery("DisplayChange");
+                        AssertIslandTopMostSafe(true, false);
                         WakeRenderLoop();
                         RenderLayeredFrame();
                     }
@@ -12640,6 +12646,7 @@ namespace DynamicIslandWin
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            PlayerFavoriteEngine.IslandOverlayHwnd = Handle;
             try { NativeWin32.AddClipboardFormatListener(Handle); } catch { }
             try { NativeWin32.RegisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND, NativeWin32.MOD_ALT, NativeWin32.VK_SPACE); } catch { }
 
@@ -12657,7 +12664,26 @@ namespace DynamicIslandWin
             };
             _audio.OnAudioEndpointChanged += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
             MultiPlayerMediaController.OnSmtcSessionOrMediaChanged += () => { _forceImmediatePoll = true; _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
-            MultiPlayerMediaController.OnAsyncCoverArtReady += () => { _forceImmediatePoll = true; _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
+            MultiPlayerMediaController.OnAsyncCoverArtReady += () =>
+            {
+                lock (_stateLock)
+                {
+                    MultiPlayerMediaController.TryApplyCachedCover(_currentMedia);
+                    if (_allPlayers != null)
+                    {
+                        for (int i = 0; i < _allPlayers.Count; i++)
+                            MultiPlayerMediaController.TryApplyCachedCover(_allPlayers[i]);
+                    }
+                }
+                _forceImmediatePoll = true;
+                _bgStateDirty = true;
+                _bgWakeEvent.Set();
+                WakeRenderLoop();
+                if (IsHandleCreated && !_disposing)
+                {
+                    try { BeginInvoke((MethodInvoker)delegate { RenderLayeredFrame(); }); } catch { }
+                }
+            };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             SystemEvents.SessionEnding += (s, args) =>
             {
@@ -12687,6 +12713,11 @@ namespace DynamicIslandWin
                             {
                                 EvaluateForegroundVideoAndGameFast(islandHwnd);
                                 try { BeginInvoke((MethodInvoker)delegate { AssertIslandTopMostSafe(false, false); WakeRenderLoop(); }); } catch { }
+                            }
+                            Thread.Sleep(225);
+                            if (!_disposing && IsHandleCreated)
+                            {
+                                EvaluateForegroundVideoAndGameFast(islandHwnd);
                             }
                         }
                         catch { }
@@ -12813,6 +12844,7 @@ namespace DynamicIslandWin
                     _isSystemSuspended = false;
                     _audio.InitializeEndpoint();
                     PositionOnMonitor(_config.monitor_index);
+                    TriggerPostGameOrVisibilityRecovery("PowerResume");
                     _bgWakeEvent.Set();
                     WakeRenderLoop();
                     RenderLayeredFrame();
@@ -13005,6 +13037,61 @@ namespace DynamicIslandWin
             StartSpringTransition(iw, ih, 0.0f, Math.Max(130, (int)(_config.anim_duration_ms * 0.80f)), false);
         }
 
+        private void TriggerPostGameOrVisibilityRecovery(string reason)
+        {
+            if (_disposing) return;
+            int now = Environment.TickCount;
+            if (_lastRecoveryTriggerTick != 0 && unchecked(now - _lastRecoveryTriggerTick) < 350)
+                return;
+            _lastRecoveryTriggerTick = now;
+
+            MultiPlayerMediaController.ForceRefreshAllSessionsAfterResume();
+            Interlocked.Increment(ref _likeActionGeneration);
+            _lastLikeSyncSig = "";
+            _lastLikeSyncTick = 0;
+            _forceImmediatePoll = true;
+            _bgStateDirty = true;
+            _bgWakeEvent.Set();
+            WakeRenderLoop();
+
+            // Guaranteed follow-up resync waves at +400ms and +1200ms after game exit / display mode switch
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                int[] delays = new int[] { 400, 800 }; // cumulative ~400ms and ~1200ms
+                for (int i = 0; i < delays.Length && !_disposing; i++)
+                {
+                    Thread.Sleep(delays[i]);
+                    if (_disposing || _isFullscreenAppActive) return;
+                    try
+                    {
+                        MediaSessionSnapshot active;
+                        int activeIdx;
+                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx);
+                        if (active != null && active.NativeSession != null)
+                        {
+                            MultiPlayerMediaController.AttachOrQueueCoverArtAsync(active, true, i == 0);
+                            lock (_stateLock)
+                            {
+                                _allPlayers = players;
+                                _currentMedia = active;
+                                _currentPlayerIdx = activeIdx;
+                            }
+                            string tk = PlayerFavoriteEngine.BuildTrackKey(active);
+                            if (!string.IsNullOrEmpty(tk))
+                            {
+                                PlayerFavoriteEngine.RequestSyncStateAsync(active, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, true, false);
+                            }
+                            _forceImmediatePoll = true;
+                            _bgStateDirty = true;
+                            _bgWakeEvent.Set();
+                            WakeRenderLoop();
+                        }
+                    }
+                    catch { }
+                }
+            });
+        }
+
         private void EvaluateForegroundVideoAndGameFast(IntPtr islandHwnd)
         {
             if (_disposing || _isSystemSuspended || islandHwnd == IntPtr.Zero) return;
@@ -13022,6 +13109,8 @@ namespace DynamicIslandWin
                 else if (_isFullscreenAppActive && defNonGame && !NativeWin32.IsAltTabHeld() && !SystemSensors.IsTransientShellForeground())
                 {
                     _isFullscreenAppActive = false;
+                    _hiddenByFullscreen = false;
+                    TriggerPostGameOrVisibilityRecovery("ExitFullscreenFast");
                     _bgStateDirty = true;
                     WakeRenderLoop();
                 }
@@ -13030,7 +13119,12 @@ namespace DynamicIslandWin
                 if (vidNow != _isVideoPlayingActive)
                 {
                     _isVideoPlayingActive = vidNow;
-                    if (!vidNow) _ghostUnlockedByUser = false;
+                    if (!vidNow)
+                    {
+                        _ghostUnlockedByUser = false;
+                        _hiddenByVideo = false;
+                        TriggerPostGameOrVisibilityRecovery("ExitVideo");
+                    }
                     _bgStateDirty = true;
                     WakeRenderLoop();
                 }
@@ -13234,7 +13328,6 @@ namespace DynamicIslandWin
                 _downloadWavePhase += 0.10f * speedBoost;
                 needsRedraw = true;
             }
-            _bgStateDirty = false;
 
             if (!gameThrottle && _bgEngine.AdvanceAnimationFrame())
                 needsRedraw = true;
@@ -13459,6 +13552,7 @@ namespace DynamicIslandWin
                 return;
             }
 
+            _bgStateDirty = false;
             if (needsRedraw)
                 RenderLayeredFrame();
 
@@ -13537,9 +13631,14 @@ namespace DynamicIslandWin
                             {
                                 fsNow = false;
                             }
-                            bool fsChanged = (fsNow != _isFullscreenAppActive);
+                            bool wasFs = _isFullscreenAppActive;
+                            bool fsChanged = (fsNow != wasFs);
                             _isFullscreenAppActive = fsNow;
-                            _hiddenByFullscreen = (_config.hide_in_fullscreen || _config.fullscreen_mode == "Авто-скрытие") && fsNow;
+                            if (!fsNow) _hiddenByFullscreen = false;
+                            if (wasFs && !fsNow)
+                            {
+                                TriggerPostGameOrVisibilityRecovery("ExitFullscreenPoll");
+                            }
                             if (!ShouldSuppressTopMostAssertion() && (fsChanged || unchecked(nowFs - _lastTopmostAssertTick) > 2500))
                             {
                                 _lastTopmostAssertTick = nowFs;
@@ -13585,78 +13684,81 @@ namespace DynamicIslandWin
                         string prevMediaSig;
                         lock (_stateLock)
                         {
-                            prevMediaSig = _currentMedia != null ? (_currentMedia.AppId + "::" + _currentMedia.Title + "::" + _currentMedia.Artist + "::" + _currentMedia.IsPlaying) : "";
+                            prevMediaSig = _currentMedia != null
+                                ? (_currentMedia.AppId + "::" + _currentMedia.Title + "::" + _currentMedia.Artist + "::" + _currentMedia.IsPlaying + (_currentMedia.CoverBitmap != null ? "::cov1" : "::cov0"))
+                                : "";
                             _allPlayers = players;
                             _currentMedia = activeSnap;
                             _currentPlayerIdx = activeIdx;
                         }
-                        string newMediaSig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist + "::" + activeSnap.IsPlaying;
+                        string newMediaSig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist + "::" + activeSnap.IsPlaying + (activeSnap.CoverBitmap != null ? "::cov1" : "::cov0");
                         if (!string.Equals(prevMediaSig, newMediaSig, StringComparison.Ordinal))
                         {
                             _bgStateDirty = true;
+                            WakeRenderLoop();
                         }
                         InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
 
                         // Off-UI STA 2-Way Favorite Sync:
-                        // 1) Immediate dual-pass settle on track/player change (+380ms & +1350ms) to clear stale previous-track Likes;
-                        // 2) Lightweight passive STA check (1.6s when Expanded, 3.2s when Playing) so clicking Like inside Yandex Music / Spotify updates the Island!
+                        // 1) Never stamp _lastLikeSyncSig while fullscreen game is active so exiting the game triggers immediate resync;
+                        // 2) 3-pass verification on track/player change (+380ms provisional, +900ms confirm, +1750ms late DOM settle);
+                        // 3) Lightweight passive STA check (1.6s when Expanded, 3.2s when Playing) so clicking Like inside Yandex Music / Spotify updates the Island!
                         int nowSync = Environment.TickCount;
                         string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
-                        bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
-                        if (trackChangedForLike)
+                        if (_isFullscreenAppActive)
                         {
-                            _lastLikeSyncSig = sig;
-                            _initialLikeSyncAttempts = 0;
-                            int settleGen = Interlocked.Increment(ref _likeActionGeneration);
-                            _lastLikeSyncTick = nowSync;
-                            _bgStateDirty = true;
-                            WakeRenderLoop();
-
-                            if (!string.IsNullOrEmpty(activeTrackKey) && !_isFullscreenAppActive)
-                            {
-                                string expectedKey = activeTrackKey;
-                                ThreadPool.QueueUserWorkItem(__ =>
-                                {
-                                    Thread.Sleep(380);
-                                    if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
-                                    MediaSessionSnapshot latestSnap;
-                                    lock (_stateLock) { latestSnap = _currentMedia; }
-                                    if (latestSnap != null && string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        PlayerFavoriteEngine.RequestSyncStateAsync(latestSnap, settleGen, res =>
-                                        {
-                                            ApplySyncedFavoriteResult(res);
-                                            if (!_disposing && Volatile.Read(ref _likeActionGeneration) == settleGen)
-                                            {
-                                                ThreadPool.QueueUserWorkItem(___ =>
-                                                {
-                                                    Thread.Sleep(1350);
-                                                    if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
-                                                    MediaSessionSnapshot retrySnap;
-                                                    lock (_stateLock) { retrySnap = _currentMedia; }
-                                                    if (retrySnap != null && string.Equals(PlayerFavoriteEngine.BuildTrackKey(retrySnap), expectedKey, StringComparison.OrdinalIgnoreCase))
-                                                    {
-                                                        PlayerFavoriteEngine.RequestSyncStateAsync(retrySnap, settleGen, ApplySyncedFavoriteResult, false);
-                                                    }
-                                                });
-                                            }
-                                        }, true);
-                                    }
-                                });
-                            }
+                            _lastLikeSyncSig = "";
                         }
-                        else if (!string.IsNullOrEmpty(activeTrackKey) && !_isFullscreenAppActive)
+                        else
                         {
-                            bool knownInSession;
-                            lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
-                            int syncIntervalMs = (_mode == IslandMode.Expanded && _expandedPage == 0)
-                                ? 1600
-                                : (!knownInSession && _initialLikeSyncAttempts < 10 ? 2000 : (activeSnap.IsPlaying ? 3200 : 8500));
-                            if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
+                            bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
+                            if (trackChangedForLike)
                             {
+                                _lastLikeSyncSig = sig;
+                                _initialLikeSyncAttempts = 0;
+                                int settleGen = Interlocked.Increment(ref _likeActionGeneration);
                                 _lastLikeSyncTick = nowSync;
-                                if (!knownInSession) _initialLikeSyncAttempts++;
-                                PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false);
+                                _bgStateDirty = true;
+                                WakeRenderLoop();
+
+                                if (!string.IsNullOrEmpty(activeTrackKey))
+                                {
+                                    string expectedKey = activeTrackKey;
+                                    ThreadPool.QueueUserWorkItem(__ =>
+                                    {
+                                        int[] passSleeps = new int[] { 380, 520, 850 }; // cumulative ~380ms, ~900ms, ~1750ms
+                                        for (int pIdx = 0; pIdx < passSleeps.Length; pIdx++)
+                                        {
+                                            Thread.Sleep(passSleeps[pIdx]);
+                                            if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
+                                            MediaSessionSnapshot latestSnap;
+                                            lock (_stateLock) { latestSnap = _currentMedia; }
+                                            if (latestSnap == null || !string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
+                                                return;
+
+                                            PlayerFavoriteEngine.RequestSyncStateAsync(
+                                                latestSnap,
+                                                settleGen,
+                                                ApplySyncedFavoriteResult,
+                                                forceImmediate: true,
+                                                provisionalFirstPass: (pIdx == 0));
+                                        }
+                                    });
+                                }
+                            }
+                            else if (!string.IsNullOrEmpty(activeTrackKey))
+                            {
+                                bool knownInSession;
+                                lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
+                                int syncIntervalMs = (_mode == IslandMode.Expanded && _expandedPage == 0)
+                                    ? 1600
+                                    : (!knownInSession && _initialLikeSyncAttempts < 10 ? 2000 : (activeSnap.IsPlaying ? 3200 : 8500));
+                                if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
+                                {
+                                    _lastLikeSyncTick = nowSync;
+                                    if (!knownInSession) _initialLikeSyncAttempts++;
+                                    PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false, false);
+                                }
                             }
                         }
                     }
@@ -13765,7 +13867,7 @@ namespace DynamicIslandWin
                 }
                 catch { }
 
-                int waitMs = (_hiddenByFullscreen) ? 4000 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2200 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2600 : 1500));
+                int waitMs = (_hiddenByFullscreen) ? 1200 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2000 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2600 : 1500));
                 _bgWakeEvent.WaitOne(waitMs);
             }
             if (cpuCounter != null) { try { cpuCounter.Dispose(); } catch { } }
@@ -15068,13 +15170,92 @@ namespace DynamicIslandWin
             }
             if (res.Generation < Volatile.Read(ref _likeActionGeneration)) return;
 
-            // If passive read could not inspect the player (e.g. minimized/tray), keep existing per-track cache / config untouched
+            // Unknown / deferred DOM / minimized scan failure: NEVER touch cache or overwrite liked_tracks with false!
             if (!res.SyncedFromPlayer && res.PlayerSupported)
                 return;
 
             string activeKey = CurrentTrackFavoriteKey();
             if (!string.IsNullOrEmpty(activeKey) && !string.Equals(activeKey, res.TrackKey, StringComparison.OrdinalIgnoreCase))
                 return;
+
+            if (_config.liked_tracks == null) _config.liked_tracks = new List<string>();
+
+            bool wasKnownLiked = false;
+            lock (_likeCacheLock)
+            {
+                bool prevSessionVal;
+                if (_sessionLikedByTrack.TryGetValue(res.TrackKey, out prevSessionVal) && prevSessionVal)
+                    wasKnownLiked = true;
+            }
+            if (!wasKnownLiked)
+            {
+                for (int i = 0; i < _config.liked_tracks.Count; i++)
+                {
+                    if (string.Equals(_config.liked_tracks[i], res.TrackKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        wasKnownLiked = true;
+                        break;
+                    }
+                }
+            }
+
+            // Race-condition & cache wipe guard on passive 'false' reads:
+            // 1) Provisional Pass 1 (+380ms after track change): SMTC often updates before React flips Heart to true;
+            //    never wipe a known-liked track on Pass 1, and never delete from persistent liked_tracks on Pass 1!
+            // 2) For any already-liked track, require TWO consecutive passive 'false' reads >= 500ms apart
+            //    before removing from _sessionLikedByTrack / _config.liked_tracks (manual user clicks inside player confirm in ~650ms!).
+            if (!res.IsToggleResult && !res.IsLiked)
+            {
+                if (res.IsProvisionalFirstPass)
+                {
+                    if (wasKnownLiked)
+                        return;
+
+                    bool provChanged = false;
+                    lock (_likeCacheLock)
+                    {
+                        bool prevV;
+                        if (!_sessionLikedByTrack.TryGetValue(res.TrackKey, out prevV) || prevV)
+                        {
+                            _sessionLikedByTrack[res.TrackKey] = false;
+                            provChanged = true;
+                        }
+                    }
+                    if (provChanged) RenderLayeredFrame();
+                    return;
+                }
+
+                if (wasKnownLiked)
+                {
+                    int nowTick = Environment.TickCount;
+                    bool hasPendingConfirm = string.Equals(_pendingPassiveUnlikeKey, res.TrackKey, StringComparison.OrdinalIgnoreCase) &&
+                                             _pendingPassiveUnlikeFirstTick != 0 &&
+                                             unchecked(nowTick - _pendingPassiveUnlikeFirstTick) >= 500 &&
+                                             unchecked(nowTick - _pendingPassiveUnlikeFirstTick) <= 7500;
+                    if (!hasPendingConfirm)
+                    {
+                        _pendingPassiveUnlikeKey = res.TrackKey;
+                        _pendingPassiveUnlikeFirstTick = nowTick;
+                        int confirmGen = res.Generation;
+                        string confirmKey = res.TrackKey;
+                        ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            Thread.Sleep(650);
+                            if (_disposing || Volatile.Read(ref _likeActionGeneration) != confirmGen) return;
+                            MediaSessionSnapshot curSnap;
+                            lock (_stateLock) { curSnap = _currentMedia; }
+                            if (curSnap != null && string.Equals(PlayerFavoriteEngine.BuildTrackKey(curSnap), confirmKey, StringComparison.OrdinalIgnoreCase))
+                            {
+                                PlayerFavoriteEngine.RequestSyncStateAsync(curSnap, confirmGen, ApplySyncedFavoriteResult, true, false);
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
+
+            _pendingPassiveUnlikeKey = "";
+            _pendingPassiveUnlikeFirstTick = 0;
 
             bool uiChanged = false;
             lock (_likeCacheLock)
@@ -15087,7 +15268,6 @@ namespace DynamicIslandWin
                 }
             }
 
-            if (_config.liked_tracks == null) _config.liked_tracks = new List<string>();
             bool cfgChanged = false;
             if (res.IsLiked)
             {
@@ -15110,6 +15290,8 @@ namespace DynamicIslandWin
         private void ToggleCurrentTrackFavorite()
         {
             if (_config.liked_tracks == null) _config.liked_tracks = new List<string>();
+            _pendingPassiveUnlikeKey = "";
+            _pendingPassiveUnlikeFirstTick = 0;
             MediaSessionSnapshot snapNow;
             lock (_stateLock) { snapNow = _currentMedia; }
             string key = PlayerFavoriteEngine.BuildTrackKey(snapNow);
@@ -16160,8 +16342,42 @@ namespace DynamicIslandWin
                 return;
             }
 
+            MediaSessionSnapshot media;
+            lock (_stateLock) { media = _currentMedia; }
+            if (media != null && media.CoverBitmap == null)
+                MultiPlayerMediaController.TryApplyCachedCover(media);
+
             if (_mode == IslandMode.LiveActivity && !string.IsNullOrEmpty(_liveBannerText))
             {
+                bool isSystemBanner = _liveBannerText.StartsWith("Громкость", StringComparison.Ordinal) ||
+                                      _liveBannerText.StartsWith("📸", StringComparison.Ordinal) ||
+                                      _liveBannerText.StartsWith("⚠", StringComparison.Ordinal);
+                if (!isSystemBanner && _config.show_compact_cover && media != null && media.CoverBitmap != null)
+                {
+                    float bCovSz = Math.Min(24f, pill.Height - 10f);
+                    var bCovRc = new RectangleF(pill.Left + 12f, pill.Top + (pill.Height - bCovSz) * 0.5f, bCovSz, bCovSz);
+                    bool drawnBannerCov = false;
+                    using (GraphicsPath bcp = CreateRoundedRectPath(bCovRc, 6f))
+                    {
+                        using (Region oldClip = g.Clip)
+                        {
+                            g.SetClip(bcp);
+                            drawnBannerCov = SafeDrawImage(g, media.CoverBitmap, bCovRc);
+                            g.Clip = oldClip;
+                        }
+                        if (drawnBannerCov)
+                        {
+                            using (var rimPen = new Pen(Color.FromArgb((int)(alpha * 0.42f), 255, 255, 255), 0.9f))
+                                g.DrawPath(rimPen, bcp);
+                        }
+                    }
+                    if (drawnBannerCov)
+                    {
+                        var txtBannerRc = new RectangleF(bCovRc.Right + 8f, pill.Top, Math.Max(40f, pill.Right - 14f - (bCovRc.Right + 8f)), pill.Height);
+                        DrawContrastText(g, _liveBannerText, _fontCompact, Color.FromArgb(alpha, 252, 252, 255), txtBannerRc, _sfLeft);
+                        return;
+                    }
+                }
                 DrawContrastText(g, _liveBannerText, _fontCompact, Color.FromArgb(alpha, 252, 252, 255), pill, _sfCenter);
                 return;
             }
@@ -16297,14 +16513,14 @@ namespace DynamicIslandWin
             float centerRight = pill.Right - Math.Max(12f, eqTotalW + 4f);
             float availCenterW = centerRight - centerLeft;
 
-            if (_config.show_compact_cover && availCenterW >= 48f)
+            if (_config.show_compact_cover && availCenterW >= 48f && media != null)
             {
                 float covSz = Math.Min(22f, pill.Height - 10f);
-                string songTitle = (_currentMedia.Title ?? "").Trim();
-                string songArtist = (_currentMedia.Artist ?? "").Trim();
+                string songTitle = (media.Title ?? "").Trim();
+                string songArtist = (media.Artist ?? "").Trim();
                 bool hasTrack = !string.IsNullOrEmpty(songTitle) && songTitle != "Не воспроизводится";
 
-                if (hasTrack || _currentMedia.CoverBitmap != null)
+                if (hasTrack || media.CoverBitmap != null)
                 {
                     float blockW = Math.Min(availCenterW, 186f);
                     float blockX = centerLeft + Math.Max(0f, (availCenterW - blockW) / 2f);
@@ -16312,16 +16528,17 @@ namespace DynamicIslandWin
                     var covRc = new RectangleF(blockX, pill.Top + (pill.Height - covSz) / 2f, covSz, covSz);
                     using (GraphicsPath cp = CreateRoundedRectPath(covRc, 5.5f))
                     {
-                        if (_currentMedia.CoverBitmap != null)
+                        bool drawnCompactCov = false;
+                        if (media.CoverBitmap != null)
                         {
                             using (Region oldClip = g.Clip)
                             {
                                 g.SetClip(cp);
-                                SafeDrawImage(g, _currentMedia.CoverBitmap, covRc);
+                                drawnCompactCov = SafeDrawImage(g, media.CoverBitmap, covRc);
                                 g.Clip = oldClip;
                             }
                         }
-                        else
+                        if (!drawnCompactCov)
                         {
                             using (var cg = new LinearGradientBrush(covRc, acc1, acc2, 45f))
                                 g.FillPath(cg, cp);
@@ -16339,7 +16556,7 @@ namespace DynamicIslandWin
                         var titleRc = new RectangleF(txtX, midY - 12.5f, txtW, 13.5f);
                         var artistRc = new RectangleF(txtX, midY - 0.5f, txtW, 12.5f);
                         DrawContrastText(g, string.IsNullOrEmpty(songTitle) ? "Музыка" : songTitle, _fontSmall, Color.FromArgb(alpha, 252, 252, 255), titleRc, _sfLeft);
-                        DrawContrastText(g, string.IsNullOrEmpty(songArtist) ? _currentMedia.DisplayAppName : songArtist, _fontSmall, Color.FromArgb((int)(alpha * 0.85f), 210, 215, 230), artistRc, _sfLeft);
+                        DrawContrastText(g, string.IsNullOrEmpty(songArtist) ? media.DisplayAppName : songArtist, _fontSmall, Color.FromArgb((int)(alpha * 0.85f), 210, 215, 230), artistRc, _sfLeft);
                     }
                 }
             }
@@ -16942,18 +17159,24 @@ namespace DynamicIslandWin
                     }
                 }
 
+                MediaSessionSnapshot expMedia;
+                lock (_stateLock) { expMedia = _currentMedia; }
+                if (expMedia != null && expMedia.CoverBitmap == null)
+                    MultiPlayerMediaController.TryApplyCachedCover(expMedia);
+
                 using (GraphicsPath cp = CreateRoundedRectPath(coverRc, isCircularEq ? (covSz * 0.5f) : 10f))
                 {
-                    if (_currentMedia.CoverBitmap != null)
+                    bool drawnExpCov = false;
+                    if (expMedia != null && expMedia.CoverBitmap != null)
                     {
                         using (Region oldClip = g.Clip)
                         {
                             g.SetClip(cp);
-                            SafeDrawImage(g, _currentMedia.CoverBitmap, coverRc);
+                            drawnExpCov = SafeDrawImage(g, expMedia.CoverBitmap, coverRc);
                             g.Clip = oldClip;
                         }
                     }
-                    else
+                    if (!drawnExpCov)
                     {
                         using (var covGrad = new LinearGradientBrush(coverRc, acc1, acc2, 45f))
                             g.FillPath(covGrad, cp);
