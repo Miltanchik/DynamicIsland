@@ -11863,6 +11863,7 @@ namespace DynamicIslandWin
         private Thread _bgWorkerThread;
         private volatile bool _disposing = false;
         private volatile bool _bgStateDirty = false;
+        private volatile bool _forceImmediatePoll = false;
         private volatile string _pendingLiveActivityBanner = null;
         private long _lastExpandedProgressRedrawTick = 0;
 
@@ -12488,7 +12489,7 @@ namespace DynamicIslandWin
         {
             _collapseTimer.Stop();
             _liveBannerText = "";
-            if (_expandedPage == 0 && !_isFullscreenAppActive && unchecked(Environment.TickCount - _lastLikeSyncTick) > 8000)
+            if (_expandedPage == 0 && !_isFullscreenAppActive && unchecked(Environment.TickCount - _lastLikeSyncTick) > 900)
             {
                 MediaSessionSnapshot snapNow;
                 lock (_stateLock) { snapNow = _currentMedia; }
@@ -13004,11 +13005,12 @@ namespace DynamicIslandWin
                         _bgWakeEvent.WaitOne(3500);
                         continue;
                     }
-                    if (_isAnimating)
+                    if (_isAnimating && !_forceImmediatePoll)
                     {
                         _bgWakeEvent.WaitOne(60);
                         continue;
                     }
+                    _forceImmediatePoll = false;
 
                     string clockNow = DateTime.Now.ToString("HH:mm");
                     int batPct = 100; bool batChg = false, hasBat = false;
@@ -13106,7 +13108,9 @@ namespace DynamicIslandWin
                         }
                         InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
 
-                        // Event-driven 2-Way Favorite Sync (zero continuous UIA polling! Runs once on track settle with rapid-skip cancellation)
+                        // Off-UI STA 2-Way Favorite Sync:
+                        // 1) Immediate dual-pass settle on track/player change (+380ms & +1350ms) to clear stale previous-track Likes;
+                        // 2) Lightweight passive STA check (1.6s when Expanded, 3.2s when Playing) so clicking Like inside Yandex Music / Spotify updates the Island!
                         int nowSync = Environment.TickCount;
                         string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
                         bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
@@ -13133,13 +13137,11 @@ namespace DynamicIslandWin
                                         PlayerFavoriteEngine.RequestSyncStateAsync(latestSnap, settleGen, res =>
                                         {
                                             ApplySyncedFavoriteResult(res);
-                                            // Single delayed retry at +1400ms ONLY if player DOM hadn't settled yet on the first pass
-                                            if (res != null && res.PlayerSupported && !res.SyncedFromPlayer &&
-                                                !_disposing && Volatile.Read(ref _likeActionGeneration) == settleGen)
+                                            if (!_disposing && Volatile.Read(ref _likeActionGeneration) == settleGen)
                                             {
                                                 ThreadPool.QueueUserWorkItem(___ =>
                                                 {
-                                                    Thread.Sleep(1400);
+                                                    Thread.Sleep(1350);
                                                     if (_disposing || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
                                                     MediaSessionSnapshot retrySnap;
                                                     lock (_stateLock) { retrySnap = _currentMedia; }
@@ -13152,6 +13154,20 @@ namespace DynamicIslandWin
                                         }, true);
                                     }
                                 });
+                            }
+                        }
+                        else if (!string.IsNullOrEmpty(activeTrackKey) && !_isFullscreenAppActive)
+                        {
+                            bool knownInSession;
+                            lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
+                            int syncIntervalMs = (_mode == IslandMode.Expanded && _expandedPage == 0)
+                                ? 1600
+                                : (!knownInSession && _initialLikeSyncAttempts < 10 ? 2000 : (activeSnap.IsPlaying ? 3200 : 8500));
+                            if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
+                            {
+                                _lastLikeSyncTick = nowSync;
+                                if (!knownInSession) _initialLikeSyncAttempts++;
+                                PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false);
                             }
                         }
                     }
@@ -13563,12 +13579,9 @@ namespace DynamicIslandWin
                     {
                         ExecuteOpenPlayerButtonAction(PointToScreen(new Point((int)_rcPlayerBadge.X, (int)_rcPlayerBadge.Bottom + 4)));
                     }
-                    else if (_allPlayers.Count > 1)
+                    else if (_allPlayers != null && _allPlayers.Count > 1)
                     {
-                        MultiPlayerMediaController.CycleNextPlayer(_allPlayers);
-                        _bgStateDirty = true;
-                        _bgWakeEvent.Set();
-                        WakeRenderLoop();
+                        SelectActivePlayerImmediate(null, true);
                     }
                     else
                     {
@@ -14069,6 +14082,80 @@ namespace DynamicIslandWin
             });
         }
 
+        private void SelectActivePlayerImmediate(string targetAppId, bool cycleNext)
+        {
+            MediaSessionSnapshot chosen = null;
+            int chosenIdx = 0;
+            lock (_stateLock)
+            {
+                if (_allPlayers == null || _allPlayers.Count == 0) return;
+                if (cycleNext)
+                {
+                    string curAppId = _currentMedia != null ? _currentMedia.AppId : null;
+                    string nextAppId = MultiPlayerMediaController.CycleNextPlayer(_allPlayers, curAppId);
+                    for (int i = 0; i < _allPlayers.Count; i++)
+                    {
+                        if (string.Equals(_allPlayers[i].AppId, nextAppId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosenIdx = i;
+                            chosen = _allPlayers[i];
+                            break;
+                        }
+                    }
+                    if (chosen == null)
+                    {
+                        chosenIdx = (_currentPlayerIdx + 1) % _allPlayers.Count;
+                        chosen = _allPlayers[chosenIdx];
+                        MultiPlayerMediaController.SelectPlayerByAppId(chosen.AppId);
+                    }
+                }
+                else if (!string.IsNullOrEmpty(targetAppId))
+                {
+                    MultiPlayerMediaController.SelectPlayerByAppId(targetAppId);
+                    for (int i = 0; i < _allPlayers.Count; i++)
+                    {
+                        if (string.Equals(_allPlayers[i].AppId, targetAppId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosenIdx = i;
+                            chosen = _allPlayers[i];
+                            break;
+                        }
+                    }
+                }
+                if (chosen == null) return;
+                _currentPlayerIdx = chosenIdx;
+                _currentMedia = chosen;
+            }
+
+            _optimisticPlayStateUntilTick = 0;
+            int switchGen = Interlocked.Increment(ref _likeActionGeneration);
+            _lastLikeSyncSig = chosen.AppId + "::" + chosen.Title + "::" + chosen.Artist;
+            _lastLikeSyncTick = Environment.TickCount;
+
+            MultiPlayerMediaController.AttachOrQueueCoverArtAsync(chosen, true);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { _audio.RefreshMusicVolume(chosen.AppId); } catch { }
+                _bgStateDirty = true;
+                if (IsHandleCreated && !_disposing)
+                {
+                    try { BeginInvoke((MethodInvoker)delegate { WakeRenderLoop(); RenderLayeredFrame(); }); } catch { }
+                }
+            });
+
+            string tk = PlayerFavoriteEngine.BuildTrackKey(chosen);
+            if (!string.IsNullOrEmpty(tk) && !_isFullscreenAppActive)
+            {
+                PlayerFavoriteEngine.RequestSyncStateAsync(chosen, switchGen, ApplySyncedFavoriteResult, true);
+            }
+
+            _forceImmediatePoll = true;
+            _bgStateDirty = true;
+            _bgWakeEvent.Set();
+            WakeRenderLoop();
+            RenderLayeredFrame();
+        }
+
         private void ExecuteOpenPlayerButtonAction(Point fallbackMenuScreenPt)
         {
             MediaSessionSnapshot snap;
@@ -14111,10 +14198,12 @@ namespace DynamicIslandWin
                         {
                             _currentMedia.DisplayAppName = defP.DisplayName;
                             _currentMedia.Title = "Запуск " + defP.DisplayName + "...";
-                            _currentMedia.Artist = "Свёрнутый запуск плеера";
+                            _currentMedia.Artist = "Открытие окна плеера";
+                            _isHovered = false;
+                            CollapseToIdle();
                             RenderLayeredFrame();
                         });
-                        InstalledMusicPlayerDiscovery.LaunchPlayerMinimizedOnlyAsync(defP, _config, () =>
+                        InstalledMusicPlayerDiscovery.LaunchOrOpenPlayerNormalAsync(defP, _config, () =>
                         {
                             _bgStateDirty = true;
                             _bgWakeEvent.Set();
@@ -14127,7 +14216,10 @@ namespace DynamicIslandWin
                     var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
                     BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, "open", fallbackMenuScreenPt); });
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    PlayerFavoriteEngine.LogPlayerOpen("ExecuteOpenPlayerButton EXCEPTION: " + ex.Message);
+                }
             });
         }
 
@@ -14138,7 +14230,7 @@ namespace DynamicIslandWin
             {
                 _currentMedia.DisplayAppName = p.DisplayName;
                 _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
-                _currentMedia.Artist = alreadyOpenWindow ? "Открытие окна плеера" : "Свёрнутый запуск плеера";
+                _currentMedia.Artist = "Открытие окна плеера";
                 RenderLayeredFrame();
                 if (alreadyOpenWindow)
                 {
@@ -14146,7 +14238,7 @@ namespace DynamicIslandWin
                 }
                 else
                 {
-                    InstalledMusicPlayerDiscovery.LaunchPlayerMinimizedOnlyAsync(p, _config, () =>
+                    InstalledMusicPlayerDiscovery.LaunchOrOpenPlayerNormalAsync(p, _config, () =>
                     {
                         _bgStateDirty = true;
                         _bgWakeEvent.Set();
@@ -14298,7 +14390,7 @@ namespace DynamicIslandWin
                 string label = prefix + playerSnap.DisplayAppName + " — " + playerSnap.Title;
                 var item = menu.Items.Add(label, null, (s, e) =>
                 {
-                    MultiPlayerMediaController.SelectPlayerByAppId(playerSnap.AppId);
+                    SelectActivePlayerImmediate(playerSnap.AppId, false);
                 });
                 if (string.Equals(playerSnap.AppId, _currentMedia.AppId, StringComparison.OrdinalIgnoreCase))
                     item.Font = new Font(menu.Font, FontStyle.Bold);
