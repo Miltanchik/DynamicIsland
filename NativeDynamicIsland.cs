@@ -13246,7 +13246,7 @@ namespace DynamicIslandWin
                     }
                     return;
                 }
-                if (_rcPlayerBadge.Contains(pt) || _rcSongClickZone.Contains(pt))
+                if (_rcPlayerBadge.Contains(pt) || _rcSongClickZone.Contains(pt) || (_rcOpenPlayerBtn.Width > 0 && _rcOpenPlayerBtn.Contains(pt)))
                 {
                     ShowPlayerSelectionMenu(PointToScreen(e.Location));
                     return;
@@ -13598,9 +13598,93 @@ namespace DynamicIslandWin
             });
         }
 
+        private void ExecuteOpenPlayerButtonAction(Point fallbackMenuScreenPt)
+        {
+            MediaSessionSnapshot snap;
+            bool hasLiveSession;
+            lock (_stateLock)
+            {
+                snap = _currentMedia;
+                hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && snap != null && snap.NativeSession != null);
+            }
+
+            if (hasLiveSession)
+            {
+                MultiPlayerMediaController.ActivatePlayerWindowAsync(snap);
+                _isHovered = false;
+                CollapseToIdle();
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    IntPtr openWinHwnd;
+                    var runningP = InstalledMusicPlayerDiscovery.FindAlreadyRunningPlayer(_config, out openWinHwnd);
+                    if (runningP != null)
+                    {
+                        InstalledMusicPlayerDiscovery.BringRunningPlayerToFrontAsync(runningP, openWinHwnd);
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            _isHovered = false;
+                            CollapseToIdle();
+                        });
+                        return;
+                    }
+
+                    var defP = InstalledMusicPlayerDiscovery.ResolveDefaultPlayer(_config);
+                    if (defP != null)
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            _currentMedia.DisplayAppName = defP.DisplayName;
+                            _currentMedia.Title = "Запуск " + defP.DisplayName + "...";
+                            _currentMedia.Artist = "Свёрнутый запуск плеера";
+                            RenderLayeredFrame();
+                        });
+                        InstalledMusicPlayerDiscovery.LaunchPlayerMinimizedOnlyAsync(defP, _config, () =>
+                        {
+                            _bgStateDirty = true;
+                            _bgWakeEvent.Set();
+                            WakeRenderLoop();
+                            TriggerFastMediaSessionBurstRefresh();
+                        });
+                        return;
+                    }
+
+                    var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
+                    BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, "open", fallbackMenuScreenPt); });
+                }
+                catch { }
+            });
+        }
+
         private void LaunchDiscoveredPlayerWithFeedback(DiscoveredMusicPlayer p, string cmd, bool alreadyOpenWindow = false)
         {
             if (p == null) return;
+            if (cmd == "open")
+            {
+                _currentMedia.DisplayAppName = p.DisplayName;
+                _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
+                _currentMedia.Artist = alreadyOpenWindow ? "Открытие окна плеера" : "Свёрнутый запуск плеера";
+                RenderLayeredFrame();
+                if (alreadyOpenWindow)
+                {
+                    InstalledMusicPlayerDiscovery.BringRunningPlayerToFrontAsync(p, IntPtr.Zero);
+                }
+                else
+                {
+                    InstalledMusicPlayerDiscovery.LaunchPlayerMinimizedOnlyAsync(p, _config, () =>
+                    {
+                        _bgStateDirty = true;
+                        _bgWakeEvent.Set();
+                        WakeRenderLoop();
+                        TriggerFastMediaSessionBurstRefresh();
+                    });
+                }
+                return;
+            }
             _currentMedia.DisplayAppName = p.DisplayName;
             _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
             _currentMedia.Artist = alreadyOpenWindow ? "Запуск воспроизведения..." : "Автостарт воспроизведения";
@@ -14442,34 +14526,63 @@ namespace DynamicIslandWin
             return path;
         }
 
-        private static void DrawVectorSpeakerIcon(Graphics g, RectangleF rc, bool muted, int volume, Color color)
+        private static void DrawVectorOpenExternalIcon(Graphics g, RectangleF rc, Color color)
         {
-            float cx = rc.X + rc.Width * 0.42f;
+            float cx = rc.X + rc.Width * 0.5f;
             float cy = rc.Y + rc.Height * 0.5f;
-            using (var br = new SolidBrush(color))
-            using (var pen = new Pen(color, 1.35f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var pen = new Pen(color, 1.35f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
             {
-                PointF[] cone = new PointF[]
+                // Minimalist external-window frame (open top-right corner) + crisp diagonal arrow ↗
+                PointF[] framePts = new PointF[]
                 {
-                    new PointF(cx - 4.5f, cy - 2.2f),
-                    new PointF(cx - 1.8f, cy - 2.2f),
-                    new PointF(cx + 1.8f, cy - 5.0f),
-                    new PointF(cx + 1.8f, cy + 5.0f),
-                    new PointF(cx - 1.8f, cy + 2.2f),
-                    new PointF(cx - 4.5f, cy + 2.2f)
+                    new PointF(cx - 0.6f, cy - 4.4f),
+                    new PointF(cx - 3.6f, cy - 4.4f),
+                    new PointF(cx - 4.6f, cy - 3.4f),
+                    new PointF(cx - 4.6f, cy + 3.4f),
+                    new PointF(cx - 3.6f, cy + 4.4f),
+                    new PointF(cx + 3.4f, cy + 4.4f),
+                    new PointF(cx + 4.4f, cy + 3.4f),
+                    new PointF(cx + 4.4f, cy + 0.6f)
                 };
-                g.FillPolygon(br, cone);
+                g.DrawLines(pen, framePts);
 
-                if (muted || volume == 0)
+                float ax1 = cx - 0.8f, ay1 = cy + 0.8f;
+                float ax2 = cx + 4.6f, ay2 = cy - 4.6f;
+                g.DrawLine(pen, ax1, ay1, ax2, ay2);
+                g.DrawLine(pen, ax2 - 3.4f, ay2, ax2, ay2);
+                g.DrawLine(pen, ax2, ay2 + 3.4f, ax2, ay2);
+            }
+        }
+
+        private static void DrawVectorPcMonitorIcon(Graphics g, RectangleF rc, bool muted, int volume, Color color, Color accentCol)
+        {
+            float cx = rc.X + rc.Width * 0.5f;
+            float cy = rc.Y + rc.Height * 0.5f;
+            bool isSilent = muted || volume <= 0;
+            Color strokeCol = isSilent ? Color.FromArgb((int)(color.A * 0.62f), color.R, color.G, color.B) : color;
+
+            using (var pen = new Pen(strokeCol, 1.35f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                var screenRc = new RectangleF(cx - 6.0f, cy - 5.2f, 12.0f, 8.0f);
+                using (GraphicsPath sp = CreateRoundedRectPath(screenRc, 1.8f))
+                    g.DrawPath(pen, sp);
+
+                // Stand neck & base
+                g.DrawLine(pen, cx, cy + 2.8f, cx, cy + 5.1f);
+                g.DrawLine(pen, cx - 3.5f, cy + 5.2f, cx + 3.5f, cy + 5.2f);
+
+                if (isSilent)
                 {
-                    g.DrawLine(pen, cx + 4.2f, cy - 3.0f, cx + 8.8f, cy + 3.0f);
-                    g.DrawLine(pen, cx + 8.8f, cy - 3.0f, cx + 4.2f, cy + 3.0f);
+                    using (var mutePen = new Pen(Color.FromArgb(color.A, 255, 69, 58), 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawLine(mutePen, cx - 5.2f, cy - 4.4f, cx + 5.2f, cy + 4.4f);
                 }
                 else
                 {
-                    g.DrawArc(pen, cx + 1.5f, cy - 3.2f, 4.6f, 6.4f, -52, 104);
-                    if (volume >= 50)
-                        g.DrawArc(pen, cx + 1.5f, cy - 5.6f, 7.8f, 11.2f, -52, 104);
+                    float barRatio = Math.Max(0.18f, Math.Min(1f, volume / 100f));
+                    float innerMaxW = 7.4f;
+                    float fillW = innerMaxW * barRatio;
+                    using (var barPen = new Pen(Color.FromArgb((int)(color.A * 0.85f), accentCol.R, accentCol.G, accentCol.B), 1.3f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                        g.DrawLine(barPen, cx - 3.7f, cy + 0.5f, cx - 3.7f + fillW, cy + 0.5f);
                 }
             }
         }
@@ -15716,6 +15829,9 @@ namespace DynamicIslandWin
             using (var brControl = new SolidBrush(ctrlFillCol))
             using (var penBento = new Pen(bentoBorderCol, 1f))
             {
+                string foundHoverTip = "";
+                RectangleF foundHoverRect = RectangleF.Empty;
+
                 // =============================================================
                 // BENTO CARD 1: Media Player Surface (Right-Anchored Transport + Circular EQ Halo)
                 // =============================================================
@@ -15807,16 +15923,37 @@ namespace DynamicIslandWin
 
                 float metaLeft = coverRc.Right + (isCircularEq ? 13f : 10f);
                 float metaW = Math.Max(52f, _rcLikeBtn.Left - metaLeft - 8f);
-                float line1H = Math.Max(13f, covSz * 0.31f);
+                float line1H = Math.Max(14f, covSz * 0.32f);
                 float line2H = Math.Max(15f, covSz * 0.37f);
-                float line3H = Math.Max(13f, covSz * 0.32f);
+                float line3H = Math.Max(13f, covSz * 0.31f);
 
                 string playerLabel = _currentMedia.DisplayAppName +
-                    (_allPlayers.Count > 1 ? string.Format("  {0}/{1} ▾", _currentPlayerIdx + 1, _allPlayers.Count) : "  ↗");
-                _rcPlayerBadge = new RectangleF(metaLeft, inY, Math.Min(195f * rs, metaW), line1H);
+                    (_allPlayers.Count > 1 ? string.Format("  {0}/{1} ▾", _currentPlayerIdx + 1, _allPlayers.Count) : "");
+                float openBtnSz = Math.Max(17f, Math.Min(21f, line1H + 3f));
+                float maxBadgeW = Math.Max(34f, metaW - openBtnSz - 6f);
+                float measuredBadgeW = Math.Min(maxBadgeW, (float)Math.Ceiling(g.MeasureString(playerLabel, _fontSmall, (int)Math.Ceiling(maxBadgeW) + 20, _sfLeft).Width) + 2f);
+                _rcPlayerBadge = new RectangleF(metaLeft, inY, Math.Max(28f, measuredBadgeW), line1H);
                 DrawContrastText(g, playerLabel, _fontSmall, acc1, _rcPlayerBadge, _sfLeft);
 
-                var titleRc = new RectangleF(metaLeft, inY + line1H - 1f, metaW, line2H);
+                // Dedicated "Open Player" button right in the media header with hover micro-interaction & dark tooltip
+                float openBtnX = Math.Min(metaLeft + metaW - openBtnSz, _rcPlayerBadge.Right + 5f);
+                float openBtnY = inY + (line1H - openBtnSz) * 0.5f - 0.5f;
+                _rcOpenPlayerBtn = new RectangleF(openBtnX, openBtnY, openBtnSz, openBtnSz);
+                bool hovOpenBtn = _isHovered && !_isMousePressed && _rcOpenPlayerBtn.Contains(_clientCursorPt);
+                using (GraphicsPath obp = CreateRoundedRectPath(_rcOpenPlayerBtn, 6f))
+                {
+                    g.FillPath(brControl, obp);
+                    g.DrawPath(penBento, obp);
+                }
+                var adjOpenBtn = ApplyMicroInteraction(g, _rcOpenPlayerBtn, 6f, alpha, acc1);
+                DrawVectorOpenExternalIcon(g, adjOpenBtn, hovOpenBtn ? colWhite : acc1);
+                if (hovOpenBtn)
+                {
+                    foundHoverTip = "Открыть плеер";
+                    foundHoverRect = _rcOpenPlayerBtn;
+                }
+
+                var titleRc = new RectangleF(metaLeft, inY + line1H, metaW, line2H);
                 var artistRc = new RectangleF(metaLeft, titleRc.Bottom - 1f, metaW, line3H);
                 DrawContrastText(g, _currentMedia.Title, _fontTitle, colWhite, titleRc, _sfLeft);
                 DrawContrastText(g, _currentMedia.Artist, _fontSub, colMuted, artistRc, _sfLeft);
@@ -15890,7 +16027,7 @@ namespace DynamicIslandWin
                 bool iconOnlyVolLabels = (singleVolW < 126f * rs);
                 float pctBoxW = Math.Max(34f, 36f * Math.Min(1.22f, rs));
 
-                // 1) Left Volume Capsule: "Звук ПК" (PC Master Volume)
+                // 1) Left Volume Capsule: "Общий звук" (System Master Volume with PC/Monitor Icon)
                 _rcPcVolCard = new RectangleF(padX, curY, singleVolW, row2H);
                 using (GraphicsPath vcp1 = CreateRoundedRectPath(_rcPcVolCard, 11f))
                 {
@@ -15900,13 +16037,28 @@ namespace DynamicIslandWin
 
                 int shownPcVol = (_displayVolume >= 0) ? _displayVolume : _audio.LastVolume;
                 _rcMuteBtn = new RectangleF(_rcPcVolCard.X + 3f, curY + (row2H - 24f) * 0.5f, 22f, 24f);
-                DrawVectorSpeakerIcon(g, _rcMuteBtn, _audio.LastMuted, shownPcVol, colWhite);
+                ApplyMicroInteraction(g, _rcMuteBtn, 7f, alpha, acc1);
+                DrawVectorPcMonitorIcon(g, _rcMuteBtn, _audio.LastMuted, shownPcVol, colWhite, acc1);
 
-                float pcLblW = iconOnlyVolLabels ? 0f : (compactVolLabels ? (24f * rs) : (52f * rs));
+                float availForPcLblAndSlider = (_rcPcVolCard.Right - pctBoxW - 3f) - (_rcMuteBtn.Right + 1f);
+                float fullPcLblW = _cachedMasterVolFullLblW;
+                float shortPcLblW = _cachedMasterVolShortLblW;
+                float pcLblW = 0f;
+                string pcLblText = "";
+                if (!iconOnlyVolLabels && availForPcLblAndSlider - fullPcLblW - 4f >= 30f)
+                {
+                    pcLblW = fullPcLblW;
+                    pcLblText = "Общий звук";
+                }
+                else if (!iconOnlyVolLabels && availForPcLblAndSlider - shortPcLblW - 4f >= 28f)
+                {
+                    pcLblW = shortPcLblW;
+                    pcLblText = "Общий";
+                }
                 if (pcLblW > 0f)
                 {
                     var lblPcRc = new RectangleF(_rcMuteBtn.Right + 1f, curY, pcLblW, row2H);
-                    DrawContrastText(g, compactVolLabels ? "ПК" : "Звук ПК", _fontSmall, colWhite, lblPcRc, _sfLeft);
+                    DrawContrastText(g, pcLblText, _fontSmall, colWhite, lblPcRc, _sfLeft);
                 }
 
                 float pcSliderLeft = _rcMuteBtn.Right + pcLblW + 4f;
@@ -16031,8 +16183,6 @@ namespace DynamicIslandWin
                 _dockRects.Clear();
                 _rcDockScrollPrevBtn = RectangleF.Empty;
                 _rcDockScrollNextBtn = RectangleF.Empty;
-                string foundHoverTip = "";
-                RectangleF foundHoverRect = RectangleF.Empty;
 
                 int totalApps = _config.pinned_apps.Count;
                 float dockBtnSz = Math.Max(28f, Math.Min(36f, row3H));
