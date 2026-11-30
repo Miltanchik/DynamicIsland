@@ -1926,12 +1926,29 @@ namespace DynamicIslandWin
             "gom", "zunevideo", "video.ui", "smplayer"
         };
 
-        public static bool IsPureMusicOnlyApp(string appIdOrName)
+        public static bool IsBrowserAppId(string appIdOrName)
         {
             if (string.IsNullOrEmpty(appIdOrName)) return false;
             string low = appIdOrName.ToLowerInvariant();
-            foreach (string b in BrowserKeywords)
-                if (low.Contains(b)) return false;
+            if (low.Contains("yandexmusic") || low.Contains("yandex.music") || low.Contains("music.yandex") ||
+                low.Contains("яндекс музык") || low.Contains("ru.yandex.desktop.music"))
+                return false;
+            if (low.Contains("chrome") || low.Contains("msedge") || low.Contains("firefox") || low.Contains("308046b0af4a39cb") ||
+                low.Contains("opera") || low.Contains("brave") || low.Contains("vivaldi") || low.Contains("browser") ||
+                low.Contains("waterfox") || low.Contains("thorium") || low.Contains("librewolf") || low.Contains("floorp") || low.Contains("whale"))
+                return true;
+            string fileStem = low;
+            if (fileStem.EndsWith(".exe", StringComparison.Ordinal)) fileStem = fileStem.Substring(0, fileStem.Length - 4);
+            if (fileStem == "yandex" || fileStem == "arc" || fileStem == "zen")
+                return true;
+            return false;
+        }
+
+        public static bool IsPureMusicOnlyApp(string appIdOrName)
+        {
+            if (string.IsNullOrEmpty(appIdOrName)) return false;
+            if (IsBrowserAppId(appIdOrName)) return false;
+            string low = appIdOrName.ToLowerInvariant();
             foreach (string m in PureMusicOnlyKeywords)
                 if (low.Contains(m)) return true;
             return false;
@@ -1945,7 +1962,9 @@ namespace DynamicIslandWin
                 if (low.Contains(v)) return true;
             return false;
         }
+        private static readonly object _exeCacheLock = new object();
         private static readonly Dictionary<string, string> _exePathCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> _prevPlayingAppIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly string[] DedicatedPlayerKeywords = new string[]
         {
@@ -2055,9 +2074,8 @@ namespace DynamicIslandWin
         public static bool IsDedicatedMusicApp(string appIdOrName)
         {
             if (string.IsNullOrEmpty(appIdOrName)) return false;
+            if (IsBrowserAppId(appIdOrName)) return false;
             string lower = appIdOrName.ToLowerInvariant();
-            foreach (string kw in BrowserKeywords)
-                if (lower.Contains(kw)) return false;
             foreach (string kw in DedicatedPlayerKeywords)
                 if (lower.Contains(kw)) return true;
             return !lower.Contains("explorer");
@@ -2213,11 +2231,11 @@ namespace DynamicIslandWin
                                               (isPlaying && unchecked(nowTick - entry.LastPropsFetchTick) >= 8000);
                         if (needPropsFetch)
                         {
-                            entry.PropsDirty = false;
-                            entry.LastPropsFetchTick = nowTick;
-                            var props = WaitWinRt(s.TryGetMediaPropertiesAsync(), 320);
+                            var props = WaitWinRt(s.TryGetMediaPropertiesAsync(), 420);
                             if (props != null)
                             {
+                                entry.PropsDirty = false;
+                                entry.LastPropsFetchTick = nowTick;
                                 entry.Title = !string.IsNullOrWhiteSpace(props.Title) ? props.Title.Trim() : "";
                                 entry.Artist = !string.IsNullOrWhiteSpace(props.Artist) ? props.Artist.Trim() : "";
                                 entry.ThumbnailRef = props.Thumbnail;
@@ -2279,10 +2297,7 @@ namespace DynamicIslandWin
                         }
                         catch { }
 
-                        string appLower = appId.ToLowerInvariant();
-                        bool isBrowserSession = false;
-                        for (int b = 0; b < BrowserKeywords.Length; b++)
-                            if (appLower.Contains(BrowserKeywords[b])) { isBrowserSession = true; break; }
+                        bool isBrowserSession = IsBrowserAppId(appId);
 
                         bool titleLooksVideoExt = false;
                         if (!smtcTypeMusic && !isPureMusic && !string.IsNullOrEmpty(title))
@@ -2314,8 +2329,11 @@ namespace DynamicIslandWin
                             NativeSession = s
                         };
                         string cachedExe;
-                        if (_exePathCache.TryGetValue(appId, out cachedExe))
-                            snap.ExecutablePath = cachedExe;
+                        lock (_exeCacheLock)
+                        {
+                            if (_exePathCache.TryGetValue(appId, out cachedExe))
+                                snap.ExecutablePath = cachedExe;
+                        }
                         list.Add(snap);
                     }
                 }
@@ -2330,11 +2348,42 @@ namespace DynamicIslandWin
 
             if (list.Count == 0)
             {
+                lock (_smtcLock) { _prevPlayingAppIds.Clear(); }
                 activeSession = new MediaSessionSnapshot();
                 activeIndex = 0;
                 return list;
             }
 
+            // If another player newly transitioned from Paused -> Playing externally, release manual pin so active audio surfaces;
+            // otherwise keep user's manual selection strictly pinned (+5000) so GetCurrentSession() / playing browser never snaps back!
+            lock (_smtcLock)
+            {
+                string curManual = _manualSelectedAppId;
+                if (!string.IsNullOrEmpty(curManual))
+                {
+                    bool manualStillExists = false;
+                    bool externalNewlyStarted = false;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var it = list[i];
+                        if (string.Equals(it.AppId, curManual, StringComparison.OrdinalIgnoreCase))
+                            manualStillExists = true;
+                        else if (it.IsPlaying && !_prevPlayingAppIds.Contains(it.AppId))
+                            externalNewlyStarted = true;
+                    }
+                    if (!manualStillExists || externalNewlyStarted)
+                        _manualSelectedAppId = "";
+                }
+
+                _prevPlayingAppIds.Clear();
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].IsPlaying && !string.IsNullOrEmpty(list[i].AppId))
+                        _prevPlayingAppIds.Add(list[i].AppId);
+                }
+            }
+
+            string pinnedAppId = _manualSelectedAppId;
             int bestIdx = 0;
             int bestScore = int.MinValue;
             for (int i = 0; i < list.Count; i++)
@@ -2343,10 +2392,10 @@ namespace DynamicIslandWin
                 int score = 0;
                 if (item.IsPlaying) score += 1000;
                 if (preferDedicatedPlayers && item.IsDedicatedPlayer) score += 450;
-                if (!string.IsNullOrEmpty(_manualSelectedAppId) &&
-                    string.Equals(item.AppId, _manualSelectedAppId, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(pinnedAppId) &&
+                    string.Equals(item.AppId, pinnedAppId, StringComparison.OrdinalIgnoreCase))
                 {
-                    score += 600;
+                    score += 5000;
                 }
                 if (score > bestScore)
                 {
@@ -2359,15 +2408,31 @@ namespace DynamicIslandWin
             activeIndex = bestIdx;
             activeSession = list[bestIdx];
 
-            AttachOrQueueCoverArtAsync(activeSession);
+            AttachOrQueueCoverArtAsync(activeSession, false);
             return list;
         }
 
-        public static void CycleNextPlayer(List<MediaSessionSnapshot> players)
+        public static string CycleNextPlayer(List<MediaSessionSnapshot> players, string currentAppId = null)
         {
-            if (players == null || players.Count <= 1) return;
-            _selectedPlayerIndex = (_selectedPlayerIndex + 1) % players.Count;
-            _manualSelectedAppId = players[_selectedPlayerIndex].AppId;
+            if (players == null || players.Count <= 1) return "";
+            int curIdx = -1;
+            if (!string.IsNullOrEmpty(currentAppId))
+            {
+                for (int i = 0; i < players.Count; i++)
+                {
+                    if (string.Equals(players[i].AppId, currentAppId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        curIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (curIdx < 0)
+                curIdx = Math.Max(0, Math.Min(players.Count - 1, _selectedPlayerIndex));
+            int nextIdx = (curIdx + 1) % players.Count;
+            _selectedPlayerIndex = nextIdx;
+            _manualSelectedAppId = players[nextIdx].AppId ?? "";
+            return _manualSelectedAppId;
         }
 
         public static void SelectPlayerByAppId(string appId)
@@ -2375,7 +2440,7 @@ namespace DynamicIslandWin
             _manualSelectedAppId = appId ?? "";
         }
 
-        private static void AttachOrQueueCoverArtAsync(MediaSessionSnapshot snap)
+        public static void AttachOrQueueCoverArtAsync(MediaSessionSnapshot snap, bool immediate = false)
         {
             if (snap == null || snap.NativeSession == null) return;
             string key = snap.AppId + "::" + snap.Title + "::" + snap.Artist;
@@ -2392,7 +2457,6 @@ namespace DynamicIslandWin
                     }
                     return;
                 }
-                // Keep previous cover briefly during 160ms debounce if desired, or clear
             }
 
             IRandomAccessStreamReference thumbRef = null;
@@ -2408,9 +2472,12 @@ namespace DynamicIslandWin
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                // 160ms debounce: if user rapidly clicks Skip 5x, intermediate covers are cancelled before touching I/O or GDI+!
-                Thread.Sleep(160);
-                if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                // 150ms debounce on rapid Skip clicks; 0ms when user explicitly switches active player!
+                if (!immediate)
+                {
+                    Thread.Sleep(150);
+                    if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                }
 
                 try
                 {
