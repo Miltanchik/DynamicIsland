@@ -11432,6 +11432,9 @@ namespace DynamicIslandWin
 
         private RectangleF _rcSongClickZone;
         private RectangleF _rcPlayerBadge;
+        private RectangleF _rcOpenPlayerBtn;
+        private float _cachedMasterVolFullLblW = 70f;
+        private float _cachedMasterVolShortLblW = 42f;
         private RectangleF _rcLikeBtn, _rcPrevBtn, _rcPlayBtn, _rcNextBtn, _rcProgressBar;
         private RectangleF _rcMuteBtn, _rcVolSlider, _rcVolPctLabel, _rcMusicMuteBtn, _rcMusicVolSlider, _rcMusicVolPctLabel, _rcPomoBtn, _rcSettingsBtn;
         private RectangleF _rcPcVolCard, _rcMusicVolCard;
@@ -11573,6 +11576,21 @@ namespace DynamicIslandWin
             _fontSmall = new Font("Segoe UI Semibold", 10.5f * _layoutScale, FontStyle.Bold, GraphicsUnit.Pixel);
             _fontMono = new Font("Consolas", 11.0f * _layoutScale, FontStyle.Bold, GraphicsUnit.Pixel);
             _fontMonoCompact = new Font("Consolas", 12.8f * _layoutScale, FontStyle.Bold, GraphicsUnit.Pixel);
+
+            try
+            {
+                using (var tmpBmp = new Bitmap(16, 16))
+                using (var mg = Graphics.FromImage(tmpBmp))
+                {
+                    _cachedMasterVolFullLblW = (float)Math.Ceiling(mg.MeasureString("Общий звук", _fontSmall, 300, _sfLeft).Width) + 2f;
+                    _cachedMasterVolShortLblW = (float)Math.Ceiling(mg.MeasureString("Общий", _fontSmall, 200, _sfLeft).Width) + 2f;
+                }
+            }
+            catch
+            {
+                _cachedMasterVolFullLblW = 70f * _layoutScale;
+                _cachedMasterVolShortLblW = 42f * _layoutScale;
+            }
         }
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
@@ -12888,7 +12906,7 @@ namespace DynamicIslandWin
 
             _audio.SetVolume(_audio.LastVolume + (e.Delta > 0 ? 2 : -2));
             if (_mode != IslandMode.Expanded)
-                TriggerLiveActivity("Звук ПК  " + _audio.LastVolume + "%");
+                TriggerLiveActivity("Общий звук  " + _audio.LastVolume + "%");
             else
                 RenderLayeredFrame();
         }
@@ -13062,20 +13080,28 @@ namespace DynamicIslandWin
 
                 bool hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && _currentMedia != null && _currentMedia.NativeSession != null);
 
+                if (_rcOpenPlayerBtn.Width > 0 && _rcOpenPlayerBtn.Contains(pt))
+                {
+                    ExecuteOpenPlayerButtonAction(PointToScreen(new Point((int)_rcOpenPlayerBtn.X, (int)_rcOpenPlayerBtn.Bottom + 6)));
+                    return;
+                }
+
                 if (_rcPlayerBadge.Contains(pt))
                 {
                     if (!hasLiveSession)
                     {
-                        HandleInactiveMediaButtonOrPrompt("play", PointToScreen(new Point((int)_rcPlayerBadge.X, (int)_rcPlayerBadge.Bottom + 4)), true);
+                        ExecuteOpenPlayerButtonAction(PointToScreen(new Point((int)_rcPlayerBadge.X, (int)_rcPlayerBadge.Bottom + 4)));
                     }
                     else if (_allPlayers.Count > 1)
                     {
                         MultiPlayerMediaController.CycleNextPlayer(_allPlayers);
                         _bgStateDirty = true;
+                        _bgWakeEvent.Set();
+                        WakeRenderLoop();
                     }
                     else
                     {
-                        MultiPlayerMediaController.ActivatePlayerWindowAsync(_currentMedia);
+                        ExecuteOpenPlayerButtonAction(PointToScreen(new Point((int)_rcPlayerBadge.X, (int)_rcPlayerBadge.Bottom + 4)));
                     }
                     return;
                 }
