@@ -5431,6 +5431,12 @@ namespace DynamicIslandWin
             el.get_CurrentAriaProperties(out rawAria);
 
             string nmNorm = Norm(rawNm), helpNorm = Norm(rawHelp), aidNorm = Norm(rawAid), clsNorm = Norm(rawCls), accNorm = Norm(rawAcc), roleNorm = Norm(rawRole);
+            if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) &&
+                ((!string.IsNullOrEmpty(nmNorm) && nmNorm.Contains(_expectedDomTitleProbe)) ||
+                 (!string.IsNullOrEmpty(helpNorm) && helpNorm.Contains(_expectedDomTitleProbe))))
+            {
+                _domTitleProbeMatched = true;
+            }
             if (IsStrongAnchor(nmNorm, aidNorm) || IsStrongAnchor(helpNorm, clsNorm)) strongAnchors.Add(items.Count);
             else if (IsPlayAnchor(nmNorm, aidNorm) || IsPlayAnchor(helpNorm, clsNorm)) playAnchors.Add(items.Count);
 
@@ -5534,11 +5540,12 @@ namespace DynamicIslandWin
             int maxAttempts = allowColdWakeRetry ? 3 : 1;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
+                int renderAccBtns = 0;
                 int accBtns = 0;
                 string subDbg;
                 if (renderHwnd != IntPtr.Zero)
                 {
-                    var hitAccR = ScanAccWindow(topHwnd, renderHwnd, winRc, isIconic, out isCurrentlyLiked, out accBtns, out subDbg);
+                    var hitAccR = ScanAccWindow(topHwnd, renderHwnd, winRc, isIconic, out isCurrentlyLiked, out renderAccBtns, out subDbg);
                     if (hitAccR != null) { debugSummary = subDbg; return hitAccR; }
                     if (!string.IsNullOrEmpty(subDbg)) lastAttemptDbg = "IA2Render:" + subDbg;
                 }
@@ -5588,7 +5595,8 @@ namespace DynamicIslandWin
                     finally { ReleaseCom(cInter); ReleaseCom(cChk); ReleaseCom(cBtn); }
                 }
 
-                if (attempt + 1 < maxAttempts && Math.Max(accBtns, uiaBtns) <= 5)
+                if (attempt + 1 < maxAttempts &&
+                    ((renderHwnd != IntPtr.Zero && renderAccBtns <= 3) || Math.Max(accBtns, uiaBtns) <= 5))
                 {
                     Thread.Sleep(220);
                     continue;
@@ -5637,11 +5645,17 @@ namespace DynamicIslandWin
                 }
                 catch (Exception ex) { LogDiagnostic("WARN", "IAccessibleAction.doAction failed: " + ex.Message); }
 
-                // Tier 2: MSAA accDoDefaultAction (only when non-empty default action is declared)
+                // Tier 2: MSAA accDoDefaultAction (fast vtable first, then IDispatch fallback)
                 if (!string.IsNullOrEmpty(ctrl.DefaultActionRaw))
                 {
                     try
                     {
+                        var accNat = ctrl.ComNode as IAccessibleNative;
+                        if (accNat != null && accNat.accDoDefaultAction(_boxedChildSelf) == 0)
+                        {
+                            usedMethod = "MSAA.accDoDefaultAction(" + ctrl.DefaultActionRaw + ")";
+                            return true;
+                        }
                         ctrl.ComNode.GetType().InvokeMember("accDoDefaultAction", BindingFlags.InvokeMethod, null, ctrl.ComNode, new object[] { 0 });
                         usedMethod = "MSAA.accDoDefaultAction(" + ctrl.DefaultActionRaw + ")";
                         return true;
@@ -5722,17 +5736,11 @@ namespace DynamicIslandWin
                 IntPtr lDown = new IntPtr((int)((scanF << 16) | 1));
                 IntPtr lUp = new IntPtr(unchecked((int)(0xC0000001u | (scanF << 16))));
 
-                // Never call ShowWindow or SetForegroundWindow — send background key message directly!
-                NativeWin32.PostMessage(topHwnd, NativeWin32.WM_KEYDOWN, new IntPtr(0x46), lDown);
-                Thread.Sleep(18);
-                NativeWin32.PostMessage(topHwnd, NativeWin32.WM_KEYUP, new IntPtr(0x46), lUp);
-
-                if (renderHwnd != IntPtr.Zero && renderHwnd != topHwnd && NativeWin32.IsWindow(renderHwnd))
-                {
-                    NativeWin32.PostMessage(renderHwnd, NativeWin32.WM_KEYDOWN, new IntPtr(0x46), lDown);
-                    Thread.Sleep(18);
-                    NativeWin32.PostMessage(renderHwnd, NativeWin32.WM_KEYUP, new IntPtr(0x46), lUp);
-                }
+                // Send to ONE target window only (prefer renderHwnd if alive, otherwise topHwnd) — sending to both double-toggles Like!
+                IntPtr target = (renderHwnd != IntPtr.Zero && NativeWin32.IsWindow(renderHwnd)) ? renderHwnd : topHwnd;
+                NativeWin32.PostMessage(target, NativeWin32.WM_KEYDOWN, new IntPtr(0x46), lDown);
+                Thread.Sleep(20);
+                NativeWin32.PostMessage(target, NativeWin32.WM_KEYUP, new IntPtr(0x46), lUp);
                 return true;
             }
             catch (Exception ex) { LogDiagnostic("WARN", "Silent background key failed: " + ex.Message); return false; }
@@ -6298,16 +6306,28 @@ namespace DynamicIslandWin
                 return;
             }
 
+            string toggleProbe = ExtractDomTitleProbe(job.Snapshot.Title);
+            _expectedDomTitleProbe = toggleProbe;
+            _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && Norm(winTitle).Contains(toggleProbe);
+
             bool curLikedBefore; string beforeDbg;
             var likeCtrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, true, out curLikedBefore, out beforeDbg);
+            _expectedDomTitleProbe = null;
+
+            bool isWinLive = !NativeWin32.IsIconic(topHwnd) && NativeWin32.IsWindowVisible(topHwnd);
+            bool isChromiumLike = isYandex || isSpotify || isBrowser;
+            bool domIsLive = isWinLive && (!isChromiumLike || NativeWin32.GetForegroundWindow() == topHwnd || string.IsNullOrEmpty(toggleProbe) || _domTitleProbeMatched);
+
             if (likeCtrl != null)
             {
-                bool alreadyMatched = (curLikedBefore == job.ExpectedTargetLiked);
-                if (alreadyMatched)
+                // Only trust curLikedBefore == ExpectedTargetLiked when the player's DOM is live on the current track!
+                // When minimized/tray/occluded, Chromium's AXTree holds the frozen state of an earlier track — we MUST still invoke doAction(0)!
+                if (domIsLive && curLikedBefore == job.ExpectedTargetLiked)
                 {
                     ReleaseCom(likeCtrl.ComNode);
                     res.SyncedFromPlayer = true;
                     res.IsLiked = curLikedBefore;
+                    _lastLoggedPassiveSync = job.TrackKey + "|" + curLikedBefore;
                     LogDiagnostic("STAGE:ALIGNED", "Player already in target state IsLiked=" + res.IsLiked + " for '" + job.TrackKey + "' [" + beforeDbg + "]");
                     if (job.Callback != null) job.Callback(res);
                     return;
@@ -6320,6 +6340,21 @@ namespace DynamicIslandWin
 
                 if (invoked)
                 {
+                    if (!domIsLive)
+                    {
+                        // Minimized / tray / occluded Chromium window: IAccessibleAction.doAction(0) dispatches the click event into JS immediately,
+                        // even though AXTree readback won't repaint until the window is restored. Never send KeyF on top (that would undo the toggle!).
+                        Thread.Sleep(180);
+                        res.SyncedFromPlayer = true;
+                        res.IsLiked = job.ExpectedTargetLiked;
+                        _lastManualToggleTick = Environment.TickCount;
+                        _lastLoggedPassiveSync = job.TrackKey + "|" + job.ExpectedTargetLiked;
+                        LogDiagnostic("STAGE:SETTLED_BG", string.Format("Toggled silently in background/occluded DOM via {0} for '{1}' => target={2} [{3}]",
+                            usedMethod, job.TrackKey, job.ExpectedTargetLiked, beforeDbg));
+                        if (job.Callback != null) job.Callback(res);
+                        return;
+                    }
+
                     bool verifiedLiked = curLikedBefore;
                     bool settled = false;
                     int[] waits = new int[] { 150, 240, 350, 420 };
@@ -6348,26 +6383,41 @@ namespace DynamicIslandWin
                         return;
                     }
 
-                    LogDiagnostic("WARN", string.Format("Method {0} did not flip state within timeout for '{1}' (stayed {2}) — trying fallback.",
-                        usedMethod, job.TrackKey, verifiedLiked));
+                    // Action succeeded on the matched button, so do NOT send KeyF (avoiding double-toggle if server ACK is slow); preserve user's target state!
+                    res.SyncedFromPlayer = true;
+                    res.IsLiked = job.ExpectedTargetLiked;
+                    _lastManualToggleTick = Environment.TickCount;
+                    _lastLoggedPassiveSync = job.TrackKey + "|" + job.ExpectedTargetLiked;
+                    LogDiagnostic("STAGE:INVOKED_PENDING_ACK", string.Format("Invoked {0} for '{1}' (DOM readback still {2}, keeping target={3}) [{4}]",
+                        usedMethod, job.TrackKey, verifiedLiked, job.ExpectedTargetLiked, beforeDbg));
+                    if (job.Callback != null) job.Callback(res);
+                    return;
                 }
             }
 
             if (sup == PlayerFavoriteSupport.SupportedUiaAndBgKey && SendSilentBackgroundKeyYandex(topHwnd, renderHwnd))
             {
                 Thread.Sleep(380);
-                bool afterLiked; string afterDbg;
-                var verifyCtrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, false, out afterLiked, out afterDbg);
-                if (verifyCtrl != null)
+                if (domIsLive)
                 {
-                    ReleaseCom(verifyCtrl.ComNode);
-                    res.SyncedFromPlayer = true;
-                    res.IsLiked = afterLiked;
-                    _lastLoggedPassiveSync = job.TrackKey + "|" + afterLiked;
+                    bool afterLiked; string afterDbg;
+                    var verifyCtrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, false, out afterLiked, out afterDbg);
+                    if (verifyCtrl != null)
+                    {
+                        ReleaseCom(verifyCtrl.ComNode);
+                        res.SyncedFromPlayer = true;
+                        res.IsLiked = afterLiked;
+                        _lastLoggedPassiveSync = job.TrackKey + "|" + afterLiked;
+                    }
+                    else
+                    {
+                        res.SyncedFromPlayer = true;
+                        res.IsLiked = job.ExpectedTargetLiked;
+                    }
                 }
                 else
                 {
-                    res.SyncedFromPlayer = false;
+                    res.SyncedFromPlayer = true;
                     res.IsLiked = job.ExpectedTargetLiked;
                 }
                 _lastManualToggleTick = Environment.TickCount;
