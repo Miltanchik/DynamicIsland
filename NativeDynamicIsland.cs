@@ -4664,6 +4664,11 @@ namespace DynamicIslandWin
             return t.Length >= 2 ? t : Norm(rawTitle);
         }
 
+        public static void LogPlayerOpen(string msg)
+        {
+            LogDiagnostic("STAGE:OPEN_PLAYER", msg);
+        }
+
         private static void LogDiagnostic(string level, string msg)
         {
             try
@@ -4721,19 +4726,26 @@ namespace DynamicIslandWin
             if (snap == null) return PlayerFavoriteSupport.Unsupported;
             string combined = ((snap.AppId ?? "") + " " + (snap.DisplayAppName ?? "")).ToLowerInvariant();
             isSpotify = combined.Contains("spotify");
-            isYandex = (combined.Contains("яндекс") || combined.Contains("yandex")) && !combined.Contains("browser");
-            isBrowser = combined.Contains("chrome") || combined.Contains("msedge") || combined.Contains("edge") ||
+            isBrowser = MultiPlayerMediaController.IsBrowserAppId(snap.AppId ?? "") ||
+                        combined.Contains("chrome") || combined.Contains("msedge") || combined.Contains("edge") ||
                         combined.Contains("opera") || combined.Contains("brave") || combined.Contains("firefox") ||
                         combined.Contains("vivaldi") || combined.Contains("browser") || combined.Contains("arc") ||
                         combined.Contains("zen") || combined.Contains("waterfox") || combined.Contains("thorium") ||
                         combined.Contains("librewolf") || combined.Contains("floorp") || combined.Contains("whale");
+            isYandex = (combined.Contains("яндекс") || combined.Contains("yandex")) && !isBrowser;
 
             if (isYandex) return PlayerFavoriteSupport.SupportedUiaAndBgKey;
-            if (isBrowser && snap.IsVideoPlayback)
+            if (isBrowser)
             {
-                // Skip generic movie/video browser tabs (Kinopoisk/Rutube/movie sites) unless it's YouTube Music / music platform
                 string ttl = ((snap.Title ?? "") + " " + (snap.Artist ?? "")).ToLowerInvariant();
-                if (!ttl.Contains("youtube music") && !ttl.Contains("яндекс музык") && !ttl.Contains("spotify") && !ttl.Contains("soundcloud") && !ttl.Contains("deezer"))
+                bool hasMusicPlatformHint = ttl.Contains("youtube music") || ttl.Contains("яндекс музык") ||
+                                            ttl.Contains("spotify") || ttl.Contains("soundcloud") ||
+                                            ttl.Contains("deezer") || ttl.Contains("vk музык") || ttl.Contains("apple music");
+                bool looksNonMusicStream = snap.IsVideoPlayback ||
+                                           ttl.Contains("смотреть онлайн") || ttl.Contains("сериал") || ttl.Contains("сезон") ||
+                                           ttl.Contains("фильм ") || ttl.Contains("hdrezka") || ttl.Contains("kinopoisk") ||
+                                           ttl.Contains("кинопоиск") || ttl.Contains("rutube") || ttl.Contains("twitch");
+                if (looksNonMusicStream && !hasMusicPlatformHint)
                     return PlayerFavoriteSupport.Unsupported;
             }
             if (isSpotify || isBrowser || combined.Contains("aimp") || combined.Contains("itunes") ||
@@ -4899,11 +4911,20 @@ namespace DynamicIslandWin
                 return true;
             }
 
-            // Yandex Music v5 Next (Electron 32+): VibePlayerBar_button / ControlsBar_likeIcon / PlayerBarDesktop / BaseSonataControls / SonataControls
+            // Reject playlist / album / card track-row like buttons so they never impersonate the main Player Bar Like button!
+            bool isPlaylistRowClass = (cls.Contains("track_") || cls.Contains("trackrow") || cls.Contains("entitycard") ||
+                                       cls.Contains("horizontalcard") || cls.Contains("commoncontrols_like") || cls.Contains("playlistcard")) &&
+                                      !cls.Contains("playerbar") && !cls.Contains("sonata") && !cls.Contains("vibeplayerbar") &&
+                                      !cls.Contains("playerdesktopcontrols");
+            if (isPlaylistRowClass)
+                return false;
+
+            // Yandex Music v5 Next (Electron 32+): VibePlayerBar_button / ControlsBar_likeIcon / PlayerBarDesktop / PlayerDesktopControls_likeButton / BaseSonataControls / SonataControls
             bool isYmBarClass = cls.Contains("vibeplayerbar_button") || cls.Contains("controlsbar_like") ||
                                 cls.Contains("meta_like") || cls.Contains("playerbardesktop") ||
+                                cls.Contains("playerdesktopcontrols_like") || cls.Contains("desktopcontrols_like") ||
                                 cls.Contains("basesonatacontrols") || cls.Contains("sonatacontrols");
-            if (isYmBarClass && (act == "check" || act == "uncheck") &&
+            if (isYmBarClass && (act == "check" || act == "uncheck" || act == "press" || string.IsNullOrEmpty(act)) &&
                 !nm.Contains("не нрав") && !nm.Contains("dislike") && !nm.Contains("don't like") && !nm.Contains("звук") && !nm.Contains("mute"))
             {
                 return true;
@@ -5046,10 +5067,19 @@ namespace DynamicIslandWin
                 for (int s = 0; s < strongAnchors.Count; s++) { int d = Math.Abs(k - strongAnchors[s]); if (d < minStrong) minStrong = d; }
                 for (int p = 0; p < playAnchors.Count; p++) { int d = Math.Abs(k - playAnchors[p]); if (d < minPlay) minPlay = d; }
 
-                bool nearStrong = minStrong <= 18;
-                bool nearPlay = minPlay <= 14;
+                bool nearStrong = minStrong <= 20;
+                bool nearPlay = minPlay <= 16;
                 bool candLiked;
                 if (!EvaluateSemantics(m, nearStrong, out candLiked)) continue;
+
+                // When transport anchors (Play/Pause/Next/Prev) exist in the DOM, reject unanchored playlist/feed buttons
+                // that happen to be scrolled into the bottom 28% of the window without matching any player-bar ID or anchor!
+                if ((strongAnchors.Count > 0 || playAnchors.Count > 0) && !nearStrong && !nearPlay && !m.MatchedByStableId)
+                {
+                    if (string.IsNullOrEmpty(nearMiss))
+                        nearMiss = string.Format("unanchoredRowReject(name='{0}',cls='{1}',dS={2},dP={3})", m.NameLower, m.ClassLower, minStrong, minPlay);
+                    continue;
+                }
 
                 int score = 0;
                 if (m.MatchedByStableId) score += 4800;
@@ -5129,7 +5159,7 @@ namespace DynamicIslandWin
             object acc, int depth, ref int visitedNodes,
             List<CandidateMeta> items, List<int> strongAnchors, List<int> playAnchors)
         {
-            if (acc == null || depth > 24 || visitedNodes > 1100) return;
+            if (acc == null || depth > 32 || visitedNodes > 4200) return;
             visitedNodes++;
 
             int role = 0, state = 0, childCount = 0;
@@ -5156,8 +5186,7 @@ namespace DynamicIslandWin
                     if (cObj is int) childCount = (int)cObj;
                 }
 
-                if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) &&
-                    (role == 30 || role == 41 || role == 42 || role == 1028 || role == 20 || role == 43))
+                if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) && depth >= 2)
                 {
                     try
                     {
@@ -5167,7 +5196,7 @@ namespace DynamicIslandWin
 
                         if (!string.IsNullOrEmpty(probeNm) && Norm(probeNm).Contains(_expectedDomTitleProbe))
                             _domTitleProbeMatched = true;
-                        else if ((role == 42 || role == 30) && accNat != null)
+                        else if (accNat != null && (role == 42 || role == 30 || role == 20))
                         {
                             string probeVal;
                             if (accNat.get_accValue(_boxedChildSelf, out probeVal) == 0 &&
@@ -5265,24 +5294,83 @@ namespace DynamicIslandWin
             }
             catch { if (!addedSelf) return; }
 
-            if (childCount <= 0 || childCount > 500) return;
-            object[] kids = new object[childCount];
-            int got;
-            if (AccessibleChildren(acc, 0, childCount, kids, out got) == 0 && got > 0)
+            if (childCount <= 0) return;
+            if (childCount <= 360)
             {
-                for (int i = 0; i < got; i++)
+                object[] kids = new object[childCount];
+                int got;
+                if (AccessibleChildren(acc, 0, childCount, kids, out got) == 0 && got > 0)
                 {
-                    object k = kids[i];
-                    if (k != null && !(k is int))
+                    for (int i = 0; i < got; i++)
                     {
-                        int beforeCount = items.Count;
-                        CollectAccButtonsRecursive(k, depth + 1, ref visitedNodes, items, strongAnchors, playAnchors);
-                        bool retained = false;
-                        for (int checkIdx = beforeCount; checkIdx < items.Count; checkIdx++)
+                        object k = kids[i];
+                        if (k is int && !_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) && accNat != null)
                         {
-                            if (ReferenceEquals(items[checkIdx].ComNode, k)) { retained = true; break; }
+                            try
+                            {
+                                string cNm;
+                                if (accNat.get_accName(k, out cNm) == 0 && !string.IsNullOrEmpty(cNm) && Norm(cNm).Contains(_expectedDomTitleProbe))
+                                    _domTitleProbeMatched = true;
+                            }
+                            catch { }
                         }
-                        if (!retained) ReleaseCom(k);
+                        else if (k != null && !(k is int))
+                        {
+                            int beforeCount = items.Count;
+                            CollectAccButtonsRecursive(k, depth + 1, ref visitedNodes, items, strongAnchors, playAnchors);
+                            bool retained = false;
+                            for (int checkIdx = beforeCount; checkIdx < items.Count; checkIdx++)
+                            {
+                                if (ReferenceEquals(items[checkIdx].ComNode, k)) { retained = true; break; }
+                            }
+                            if (!retained) ReleaseCom(k);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // Large playlist container (>360 children): scan head (120) + tail (240) so the bottom Player Bar at the end of DOM is NEVER skipped!
+                int headCount = 120;
+                object[] headKids = new object[headCount];
+                int gotHead;
+                if (AccessibleChildren(acc, 0, headCount, headKids, out gotHead) == 0 && gotHead > 0)
+                {
+                    for (int i = 0; i < gotHead; i++)
+                    {
+                        object k = headKids[i];
+                        if (k != null && !(k is int))
+                        {
+                            int beforeCount = items.Count;
+                            CollectAccButtonsRecursive(k, depth + 1, ref visitedNodes, items, strongAnchors, playAnchors);
+                            bool retained = false;
+                            for (int checkIdx = beforeCount; checkIdx < items.Count; checkIdx++)
+                                if (ReferenceEquals(items[checkIdx].ComNode, k)) { retained = true; break; }
+                            if (!retained) ReleaseCom(k);
+                        }
+                    }
+                }
+
+                int tailCount = Math.Min(240, childCount - headCount);
+                if (tailCount > 0)
+                {
+                    object[] tailKids = new object[tailCount];
+                    int gotTail;
+                    if (AccessibleChildren(acc, childCount - tailCount, tailCount, tailKids, out gotTail) == 0 && gotTail > 0)
+                    {
+                        for (int i = 0; i < gotTail; i++)
+                        {
+                            object k = tailKids[i];
+                            if (k != null && !(k is int))
+                            {
+                                int beforeCount = items.Count;
+                                CollectAccButtonsRecursive(k, depth + 1, ref visitedNodes, items, strongAnchors, playAnchors);
+                                bool retained = false;
+                                for (int checkIdx = beforeCount; checkIdx < items.Count; checkIdx++)
+                                    if (ReferenceEquals(items[checkIdx].ComNode, k)) { retained = true; break; }
+                                if (!retained) ReleaseCom(k);
+                            }
+                        }
                     }
                 }
             }
