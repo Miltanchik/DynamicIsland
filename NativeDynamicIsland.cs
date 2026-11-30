@@ -1892,6 +1892,7 @@ namespace DynamicIslandWin
         public object NativeSession = null;
         public int ProcessId = 0;
         public string ExecutablePath = "";
+        public bool HasRealMetadata = false;
 
         public double GetLivePositionSec()
         {
@@ -1905,6 +1906,7 @@ namespace DynamicIslandWin
         private static readonly object _coverLock = new object();
         private static readonly Queue<Bitmap> _retiredCovers = new Queue<Bitmap>();
         private static string _cachedCoverKey = "";
+        private static string _loadingCoverKey = "";
         private static Bitmap _cachedCoverBmp = null;
         private static Color _cachedCovC1 = Color.FromArgb(34, 211, 238);
         private static Color _cachedCovC2 = Color.FromArgb(236, 72, 153);
@@ -1999,6 +2001,7 @@ namespace DynamicIslandWin
             public IRandomAccessStreamReference ThumbnailRef = null;
             public volatile bool PropsDirty = true;
             public int LastPropsFetchTick = 0;
+            public int MissingThumbRetries = 0;
             public bool EventsWired = false;
         }
 
@@ -2225,20 +2228,36 @@ namespace DynamicIslandWin
                         var pb = s.GetPlaybackInfo();
                         bool isPlaying = pb != null && pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
-                        // Fetch cross-process MediaProperties ONLY when event flagged dirty, empty title, or rare 8s reconciliation
+                        // Fetch cross-process MediaProperties when event flagged dirty, empty title, missing delayed thumbnail, or 8s reconciliation
+                        bool missingDelayedThumb = (entry.ThumbnailRef == null && !string.IsNullOrEmpty(entry.Title) &&
+                                                    entry.MissingThumbRetries < 6 && unchecked(nowTick - entry.LastPropsFetchTick) >= 700);
                         bool needPropsFetch = entry.PropsDirty ||
                                               string.IsNullOrEmpty(entry.Title) ||
+                                              missingDelayedThumb ||
                                               (isPlaying && unchecked(nowTick - entry.LastPropsFetchTick) >= 8000);
                         if (needPropsFetch)
                         {
-                            var props = WaitWinRt(s.TryGetMediaPropertiesAsync(), 420);
+                            var props = WaitWinRt(s.TryGetMediaPropertiesAsync(), 550);
                             if (props != null)
                             {
+                                string newTitle = !string.IsNullOrWhiteSpace(props.Title) ? props.Title.Trim() : "";
+                                string newArtist = !string.IsNullOrWhiteSpace(props.Artist) ? props.Artist.Trim() : "";
+                                if (!string.Equals(entry.Title, newTitle, StringComparison.Ordinal) ||
+                                    !string.Equals(entry.Artist, newArtist, StringComparison.Ordinal))
+                                {
+                                    entry.MissingThumbRetries = 0;
+                                }
+                                else if (props.Thumbnail == null && missingDelayedThumb)
+                                {
+                                    entry.MissingThumbRetries++;
+                                }
+
                                 entry.PropsDirty = false;
                                 entry.LastPropsFetchTick = nowTick;
-                                entry.Title = !string.IsNullOrWhiteSpace(props.Title) ? props.Title.Trim() : "";
-                                entry.Artist = !string.IsNullOrWhiteSpace(props.Artist) ? props.Artist.Trim() : "";
-                                entry.ThumbnailRef = props.Thumbnail;
+                                entry.Title = newTitle;
+                                entry.Artist = newArtist;
+                                if (props.Thumbnail != null || entry.MissingThumbRetries == 0)
+                                    entry.ThumbnailRef = props.Thumbnail;
                                 entry.SmtcTypeVideo = false;
                                 entry.SmtcTypeMusic = false;
                                 try
@@ -2253,6 +2272,7 @@ namespace DynamicIslandWin
                             }
                         }
 
+                        bool hasRealMeta = !string.IsNullOrEmpty(entry.Title);
                         string title = entry.Title;
                         string artist = entry.Artist;
                         if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(artist))
@@ -2326,7 +2346,8 @@ namespace DynamicIslandWin
                             PositionSec = posSec,
                             DurationSec = durSec,
                             SampledAtUtc = DateTime.UtcNow,
-                            NativeSession = s
+                            NativeSession = s,
+                            HasRealMetadata = hasRealMeta
                         };
                         string cachedExe;
                         lock (_exeCacheLock)
@@ -2440,138 +2461,262 @@ namespace DynamicIslandWin
             _manualSelectedAppId = appId ?? "";
         }
 
-        public static void AttachOrQueueCoverArtAsync(MediaSessionSnapshot snap, bool immediate = false)
+        public static string BuildCoverCacheKey(MediaSessionSnapshot snap)
         {
-            if (snap == null || snap.NativeSession == null) return;
-            string key = snap.AppId + "::" + snap.Title + "::" + snap.Artist;
+            if (snap == null) return "";
+            string trackKey = PlayerFavoriteEngine.BuildTrackKey(snap);
+            if (string.IsNullOrEmpty(trackKey)) return "";
+            string appLow = (snap.AppId ?? "").Trim().ToLowerInvariant();
+            string artistLow = (snap.Artist ?? "").Trim().ToLowerInvariant();
+            string titleLow = (snap.Title ?? "").Trim().ToLowerInvariant();
+            return appLow + "::" + artistLow + "::" + titleLow;
+        }
+
+        public static bool TryApplyCachedCover(MediaSessionSnapshot snap)
+        {
+            if (snap == null) return false;
+            string key = BuildCoverCacheKey(snap);
+            if (string.IsNullOrEmpty(key)) return false;
             lock (_coverLock)
             {
-                if (string.Equals(key, _cachedCoverKey, StringComparison.Ordinal))
+                if (string.Equals(key, _cachedCoverKey, StringComparison.Ordinal) && _cachedCoverBmp != null)
                 {
-                    if (_cachedCoverBmp != null)
-                    {
-                        snap.CoverBitmap = _cachedCoverBmp;
-                        snap.CoverColor1 = _cachedCovC1;
-                        snap.CoverColor2 = _cachedCovC2;
-                        snap.HasCoverColors = true;
-                    }
-                    return;
+                    snap.CoverBitmap = _cachedCoverBmp;
+                    snap.CoverColor1 = _cachedCovC1;
+                    snap.CoverColor2 = _cachedCovC2;
+                    snap.HasCoverColors = true;
+                    return true;
                 }
             }
+            return false;
+        }
 
-            IRandomAccessStreamReference thumbRef = null;
+        public static void ForceRefreshAllSessionsAfterResume()
+        {
             lock (_smtcLock)
             {
-                CachedSmtcSession entry;
-                if (_sessionCache.TryGetValue(snap.AppId, out entry))
-                    thumbRef = entry.ThumbnailRef;
+                _sessionsListDirty = true;
+                foreach (var kv in _sessionCache)
+                {
+                    if (kv.Value != null)
+                    {
+                        kv.Value.PropsDirty = true;
+                        kv.Value.MissingThumbRetries = 0;
+                    }
+                }
+            }
+            lock (_coverLock)
+            {
+                if (_cachedCoverBmp == null)
+                {
+                    _cachedCoverKey = "";
+                    _loadingCoverKey = "";
+                }
+            }
+        }
+
+        public static void AttachOrQueueCoverArtAsync(MediaSessionSnapshot snap, bool immediate = false, bool forceReload = false)
+        {
+            if (snap == null || snap.NativeSession == null) return;
+            string key = BuildCoverCacheKey(snap);
+            if (string.IsNullOrEmpty(key))
+            {
+                // Placeholder metadata ("На паузе" / "Воспроизведение"): never poison _cachedCoverKey!
+                return;
             }
 
-            int myGen = Interlocked.Increment(ref _coverLoadGen);
+            int myGen;
+            lock (_coverLock)
+            {
+                if (!forceReload && string.Equals(key, _cachedCoverKey, StringComparison.Ordinal) && _cachedCoverBmp != null)
+                {
+                    snap.CoverBitmap = _cachedCoverBmp;
+                    snap.CoverColor1 = _cachedCovC1;
+                    snap.CoverColor2 = _cachedCovC2;
+                    snap.HasCoverColors = true;
+                    return;
+                }
+
+                // Clear stale cover if track switched so old artwork never lingers on a new song
+                if (!string.Equals(key, _cachedCoverKey, StringComparison.Ordinal))
+                {
+                    snap.CoverBitmap = null;
+                    snap.HasCoverColors = false;
+                }
+
+                // Deduplicate: if a worker is already fetching cover art for this exact track, let it finish instead of cancelling it!
+                if (!forceReload && string.Equals(key, _loadingCoverKey, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _loadingCoverKey = key;
+                myGen = Interlocked.Increment(ref _coverLoadGen);
+            }
+
+            string capturedAppId = snap.AppId ?? "";
             var capturedSes = (GlobalSystemMediaTransportControlsSession)snap.NativeSession;
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                // 150ms debounce on rapid Skip clicks; 0ms when user explicitly switches active player!
-                if (!immediate)
-                {
-                    Thread.Sleep(150);
-                    if (Volatile.Read(ref _coverLoadGen) != myGen) return;
-                }
-
+                bool loadedOk = false;
                 try
                 {
-                    IRandomAccessStreamReference tr = thumbRef;
-                    if (tr == null)
-                    {
-                        var props = WaitWinRt(capturedSes.TryGetMediaPropertiesAsync(), 350);
-                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
-                        if (props != null) tr = props.Thumbnail;
-                    }
+                    // Retry schedule handles delayed SMTC thumbnails (200-900ms in Yandex Music / Spotify / Chrome) & post-game swap-in!
+                    int[] retryDelaysMs = immediate
+                        ? new int[] { 0, 300, 850, 1750 }
+                        : new int[] { 90, 320, 900, 1850 };
 
-                    if (tr == null)
+                    for (int attempt = 0; attempt < retryDelaysMs.Length; attempt++)
                     {
+                        if (retryDelaysMs[attempt] > 0)
+                        {
+                            Thread.Sleep(retryDelaysMs[attempt]);
+                        }
+                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+
+                        IRandomAccessStreamReference tr = null;
+                        if (attempt == 0 && !forceReload)
+                        {
+                            lock (_smtcLock)
+                            {
+                                CachedSmtcSession entry;
+                                if (_sessionCache.TryGetValue(capturedAppId, out entry))
+                                    tr = entry.ThumbnailRef;
+                            }
+                        }
+
+                        if (tr == null)
+                        {
+                            var props = WaitWinRt(capturedSes.TryGetMediaPropertiesAsync(), 650);
+                            if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                            if (props != null && props.Thumbnail != null)
+                            {
+                                tr = props.Thumbnail;
+                                lock (_smtcLock)
+                                {
+                                    CachedSmtcSession entry;
+                                    if (_sessionCache.TryGetValue(capturedAppId, out entry))
+                                        entry.ThumbnailRef = tr;
+                                }
+                            }
+                        }
+
+                        if (tr == null)
+                            continue;
+
+                        byte[] raw = null;
+                        using (var stream = WaitWinRt(tr.OpenReadAsync(), 750))
+                        {
+                            if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                            if (stream != null && stream.Size > 0 && stream.Size < 12000000)
+                            {
+                                uint size = (uint)stream.Size;
+                                using (var reader = new DataReader(stream))
+                                {
+                                    uint loadedBytes = WaitWinRt(reader.LoadAsync(size), 750);
+                                    if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                                    if (loadedBytes >= size && size > 0)
+                                    {
+                                        raw = new byte[size];
+                                        reader.ReadBytes(raw);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (raw == null || raw.Length == 0)
+                            continue;
+
+                        Bitmap bmp = null;
+                        Color ext1 = Color.FromArgb(34, 211, 238);
+                        Color ext2 = Color.FromArgb(236, 72, 153);
+                        using (var ms = new MemoryStream(raw))
+                        using (var srcImg = Image.FromStream(ms))
+                        {
+                            bmp = new Bitmap(92, 92, PixelFormat.Format32bppPArgb);
+                            using (Graphics g = Graphics.FromImage(bmp))
+                            {
+                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                                g.SmoothingMode = SmoothingMode.AntiAlias;
+                                g.DrawImage(srcImg, new Rectangle(0, 0, 92, 92));
+                            }
+                            ColorThemeUtils.ExtractDominantPairFromBitmap(bmp, out ext1, out ext2);
+                        }
+
+                        if (Volatile.Read(ref _coverLoadGen) != myGen)
+                        {
+                            if (bmp != null) bmp.Dispose();
+                            return;
+                        }
+
                         lock (_coverLock)
                         {
+                            var prevBmp = _cachedCoverBmp;
+                            _cachedCoverBmp = bmp;
+                            _cachedCovC1 = ext1;
+                            _cachedCovC2 = ext2;
                             _cachedCoverKey = key;
-                            if (_cachedCoverBmp != null)
+                            if (string.Equals(_loadingCoverKey, key, StringComparison.Ordinal))
+                                _loadingCoverKey = "";
+
+                            snap.CoverBitmap = bmp;
+                            snap.CoverColor1 = ext1;
+                            snap.CoverColor2 = ext2;
+                            snap.HasCoverColors = true;
+                            if (prevBmp != null && !ReferenceEquals(prevBmp, bmp))
+                            {
+                                _retiredCovers.Enqueue(prevBmp);
+                                while (_retiredCovers.Count > 12)
+                                {
+                                    var oldCover = _retiredCovers.Dequeue();
+                                    if (oldCover != null) { try { oldCover.Dispose(); } catch { } }
+                                }
+                            }
+                        }
+                        loadedOk = true;
+                        Action ev = OnAsyncCoverArtReady;
+                        if (ev != null) { try { ev(); } catch { } }
+                        return;
+                    }
+
+                    // All retries exhausted and player genuinely provided no cover art for this track:
+                    // clear stale previous-track cover bitmap WITHOUT poisoning _cachedCoverKey so late arrival can still populate!
+                    if (!loadedOk && Volatile.Read(ref _coverLoadGen) == myGen)
+                    {
+                        bool clearedOld = false;
+                        lock (_coverLock)
+                        {
+                            if (!string.Equals(_cachedCoverKey, key, StringComparison.Ordinal) && _cachedCoverBmp != null)
                             {
                                 _retiredCovers.Enqueue(_cachedCoverBmp);
                                 _cachedCoverBmp = null;
-                                while (_retiredCovers.Count > 4)
+                                _cachedCoverKey = "";
+                                clearedOld = true;
+                                while (_retiredCovers.Count > 12)
                                 {
                                     var oldC = _retiredCovers.Dequeue();
                                     if (oldC != null) { try { oldC.Dispose(); } catch { } }
                                 }
                             }
                         }
-                        Action ev0 = OnAsyncCoverArtReady;
-                        if (ev0 != null) { try { ev0(); } catch { } }
-                        return;
-                    }
-
-                    using (var stream = WaitWinRt(tr.OpenReadAsync(), 420))
-                    {
-                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
-                        if (stream != null && stream.Size > 0 && stream.Size < 8000000)
+                        if (clearedOld)
                         {
-                            uint size = (uint)stream.Size;
-                            byte[] raw;
-                            using (var reader = new DataReader(stream))
-                            {
-                                WaitWinRt(reader.LoadAsync(size), 420);
-                                if (Volatile.Read(ref _coverLoadGen) != myGen) return;
-                                raw = new byte[size];
-                                reader.ReadBytes(raw);
-                            }
-                            using (var ms = new MemoryStream(raw))
-                            using (var srcImg = Image.FromStream(ms))
-                            {
-                                var bmp = new Bitmap(92, 92, PixelFormat.Format32bppPArgb);
-                                using (Graphics g = Graphics.FromImage(bmp))
-                                {
-                                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                                    g.DrawImage(srcImg, new Rectangle(0, 0, 92, 92));
-                                }
-                                Color ext1, ext2;
-                                ColorThemeUtils.ExtractDominantPairFromBitmap(bmp, out ext1, out ext2);
-
-                                if (Volatile.Read(ref _coverLoadGen) != myGen)
-                                {
-                                    bmp.Dispose();
-                                    return;
-                                }
-
-                                lock (_coverLock)
-                                {
-                                    var prevBmp = _cachedCoverBmp;
-                                    _cachedCoverBmp = bmp;
-                                    _cachedCovC1 = ext1;
-                                    _cachedCovC2 = ext2;
-                                    _cachedCoverKey = key;
-                                    snap.CoverBitmap = bmp;
-                                    snap.CoverColor1 = ext1;
-                                    snap.CoverColor2 = ext2;
-                                    snap.HasCoverColors = true;
-                                    if (prevBmp != null && !ReferenceEquals(prevBmp, bmp))
-                                    {
-                                        _retiredCovers.Enqueue(prevBmp);
-                                        while (_retiredCovers.Count > 4)
-                                        {
-                                            var oldCover = _retiredCovers.Dequeue();
-                                            if (oldCover != null) { try { oldCover.Dispose(); } catch { } }
-                                        }
-                                    }
-                                }
-                                Action ev = OnAsyncCoverArtReady;
-                                if (ev != null) { try { ev(); } catch { } }
-                            }
+                            Action evClear = OnAsyncCoverArtReady;
+                            if (evClear != null) { try { evClear(); } catch { } }
                         }
                     }
                 }
                 catch { }
+                finally
+                {
+                    lock (_coverLock)
+                    {
+                        if (string.Equals(_loadingCoverKey, key, StringComparison.Ordinal))
+                            _loadingCoverKey = "";
+                    }
+                }
             });
         }
 
@@ -3912,8 +4057,16 @@ namespace DynamicIslandWin
 
             if (id.Contains("spotify") || target.EndsWith("spotify.exe", StringComparison.Ordinal))
             {
+                const string spotFlags = "--minimized --force-renderer-accessibility --disable-renderer-backgrounding --disable-backgrounding-occluded-windows";
                 if (baseArgs.IndexOf("--minimized", StringComparison.OrdinalIgnoreCase) < 0)
-                    return string.IsNullOrEmpty(baseArgs) ? "--minimized" : (baseArgs + " --minimized");
+                    return string.IsNullOrEmpty(baseArgs) ? spotFlags : (baseArgs + " " + spotFlags);
+            }
+            else if (id.Contains("yandex") || target.Contains("яндекс музыка") || target.EndsWith("yandexmusic.exe", StringComparison.Ordinal) ||
+                     id.Contains("vk_music") || id.Contains("deezer") || id.Contains("tidal"))
+            {
+                const string elecFlags = "--force-renderer-accessibility --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion";
+                if (baseArgs.IndexOf("--disable-renderer-backgrounding", StringComparison.OrdinalIgnoreCase) < 0)
+                    return string.IsNullOrEmpty(baseArgs) ? elecFlags : (baseArgs + " " + elecFlags);
             }
             else if (id.Contains("aimp") || target.EndsWith("aimp.exe", StringComparison.Ordinal))
             {
@@ -6658,12 +6811,31 @@ namespace DynamicIslandWin
             return false;
         }
 
+        private static IntPtr _lastFullscreenGameHwnd = IntPtr.Zero;
+
+        private static bool IsLastFullscreenGameStillAlive()
+        {
+            IntPtr h = _lastFullscreenGameHwnd;
+            if (h == IntPtr.Zero) return false;
+            if (!NativeWin32.IsWindow(h) || !NativeWin32.IsWindowVisible(h) || NativeWin32.IsIconic(h))
+                return false;
+            return true;
+        }
+
         public static bool IsTransientShellForeground()
         {
             try
             {
                 IntPtr fg = NativeWin32.GetForegroundWindow();
-                if (fg == IntPtr.Zero) return true;
+                if (fg == IntPtr.Zero)
+                {
+                    // When a game closes via Alt+F4 / Quit to Desktop, Windows often leaves GetForegroundWindow() == NULL!
+                    // Only treat NULL foreground as transient if the previous game window is still alive OR exclusive D3D is running!
+                    int quns = 0;
+                    if (NativeWin32.SHQueryUserNotificationState(out quns) == 0 && quns == NativeWin32.QUNS_RUNNING_D3D_FULL_SCREEN)
+                        return true;
+                    return IsLastFullscreenGameStillAlive();
+                }
                 var cls = new StringBuilder(128);
                 NativeWin32.GetClassName(fg, cls, 128);
                 return IsTransientShellClass(cls.ToString(), fg);
@@ -6677,7 +6849,18 @@ namespace DynamicIslandWin
             try
             {
                 IntPtr fg = NativeWin32.GetForegroundWindow();
-                if (fg == IntPtr.Zero || fg == ourHwnd) return false;
+                if (fg == IntPtr.Zero)
+                {
+                    int quns0 = 0;
+                    bool d3dNow = (NativeWin32.SHQueryUserNotificationState(out quns0) == 0 && quns0 == NativeWin32.QUNS_RUNNING_D3D_FULL_SCREEN);
+                    if (!d3dNow && !IsLastFullscreenGameStillAlive())
+                    {
+                        _lastFullscreenGameHwnd = IntPtr.Zero;
+                        definiteNonGameForeground = true;
+                    }
+                    return false;
+                }
+                if (fg == ourHwnd) return false;
 
                 if (NativeWin32.IsIconic(fg))
                 {
@@ -6747,11 +6930,17 @@ namespace DynamicIslandWin
                 for (int i = 0; i < GameEngineWindowClasses.Length; i++)
                 {
                     if (cls.IndexOf(GameEngineWindowClasses[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        _lastFullscreenGameHwnd = fg;
                         return true;
+                    }
                 }
 
                 if (info.HasPositiveGameTraits || isExclusiveD3d)
+                {
+                    _lastFullscreenGameHwnd = fg;
                     return true;
+                }
 
                 definiteNonGameForeground = true;
                 return false;
