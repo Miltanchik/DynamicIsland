@@ -1,8 +1,8 @@
 {
-  "version": "3.6.1",
+  "version": "3.6.2",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "a3440c71d934adc742429cb986e216d01f106d3f6b5569030761b5eae8ba41b4",
+  "sha256": "66afa3bf9b6f07c705d725342b26e66616c2e822103ea7ee2f4156701aad4373",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-11-30T01:11:47+03:00",
-  "changelog": "v3.6.1: Максимальная оптимизация производительности (CPU/GPU/RAM), мгновенный отклик Play/Pause/Skip без блокировок UI, событийный SMTC/MTA-аудио и устранение утечек дескрипторов"
+  "published_at": "2026-11-30T16:12:51+03:00",
+  "changelog": "v3.6.2: Кнопка «Открыть плеер» в шапке медиа-блока с тултипом и переименование «Звук ПК» в «Общий звук» с иконкой ПК"
 }
