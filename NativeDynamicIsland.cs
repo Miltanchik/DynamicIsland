@@ -5072,16 +5072,9 @@ namespace DynamicIslandWin
                 bool candLiked;
                 if (!EvaluateSemantics(m, nearStrong, out candLiked)) continue;
 
-                // When transport anchors (Play/Pause/Next/Prev) exist in the DOM, reject unanchored playlist/feed buttons
-                // that happen to be scrolled into the bottom 28% of the window without matching any player-bar ID or anchor!
-                if ((strongAnchors.Count > 0 || playAnchors.Count > 0) && !nearStrong && !nearPlay && !m.MatchedByStableId)
-                {
-                    if (string.IsNullOrEmpty(nearMiss))
-                        nearMiss = string.Format("unanchoredRowReject(name='{0}',cls='{1}',dS={2},dP={3})", m.NameLower, m.ClassLower, minStrong, minPlay);
-                    continue;
-                }
-
                 int score = 0;
+                if ((strongAnchors.Count > 0 || playAnchors.Count > 0) && !nearStrong && !nearPlay && !m.MatchedByStableId)
+                    score -= 900;
                 if (m.MatchedByStableId) score += 4800;
                 if (m.ActNameLower == "check" || m.ActNameLower == "uncheck") score += 950;
                 if (nearStrong) score += 3600 - minStrong * 55;
