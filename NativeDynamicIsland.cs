@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.2.0")]
-[assembly: AssemblyFileVersion("3.6.2.0")]
+[assembly: AssemblyVersion("3.6.3.0")]
+[assembly: AssemblyFileVersion("3.6.3.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -7958,7 +7958,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.2";
+        public const string CurrentVersionStr = "3.6.3";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -12167,8 +12167,8 @@ namespace DynamicIslandWin
                 catch { Application.Exit(); }
             };
             _audio.OnAudioEndpointChanged += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
-            MultiPlayerMediaController.OnSmtcSessionOrMediaChanged += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
-            MultiPlayerMediaController.OnAsyncCoverArtReady += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
+            MultiPlayerMediaController.OnSmtcSessionOrMediaChanged += () => { _forceImmediatePoll = true; _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
+            MultiPlayerMediaController.OnAsyncCoverArtReady += () => { _forceImmediatePoll = true; _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
             SystemEvents.SessionEnding += (s, args) =>
             {
