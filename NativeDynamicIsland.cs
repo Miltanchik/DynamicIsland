@@ -4738,11 +4738,14 @@ namespace DynamicIslandWin
         public bool SyncedFromPlayer = false;
         public bool IsLiked = false;
         public bool PlayerSupported = true;
+        public bool IsToggleResult = false;
+        public bool IsProvisionalFirstPass = false;
         public string StatusMessage = "";
     }
 
     public static class PlayerFavoriteEngine
     {
+        public static IntPtr IslandOverlayHwnd = IntPtr.Zero;
         private const int UIA_TreeScope_Descendants = 4;
         private const int UIA_ControlTypePropertyId = 30003;
         private const int UIA_ButtonControlTypeId = 50000;
@@ -4761,6 +4764,7 @@ namespace DynamicIslandWin
         private sealed class FavWorkItem
         {
             public bool IsToggleAction;
+            public bool IsProvisionalFirstPass;
             public int Generation;
             public MediaSessionSnapshot Snapshot;
             public string TrackKey;
@@ -4788,6 +4792,7 @@ namespace DynamicIslandWin
             public NativeWin32.RECT Bounds;
             public bool HasBounds;
             public bool MatchedByStableId;
+            public bool IsSecondaryVibeBar;
         }
 
         [DllImport("oleacc.dll")]
@@ -4803,18 +4808,66 @@ namespace DynamicIslandWin
         private static int _lastManualToggleTick = 0;
         private static string _lastLoggedPassiveSync = "";
         [ThreadStatic] private static string _expectedDomTitleProbe;
+        [ThreadStatic] private static string _expectedDomArtistProbe;
         [ThreadStatic] private static bool _domTitleProbeMatched;
+        [ThreadStatic] private static bool _domArtistProbeMatched;
+        [ThreadStatic] private static NativeWin32.RECT _probeTopWinRc;
+        [ThreadStatic] private static bool _probeValidWin;
 
         private static string ExtractDomTitleProbe(string rawTitle)
         {
             string t = Norm(rawTitle);
             if (string.IsNullOrEmpty(t)) return "";
             int pIdx = t.IndexOf(" (", StringComparison.Ordinal);
-            if (pIdx >= 3) t = t.Substring(0, pIdx).Trim();
+            if (pIdx >= 4) t = t.Substring(0, pIdx).Trim();
             int bIdx = t.IndexOf(" [", StringComparison.Ordinal);
-            if (bIdx >= 3) t = t.Substring(0, bIdx).Trim();
+            if (bIdx >= 4) t = t.Substring(0, bIdx).Trim();
             if (t.Length > 28) t = t.Substring(0, 28).Trim();
-            return t.Length >= 2 ? t : Norm(rawTitle);
+            return t;
+        }
+
+        private static void CheckTextAgainstDomProbe(string rawCandidateText, bool hasBounds, int lx, int ly, int lw, int lh)
+        {
+            if (string.IsNullOrEmpty(_expectedDomTitleProbe) || string.IsNullOrEmpty(rawCandidateText)) return;
+
+            // If window has valid desktop bounds, ignore static playlist/feed rows in the middle of the page
+            // so ONLY the bottom Player Bar, top transport bar, or right Now-Playing sidebar validates DOM freshness!
+            if (_probeValidWin && hasBounds && lw > 0 && lh > 0)
+            {
+                int winW = Math.Max(1, _probeTopWinRc.Right - _probeTopWinRc.Left);
+                int winH = Math.Max(1, _probeTopWinRc.Bottom - _probeTopWinRc.Top);
+                float cx = lx + lw * 0.5f;
+                float cy = ly + lh * 0.5f;
+                float relX = (cx - _probeTopWinRc.Left) / (float)winW;
+                float relY = (cy - _probeTopWinRc.Top) / (float)winH;
+                bool inTransportRegion = (relY >= 0.70f) || (relY <= 0.24f) || (relX >= 0.64f);
+                if (!inTransportRegion) return;
+            }
+
+            string normTxt = Norm(rawCandidateText);
+            if (string.IsNullOrEmpty(normTxt)) return;
+
+            if (_expectedDomTitleProbe.Length < 4)
+            {
+                // Short titles ("L", "8", "Да"): require exact match or "title — artist" prefix, plus artist match when available!
+                if (normTxt == _expectedDomTitleProbe ||
+                    normTxt.StartsWith(_expectedDomTitleProbe + " —", StringComparison.Ordinal) ||
+                    normTxt.StartsWith(_expectedDomTitleProbe + " -", StringComparison.Ordinal))
+                {
+                    if (string.IsNullOrEmpty(_expectedDomArtistProbe) || normTxt.Contains(_expectedDomArtistProbe))
+                        _domTitleProbeMatched = true;
+                    else
+                        _domTitleProbeMatched = _domArtistProbeMatched;
+                }
+                if (!string.IsNullOrEmpty(_expectedDomArtistProbe) && normTxt.Contains(_expectedDomArtistProbe))
+                {
+                    _domArtistProbeMatched = true;
+                }
+            }
+            else if (normTxt.Contains(_expectedDomTitleProbe))
+            {
+                _domTitleProbeMatched = true;
+            }
         }
 
         public static void LogPlayerOpen(string msg)
@@ -4910,15 +4963,23 @@ namespace DynamicIslandWin
             return PlayerFavoriteSupport.Unsupported;
         }
 
-        public static void RequestSyncStateAsync(MediaSessionSnapshot snap, int generation, Action<PlayerFavoriteSyncResult> onCompleted, bool forceImmediate = false)
+        public static void RequestSyncStateAsync(MediaSessionSnapshot snap, int generation, Action<PlayerFavoriteSyncResult> onCompleted, bool forceImmediate = false, bool provisionalFirstPass = false)
         {
             if (snap == null || string.IsNullOrEmpty(BuildTrackKey(snap))) return;
-            if (!forceImmediate && _lastManualToggleTick != 0 && unchecked(Environment.TickCount - _lastManualToggleTick) < 1800) return;
+            if (!forceImmediate && _lastManualToggleTick != 0 && unchecked(Environment.TickCount - _lastManualToggleTick) < 1400) return;
             EnsureStaWorkerStarted();
             lock (_queueLock)
             {
                 if (_pendingToggle != null) return;
-                _pendingSync = new FavWorkItem { IsToggleAction = false, Generation = generation, Snapshot = snap, TrackKey = BuildTrackKey(snap), Callback = onCompleted };
+                _pendingSync = new FavWorkItem
+                {
+                    IsToggleAction = false,
+                    IsProvisionalFirstPass = provisionalFirstPass,
+                    Generation = generation,
+                    Snapshot = snap,
+                    TrackKey = BuildTrackKey(snap),
+                    Callback = onCompleted
+                };
             }
             _wakeEvt.Set();
         }
@@ -4981,9 +5042,9 @@ namespace DynamicIslandWin
                    n == "wiedergabe" || n == "lecture" || n == "reproducir" || n == "oynat" || n == "odtwórz";
         }
 
-        private static void ParseIA2AttributesFast(object acc, out string ia2ClassLower, out string ia2IdLower, out bool ia2Checkable)
+        private static void ParseIA2AttributesFast(object acc, out string ia2ClassLower, out string ia2IdLower, out bool ia2Checkable, out string ia2AriaProps)
         {
-            ia2ClassLower = ""; ia2IdLower = ""; ia2Checkable = false;
+            ia2ClassLower = ""; ia2IdLower = ""; ia2Checkable = false; ia2AriaProps = "";
             var sp = acc as IComServiceProvider;
             if (sp == null) return;
             Guid gAcc = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
@@ -5001,15 +5062,29 @@ namespace DynamicIslandWin
                 {
                     string low = raw.ToLowerInvariant();
                     if (low.Contains("checkable:true")) ia2Checkable = true;
+                    var ariaSb = new StringBuilder();
                     string[] parts = low.Split(';');
                     for (int i = 0; i < parts.Length; i++)
                     {
-                        string p = parts[i];
+                        string p = parts[i].Trim();
                         if (p.StartsWith("class:", StringComparison.Ordinal))
                             ia2ClassLower = p.Substring(6).Trim();
                         else if (p.StartsWith("id:", StringComparison.Ordinal))
                             ia2IdLower = p.Substring(3).Trim();
+                        else if (p.StartsWith("data-testid:", StringComparison.Ordinal) && string.IsNullOrEmpty(ia2IdLower))
+                            ia2IdLower = p.Substring(12).Trim();
+                        else if (p == "pressed:true" || p == "aria-pressed:true")
+                            ariaSb.Append("pressed=true;");
+                        else if (p == "pressed:false" || p == "aria-pressed:false")
+                            ariaSb.Append("pressed=false;");
+                        else if (p == "checked:true" || p == "aria-checked:true")
+                            ariaSb.Append("checked=true;");
+                        else if (p == "checked:false" || p == "aria-checked:false")
+                            ariaSb.Append("checked=false;");
+                        else if (p == "selected:true" || p == "aria-selected:true")
+                            ariaSb.Append("selected=true;");
                     }
+                    if (ariaSb.Length > 0) ia2AriaProps = ariaSb.ToString();
                 }
             }
             catch { }
@@ -5046,6 +5121,7 @@ namespace DynamicIslandWin
         private static bool MatchStableLikeIdentifier(CandidateMeta m, out bool explicitUnlikeId)
         {
             explicitUnlikeId = false;
+            m.IsSecondaryVibeBar = false;
             string aid = m.AutoIdLower ?? "";
             string cls = m.ClassLower ?? "";
             string acc = m.AccelLower ?? "";
@@ -5055,7 +5131,8 @@ namespace DynamicIslandWin
 
             if (idCombo.Contains("dislike") || idCombo.Contains("thumbs-down") || idCombo.Contains("thumbs_down") ||
                 idCombo.Contains("ban-button") || idCombo.Contains("not-interested") || idCombo.Contains("viberesetbutton") ||
-                idCombo.Contains("resetbutton") || idCombo.Contains("pinbutton") || idCombo.Contains("sharebutton"))
+                idCombo.Contains("resetbutton") || idCombo.Contains("pinbutton") || idCombo.Contains("sharebutton") ||
+                idCombo.Contains("quick-remove") || idCombo.Contains("icon-clear"))
                 return false;
 
             if (idCombo.Contains("unlike") || idCombo.Contains("remove-from-liked") || idCombo.Contains("unfavorite"))
@@ -5064,21 +5141,33 @@ namespace DynamicIslandWin
                 return true;
             }
 
-            // Reject playlist / album / card track-row like buttons so they never impersonate the main Player Bar Like button!
-            bool isPlaylistRowClass = (cls.Contains("track_") || cls.Contains("trackrow") || cls.Contains("entitycard") ||
-                                       cls.Contains("horizontalcard") || cls.Contains("commoncontrols_like") || cls.Contains("playlistcard")) &&
-                                      !cls.Contains("playerbar") && !cls.Contains("sonata") && !cls.Contains("vibeplayerbar") &&
-                                      !cls.Contains("playerdesktopcontrols");
-            if (isPlaylistRowClass)
+            // Reject playlist / album / card / entity-header like buttons (including controlsbar_like / meta_like on Album/Trailer pages!)
+            // so they NEVER impersonate the active bottom Player Bar Like button!
+            bool isPlaylistOrHeaderClass = (cls.Contains("track_") || cls.Contains("trackrow") || cls.Contains("entitycard") ||
+                                            cls.Contains("horizontalcard") || cls.Contains("commoncontrols_like") || cls.Contains("playlistcard") ||
+                                            cls.Contains("controlsbar_like") || cls.Contains("meta_like")) &&
+                                           !cls.Contains("playerbar") && !cls.Contains("sonata") && !cls.Contains("vibeplayerbar") &&
+                                           !cls.Contains("playerdesktopcontrols");
+            if (isPlaylistOrHeaderClass)
                 return false;
 
-            // Yandex Music v5 Next (Electron 32+): VibePlayerBar_button / ControlsBar_likeIcon / PlayerBarDesktop / PlayerDesktopControls_likeButton / BaseSonataControls / SonataControls
-            bool isYmBarClass = cls.Contains("vibeplayerbar_button") || cls.Contains("controlsbar_like") ||
-                                cls.Contains("meta_like") || cls.Contains("playerbardesktop") ||
-                                cls.Contains("playerdesktopcontrols_like") || cls.Contains("desktopcontrols_like") ||
-                                cls.Contains("basesonatacontrols") || cls.Contains("sonatacontrols");
-            if (isYmBarClass && (act == "check" || act == "uncheck" || act == "press" || string.IsNullOrEmpty(act)) &&
-                !nm.Contains("не нрав") && !nm.Contains("dislike") && !nm.Contains("don't like") && !nm.Contains("звук") && !nm.Contains("mute"))
+            bool notDislikeName = (nm != "не нравится") && !nm.Contains("дизлайк") && !nm.Contains("dislike") &&
+                                  !nm.Contains("don't like") && !nm.Contains("звук") && !nm.Contains("mute");
+
+            // Center landing-screen Vibe orb ("Моя волна"): valid fallback ONLY when no bottom Player Bar Like button is present!
+            if (cls.Contains("vibeplayerbar_button") && notDislikeName &&
+                (act == "check" || act == "uncheck" || act == "press" || string.IsNullOrEmpty(act)))
+            {
+                m.IsSecondaryVibeBar = true;
+                return true;
+            }
+
+            // Yandex Music v5 Bottom Player Bar: PlayerBarDesktop / PlayerDesktopControls_likeButton / BaseSonataControls / SonataControls
+            bool isYmPrimaryBarClass = cls.Contains("playerbardesktop") ||
+                                       cls.Contains("playerdesktopcontrols_like") || cls.Contains("desktopcontrols_like") ||
+                                       cls.Contains("basesonatacontrols") || cls.Contains("sonatacontrols");
+            if (isYmPrimaryBarClass && notDislikeName &&
+                (act == "check" || act == "uncheck" || act == "press" || string.IsNullOrEmpty(act)))
             {
                 return true;
             }
@@ -5088,7 +5177,7 @@ namespace DynamicIslandWin
                 aid.Contains("transportcontrols_like") || aid.Contains("button-shape-like") || aid.Contains("like-button-renderer") ||
                 aid.Contains("audio_page_player_add") || aid.Contains("player_like") || aid.Contains("track-like") ||
                 cls.Contains("playbacksoundbadge__like") || cls.Contains("like-button-shape") || cls.Contains("heart-button") ||
-                (cls.Contains("player") && cls.Contains("like") && !cls.Contains("dislike")) ||
+                (cls.Contains("player") && cls.Contains("like") && !cls.Contains("dislike") && !cls.Contains("vibeplayerbar")) ||
                 (cls.Contains("sonata") && cls.Contains("like") && !cls.Contains("dislike")) ||
                 acc == "alt+shift+b")
             {
@@ -5107,48 +5196,71 @@ namespace DynamicIslandWin
             string idCombo = (m.AutoIdLower ?? "") + " | " + (m.ClassLower ?? "");
             string act = m.ActNameLower ?? "";
 
-            // Strict universal exclusion of Dislike / Reset / Promo Banners / Station / Vibe Preset / Share / Repeat / Shuffle / Pin
-            if (idCombo.Contains("dislike") || idCombo.Contains("thumbs-down") || idCombo.Contains("thumbs_down") ||
-                idCombo.Contains("viberesetbutton") || idCombo.Contains("resetbutton") || idCombo.Contains("ban") ||
-                n.Contains("не нравится") || n.Contains("не рекомендовать") || n.Contains("дизлайк") ||
-                n.Contains("не подобається") || n.Contains("dislike") || n.Contains("thumbs down") ||
-                n.Contains("don't like") || n.Contains("dont like") || n.Contains("do not like") ||
-                n.Contains("mag ich nicht") || n.Contains("gefällt mir nicht") || n.Contains("je n'aime pas") ||
-                n.Contains("no me gusta") || n.Contains("non mi piace") || n.Contains("não gostei") ||
-                n.Contains("beğenme") || n.Contains("nie podoba") || n.Contains("ұнамайды") || n.Contains("yoqmaydi") ||
+            // Recognise RU/EN/UA "Remove Like" phrases FIRST so "Больше не нравится" / "Убрать из «Мне нравится»" is NEVER mistaken for Dislike!
+            bool isPositiveUnlikeText =
+                n.Contains("больше не нравится") || n.Contains("більше не подобається") ||
+                n.Contains("отменить «нравится»") || n.Contains("отменить «мне нравится»") ||
+                n.Contains("удалить из «мне нравится»") || n.Contains("убрать из «мне нравится»");
+
+            // Exclude non-music browser / player buttons (history, queue, downloads, promos, dislike, repeat, shuffle, share, mute)
+            bool isTrueDislike = !isPositiveUnlikeText &&
+                (idCombo.Contains("dislike") || idCombo.Contains("thumbs-down") || idCombo.Contains("thumbs_down") ||
+                 nm == "не нравится" || n.StartsWith("не нравится |", StringComparison.Ordinal) || n.EndsWith("| не нравится", StringComparison.Ordinal) ||
+                 n.Contains("не рекомендовать") || n.Contains("дизлайк") ||
+                 nm == "не подобається" || n.Contains("dislike") || n.Contains("thumbs down") ||
+                 n.Contains("don't like") || n.Contains("dont like") || n.Contains("do not like") ||
+                 n.Contains("mag ich nicht") || n.Contains("gefällt mir nicht") || n.Contains("je n'aime pas") ||
+                 n.Contains("no me gusta") || n.Contains("non mi piace") || n.Contains("não gostei") ||
+                 n.Contains("beğenme") || n.Contains("nie podoba") || n.Contains("ұнамайды") || n.Contains("yoqmaydi"));
+
+            if (isTrueDislike ||
+                idCombo.Contains("viberesetbutton") || idCombo.Contains("resetbutton") || idCombo.Contains("ban-button") ||
+                idCombo.Contains("quick-remove") || idCombo.Contains("icon-clear") ||
+                n.Contains("истори") || n.Contains("history") || n.Contains("загруз") ||
                 n.Contains("сбросить") || n.Contains("включить мою волну") || n.Contains("моя волна") || n.Contains("мою волну") ||
                 n.Contains("станци") || n.Contains("наполните дом") || n.Contains("выбрать ") ||
                 n.Contains("скрыть") || n.Contains("закрепить") || n.Contains("открепить") || n.Contains("pin") ||
-                n.Contains("повтор") || n.Contains("случайн") || n.Contains("перемеш") || n.Contains("очеред") ||
+                n.Contains("повтор") || n.Contains("случайн") || n.Contains("перемеш") || n.Contains("очеред") || n.Contains("queue") ||
                 n.Contains("контекстное меню") || n.Contains("поделиться") || n.Contains("share") || n.Contains("звук"))
                 return false;
 
             bool explicitUnlikeId;
             bool byStableId = MatchStableLikeIdentifier(m, out explicitUnlikeId);
 
-            // Reject long promotional sentences (e.g. banners > 44 chars) unless matched by a stable player ID
-            if (!byStableId && nm.Length > 44) return false;
+            // Reject long promotional sentences (e.g. banners > 52 chars) unless matched by a stable player ID
+            if (!byStableId && nm.Length > 52) return false;
 
-            bool explicitRemove = explicitUnlikeId ||
+            bool spotifyAlreadySavedPlaylistBtn = nearStrong &&
+                (nm == "добавить в плейлист" || nm == "add to playlist" ||
+                 n.StartsWith("добавить в плейлист |", StringComparison.Ordinal) || n.StartsWith("add to playlist |", StringComparison.Ordinal));
+
+            bool explicitRemove = explicitUnlikeId || isPositiveUnlikeText || spotifyAlreadySavedPlaylistBtn ||
                 n.Contains("удалить из") || n.Contains("убрать из") || n.Contains("убрать отметку") ||
-                n.Contains("снять лайк") || n.Contains("убрать лайк") || n.Contains("видалити з") || n.Contains("прибрати з") ||
-                n.Contains("remove from") || n.Contains("saved to") || n.Contains("unlike") ||
+                n.Contains("снять лайк") || n.Contains("убрать лайк") || n.Contains("удалить лайк") ||
+                n.Contains("видалити з") || n.Contains("прибрати з") ||
+                n.Contains("добавлено в") || n.Contains("сохранено в") ||
+                n.Contains("в вашей коллекции") || n.Contains("в моей коллекции") || nm == "в коллекции" ||
+                nm == "в медиатеке" || nm == "в избранном" || nm == "в любимых" ||
+                n.Contains("remove from") || n.Contains("saved to") || n.Contains("in your library") ||
+                n.Contains("added to liked") || n.Contains("added to your") ||
+                n.Contains("unlike") || n.Contains("unfavorite") || n.Contains("unlove") || n.Contains("remove like") ||
                 n.Contains("aus lieblingssongs entfernen") || n.Contains("aus mediathek entfernen") ||
                 n.Contains("supprimer des titres") || n.Contains("retirer des favoris") ||
                 n.Contains("quitar de") || n.Contains("eliminar de") || n.Contains("beğenilenlerden kaldır") ||
                 n.Contains("usuń z polubionych");
 
-            bool spotifyCheckedBox = nearStrong && m.ControlType == UIA_CheckBoxControlTypeId && m.HasToggle &&
-                                     (n.Contains("добавить в плейлист") || n.Contains("add to playlist") ||
-                                      n.Contains("добавить в «любимые") || n.Contains("add to liked") ||
-                                      n.Contains("додати до") || n.Contains("zu lieblingssongs") ||
-                                      n.Contains("ajouter aux titres") || n.Contains("añadir a canciones"));
+            bool spotifyLikeControl = nearStrong &&
+                                      (n.Contains("добавить в плейлист") || n.Contains("add to playlist") ||
+                                       n.Contains("добавить в «любимые") || n.Contains("добавить в любимые") || n.Contains("add to liked") ||
+                                       n.Contains("додати до") || n.Contains("zu lieblingssongs") ||
+                                       n.Contains("ajouter aux titres") || n.Contains("añadir a canciones"));
 
             bool isLikeText =
-                explicitRemove || spotifyCheckedBox ||
+                explicitRemove || spotifyLikeControl ||
                 nm == "нравится" || nm == "мне нравится" || nm == "like" || nm == "подобається" || nm == "ұнайды" || nm == "yoqadi" ||
                 nm == "gefällt mir" || nm == "j'aime" || nm == "me gusta" || nm == "mi piace" || nm == "gostei" || nm == "beğen" || nm == "lubię to" ||
-                n.Contains("добавить в коллекцию") || n.Contains("в мою коллекцию") || n.Contains("добавить в медиатеку") || n.Contains("в избранное") ||
+                n.Contains("добавить в коллекцию") || n.Contains("в мою коллекцию") || n.Contains("добавить в медиатеку") ||
+                n.Contains("добавить в избранное") || n.Contains("в избранное") || n.Contains("добавить в любимые") ||
                 n == "like" || n.StartsWith("like |") || n.EndsWith("| like") ||
                 n.Contains("save to your library") || n.Contains("add to liked") || n.Contains("add to favorites") || n.Contains("favourite") || n.Contains("favorite") ||
                 n.Contains("gefällt mir") || n.Contains("lieblingssongs") || n.Contains("j'aime") || n.Contains("titres likés") ||
@@ -5157,27 +5269,31 @@ namespace DynamicIslandWin
             if (!byStableId && !isLikeText) return false;
             m.MatchedByStableId = byStableId;
 
-            if (act == "uncheck") { resolvedLiked = true; return true; }
-            if (act == "check" && !explicitRemove) { resolvedLiked = (m.HasToggle && m.ToggleVal == 1); return true; }
-
-            if (m.HasToggle && (m.ToggleVal == 0 || m.ToggleVal == 1))
-            {
-                resolvedLiked = (m.ToggleVal == 1) ? true : explicitRemove;
-                return true;
-            }
+            bool ariaLiked = false, ariaUnliked = false;
             if (!string.IsNullOrEmpty(m.AriaProps))
             {
                 string ap = m.AriaProps.ToLowerInvariant();
-                if (ap.Contains("pressed=true") || ap.Contains("checked=true") || ap.Contains("selected=true")) { resolvedLiked = true; return true; }
-                if (ap.Contains("pressed=false") || ap.Contains("checked=false")) { resolvedLiked = explicitRemove; return true; }
+                if (ap.Contains("pressed=true") || ap.Contains("checked=true") || ap.Contains("selected=true")) ariaLiked = true;
+                else if (ap.Contains("pressed=false") || ap.Contains("checked=false")) ariaUnliked = true;
             }
+
             string clsLow = m.ClassLower ?? "";
-            if ((clsLow.Contains("active") || clsLow.Contains("is-liked") || clsLow.Contains("_liked")) && !clsLow.Contains("unliked"))
+            bool classLiked = (clsLow.Contains("_active") || clsLow.Contains("is-liked") || clsLow.Contains("_liked") ||
+                               clsLow.Contains("button_checked") || clsLow.Contains("heart-active")) &&
+                              !clsLow.Contains("unliked") && !clsLow.Contains("not-liked");
+
+            // Comprehensive multi-signal positive detection (ToggleState == On, AriaProperties, IA2 Action, RU/EN Remove/Saved Labels, CSS state)
+            if (explicitRemove || act == "uncheck" || (m.HasToggle && m.ToggleVal == 1) || ariaLiked || classLiked)
             {
                 resolvedLiked = true;
                 return true;
             }
-            resolvedLiked = explicitRemove;
+            if (act == "check" || (m.HasToggle && m.ToggleVal == 0) || ariaUnliked)
+            {
+                resolvedLiked = false;
+                return true;
+            }
+            resolvedLiked = false;
             return true;
         }
 
@@ -5228,7 +5344,8 @@ namespace DynamicIslandWin
                 int score = 0;
                 if ((strongAnchors.Count > 0 || playAnchors.Count > 0) && !nearStrong && !nearPlay && !m.MatchedByStableId)
                     score -= 900;
-                if (m.MatchedByStableId) score += 4800;
+                if (m.MatchedByStableId)
+                    score += m.IsSecondaryVibeBar ? 1400 : 4800;
                 if (m.ActNameLower == "check" || m.ActNameLower == "uncheck") score += 950;
                 if (nearStrong) score += 3600 - minStrong * 55;
                 else if (nearPlay) score += 1400 - minPlay * 40;
@@ -5244,7 +5361,11 @@ namespace DynamicIslandWin
                     float relY = (cy - topWinRc.Top) / Math.Max(1f, (float)winH);
 
                     if (cy >= topWinRc.Bottom - bottomBandPx && cy <= topWinRc.Bottom + 32 * dpiScale)
+                    {
                         score += 1500 + (int)(relY * 220f);
+                        // Primary Bottom Transport Bar authority: beats mid-page Vibe orb ("Моя волна") whenever bottom bar is mounted!
+                        if (minStrong <= 12) score += 3800;
+                    }
                     else if (relY >= 0.65f)
                         score += 900 + (int)(relY * 120f);
                     else if (cy <= topWinRc.Top + topBandPx || relY <= 0.22f)
@@ -5283,10 +5404,10 @@ namespace DynamicIslandWin
                 if (k == bestIdx)
                 {
                     winner = items[k];
-                    dbg = string.Format("mode={0}, name='{1}', act='{2}', aid='{3}', cls='{4}', tog={5}:{6}, dpi={7:0.00}x, score={8}, btns={9}",
-                        winner.IsAccNode ? "IA2" : "UIA", winner.NameLower, winner.ActNameLower, winner.AutoIdLower,
+                    dbg = string.Format("mode={0}, name='{1}', help='{2}', act='{3}', aid='{4}', cls='{5}', tog={6}:{7}, aria='{8}', dpi={9:0.00}x, score={10}, btns={11}",
+                        winner.IsAccNode ? "IA2" : "UIA", winner.NameLower, winner.HelpLower, winner.ActNameLower, winner.AutoIdLower,
                         (winner.ClassLower ?? "").Length > 36 ? winner.ClassLower.Substring(winner.ClassLower.Length - 36) : winner.ClassLower,
-                        winner.HasToggle ? 1 : 0, winner.ToggleVal, dpiScale, bestScore, items.Count);
+                        winner.HasToggle ? 1 : 0, winner.ToggleVal, winner.AriaProps ?? "", dpiScale, bestScore, items.Count);
                 }
                 else { ReleaseCom(items[k].ComNode); items[k].ComNode = null; }
             }
