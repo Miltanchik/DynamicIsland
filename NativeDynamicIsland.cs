@@ -12971,7 +12971,7 @@ namespace DynamicIslandWin
                 }
                 else if (e.Button == MouseButtons.Middle)
                 {
-                    MultiPlayerMediaController.ActivatePlayerWindowAsync(_currentMedia);
+                    ExecuteOpenPlayerButtonAction(PointToScreen(e.Location));
                 }
                 return;
             }
