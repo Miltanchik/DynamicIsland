@@ -1,8 +1,8 @@
 {
-    "version":  "3.6.3",
-    "download_url":  "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-    "sha256":  "dca7554416303e6b904d9a00f9776571ec8dd86ce67f9cfdb7a87daa80d875c4",
-    "release_url":  "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-    "published_at":  "2026-12-02T02:34:35+03:00",
-    "changelog":  "v3.6.3: Исправлены синхронизация лайков (свёрнутый плеер и выход из игр), загрузка/кэш обложек треков и запуск Electron-медиаплееров без чёрного экрана"
+  "version": "3.6.4",
+  "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
+  "sha256": "adbaf338ea3b7b9d6a9da5baca8e9f288ec252356b52a70d789839c260001894",
+  "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
+  "published_at": "2026-12-02T02:47:42+03:00",
+  "changelog": "v3.6.4: Исправлены синхронизация лайков (свёрнутый плеер, выход из игр, защита от ложного «не лайкнут»), мгновенная загрузка и 12-слотовый LRU-кэш обложек треков, а также запуск Electron-медиаплееров без чёрного экрана и зависания."
 }
