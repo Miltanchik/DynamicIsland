@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("100% Self-Contained Single-File Installer for Dynamic Island Windows 10/11")]
 [assembly: AssemblyProduct("Dynamic Island Studio Setup")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
-[assembly: AssemblyVersion("3.6.4.0")]
-[assembly: AssemblyFileVersion("3.6.4.0")]
+[assembly: AssemblyVersion("3.6.5.0")]
+[assembly: AssemblyFileVersion("3.6.5.0")]
 
 namespace DynamicIslandSetup
 {
@@ -405,11 +405,11 @@ namespace DynamicIslandSetup
                 }
                 catch { }
 
-                if (oldVer != "3.1.3.0")
+                if (oldVer != "3.6.5.0")
                 {
                     var ans = MessageBox.Show(
                         this,
-                        string.Format("На вашем ПК уже установлена версия Dynamic Island v{0}.\n\nОбновить Dynamic Island с v{0} до v3.1.3 Studio Pro (с сохранением всех ваших настроек)?", oldVer),
+                        string.Format("На вашем ПК уже установлена версия Dynamic Island v{0}.\n\nОбновить Dynamic Island с v{0} до v3.6.5 Studio Pro (с сохранением всех ваших настроек)?", oldVer),
                         "Обновление Dynamic Island",
                         MessageBoxButtons.YesNo,
                         MessageBoxIcon.Question);
@@ -488,7 +488,7 @@ namespace DynamicIslandSetup
                         if (k != null)
                         {
                             k.SetValue("DisplayName", "Dynamic Island for Windows 10/11");
-                            k.SetValue("DisplayVersion", "3.1.3");
+                            k.SetValue("DisplayVersion", "3.6.5");
                             k.SetValue("Publisher", "DynamicIslandWin Studio");
                             k.SetValue("DisplayIcon", targetExe);
                             k.SetValue("InstallLocation", _installDir);
@@ -537,7 +537,7 @@ namespace DynamicIslandSetup
                     TopMost = false;
                     MessageBox.Show(
                         this,
-                        "Dynamic Island v3.1.3 Studio Pro успешно установлен!\n\n" +
+                        "Dynamic Island v3.6.5 Studio Pro успешно установлен!\n\n" +
                         "• Папка установки: " + _installDir + "\n" +
                         "• Ярлык «Dynamic Island» создан на Рабочем столе\n" +
                         "• Островок уже запущен в верхней части вашего экрана!",

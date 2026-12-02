@@ -1,8 +1,8 @@
 {
-  "version": "3.6.4",
+  "version": "3.6.5",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "adbaf338ea3b7b9d6a9da5baca8e9f288ec252356b52a70d789839c260001894",
+  "sha256": "344cb91ce2a6a21b72ee3f5474e425cfecb9ef558d7fff4ffb4dfd2d6abd6642",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-02T02:47:42+03:00",
-  "changelog": "v3.6.4: Исправлены синхронизация лайков (свёрнутый плеер, выход из игр, защита от ложного «не лайкнут»), мгновенная загрузка и 12-слотовый LRU-кэш обложек треков, а также запуск Electron-медиаплееров без чёрного экрана и зависания."
+  "published_at": "2026-12-02T03:38:30+03:00",
+  "changelog": "v3.6.5: Полностью исправлено определение статуса лайка («Избранное») в острове — строгий поиск кнопки внутри нижней панели плеера (отсечение сердечек из списков треков, карточек и вне окна), комплексное чтение TogglePattern / AriaProperties / LegacyIAccessible.Name / Name / HelpText (RU+EN), защита от гонок и ложного кэширования false, мгновенный сброс при смене трека с отложенной перепроверкой, контрольное чтение после клика в фоне (включая свёрнутый плеер) и подробное диагностическое логирование."
 }
