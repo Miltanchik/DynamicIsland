@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.5.0")]
-[assembly: AssemblyFileVersion("3.6.5.0")]
+[assembly: AssemblyVersion("3.6.6.0")]
+[assembly: AssemblyFileVersion("3.6.6.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -3049,37 +3049,43 @@ namespace DynamicIslandWin
                 stem = stem.Split('_')[0];
 
             var candidateStems = new List<string>();
-            if (!string.IsNullOrWhiteSpace(stem)) candidateStems.Add(stem);
-            if (!string.IsNullOrWhiteSpace(bangTail)) candidateStems.Add(bangTail);
-            if (isYandex) { candidateStems.Add("Яндекс Музыка"); candidateStems.Add("YandexMusic"); }
-            if (isSpotify) { candidateStems.Add("Spotify"); }
+            var seenStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addStem = s =>
+            {
+                if (!string.IsNullOrWhiteSpace(s) && seenStems.Add(s.Trim()))
+                    candidateStems.Add(s.Trim());
+            };
+            addStem(stem);
+            addStem(bangTail);
+            if (isYandex) { addStem("Яндекс Музыка"); addStem("YandexMusic"); }
+            if (isSpotify) { addStem("Spotify"); }
             if (appLow.Contains("vkmusic") || appLow.Contains("vk music") || appLow.Contains("vk музыка"))
             {
-                candidateStems.Add("VK Музыка");
-                candidateStems.Add("VK Music");
-                candidateStems.Add("VKMusic");
+                addStem("VK Музыка");
+                addStem("VK Music");
+                addStem("VKMusic");
             }
-            if (appLow.Contains("aimp")) candidateStems.Add("AIMP");
-            if (appLow.Contains("foobar")) candidateStems.Add("foobar2000");
-            if (appLow.Contains("musicbee")) candidateStems.Add("MusicBee");
-            if (appLow.Contains("applemusic")) { candidateStems.Add("AppleMusic"); candidateStems.Add("AMPLibraryAgent"); }
-            if (appLow.Contains("itunes")) candidateStems.Add("iTunes");
+            if (appLow.Contains("aimp")) addStem("AIMP");
+            if (appLow.Contains("foobar")) addStem("foobar2000");
+            if (appLow.Contains("musicbee")) addStem("MusicBee");
+            if (appLow.Contains("applemusic")) { addStem("AppleMusic"); addStem("AMPLibraryAgent"); }
+            if (appLow.Contains("itunes")) addStem("iTunes");
             if (appLow.Contains("zunemusic") || appLow.Contains("music.ui") || appLow.Contains("microsoft.media.player") || appLow.Contains("media player"))
             {
-                candidateStems.Add("MediaPlayer");
-                candidateStems.Add("Music.UI");
-                candidateStems.Add("wmplayer");
+                addStem("MediaPlayer");
+                addStem("Music.UI");
+                addStem("wmplayer");
             }
-            if (appLow.Contains("vlc")) candidateStems.Add("vlc");
-            if (appLow.Contains("mpc-hc")) { candidateStems.Add("mpc-hc64"); candidateStems.Add("mpc-hc"); }
-            if (appLow.Contains("potplayer")) { candidateStems.Add("PotPlayerMini64"); candidateStems.Add("PotPlayerMini"); }
-            if (appLow.Contains("msedge")) candidateStems.Add("msedge");
-            else if (appLow.Contains("chrome")) candidateStems.Add("chrome");
-            else if (appLow.Contains("brave")) candidateStems.Add("brave");
-            else if (appLow.Contains("vivaldi")) candidateStems.Add("vivaldi");
-            else if (appLow.Contains("opera")) { candidateStems.Add("opera"); candidateStems.Add("opera_gx"); }
-            else if (appLow.Contains("firefox") || appLow.Contains("308046b0af4a39cb")) candidateStems.Add("firefox");
-            else if (appLow.Contains("yandex") && appLow.Contains("browser")) candidateStems.Add("browser");
+            if (appLow.Contains("vlc")) addStem("vlc");
+            if (appLow.Contains("mpc-hc")) { addStem("mpc-hc64"); addStem("mpc-hc"); }
+            if (appLow.Contains("potplayer")) { addStem("PotPlayerMini64"); addStem("PotPlayerMini"); }
+            if (appLow.Contains("msedge")) addStem("msedge");
+            else if (appLow.Contains("chrome")) addStem("chrome");
+            else if (appLow.Contains("brave")) addStem("brave");
+            else if (appLow.Contains("vivaldi")) addStem("vivaldi");
+            else if (appLow.Contains("opera")) { addStem("opera"); addStem("opera_gx"); }
+            else if (appLow.Contains("firefox") || appLow.Contains("308046b0af4a39cb")) addStem("firefox");
+            else if (appLow.Contains("yandex") && appLow.Contains("browser")) addStem("browser");
 
             try
             {
@@ -3177,8 +3183,7 @@ namespace DynamicIslandWin
                     if (_playerHwndCache.TryGetValue(rawAppId, out ce) &&
                         unchecked(nowTick - ce.CachedTick) < 4000 &&
                         ce.TopHwnd != IntPtr.Zero &&
-                        NativeWin32.IsWindow(ce.TopHwnd) &&
-                        (NativeWin32.IsWindowVisible(ce.TopHwnd) || NativeWin32.IsIconic(ce.TopHwnd)))
+                        NativeWin32.IsWindow(ce.TopHwnd))
                     {
                         var sbNow = new StringBuilder(256);
                         NativeWin32.GetWindowText(ce.TopHwnd, sbNow, 256);
@@ -3258,7 +3263,7 @@ namespace DynamicIslandWin
 
             bestWindowTitle = bestTitle;
             renderWidgetHwnd = bestRender;
-            if (bestHwnd != IntPtr.Zero && !string.IsNullOrEmpty(rawAppId) && (NativeWin32.IsWindowVisible(bestHwnd) || NativeWin32.IsIconic(bestHwnd)))
+            if (bestHwnd != IntPtr.Zero && !string.IsNullOrEmpty(rawAppId))
             {
                 lock (_hwndCacheLock)
                 {
@@ -5086,6 +5091,7 @@ namespace DynamicIslandWin
         [ThreadStatic] private static string _expectedDomTitleProbe;
         [ThreadStatic] private static string _expectedDomArtistProbe;
         [ThreadStatic] private static bool _domTitleProbeMatched;
+        [ThreadStatic] private static bool _domShortTitleSeen;
         [ThreadStatic] private static bool _domArtistProbeMatched;
         [ThreadStatic] private static NativeWin32.RECT _probeTopWinRc;
         [ThreadStatic] private static bool _probeValidWin;
@@ -5119,60 +5125,90 @@ namespace DynamicIslandWin
             return IsWindowResponsive(hwnd);
         }
 
+        private static string NormProbeText(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim().ToLowerInvariant();
+            if (s.IndexOf('\u0451') >= 0) s = s.Replace('\u0451', '\u0435'); // ё -> е
+            if (s.IndexOf('\u2019') >= 0) s = s.Replace('\u2019', '\'');
+            if (s.IndexOf('\u2018') >= 0) s = s.Replace('\u2018', '\'');
+            if (s.IndexOf('`') >= 0) s = s.Replace('`', '\'');
+            if (s.IndexOf('\u2013') >= 0) s = s.Replace('\u2013', '-');
+            if (s.IndexOf('\u2014') >= 0) s = s.Replace('\u2014', '-');
+            if (s.IndexOf('\u2212') >= 0) s = s.Replace('\u2212', '-');
+            return s;
+        }
+
         private static string ExtractDomTitleProbe(string rawTitle)
         {
-            string t = Norm(rawTitle);
+            string t = NormProbeText(rawTitle);
             if (string.IsNullOrEmpty(t)) return "";
             int pIdx = t.IndexOf(" (", StringComparison.Ordinal);
-            if (pIdx >= 4) t = t.Substring(0, pIdx).Trim();
+            if (pIdx >= 3) t = t.Substring(0, pIdx).Trim();
             int bIdx = t.IndexOf(" [", StringComparison.Ordinal);
-            if (bIdx >= 4) t = t.Substring(0, bIdx).Trim();
+            if (bIdx >= 3) t = t.Substring(0, bIdx).Trim();
             if (t.Length > 28) t = t.Substring(0, 28).Trim();
             return t;
+        }
+
+        private static bool MightMatchDomProbeFast(string rawCandidateText)
+        {
+            if (string.IsNullOrEmpty(_expectedDomTitleProbe) || string.IsNullOrEmpty(rawCandidateText)) return false;
+            string normTxt = NormProbeText(rawCandidateText);
+            if (string.IsNullOrEmpty(normTxt)) return false;
+            if (_expectedDomTitleProbe.Length >= 4)
+                return normTxt.Contains(_expectedDomTitleProbe);
+            if (normTxt == _expectedDomTitleProbe ||
+                normTxt.StartsWith(_expectedDomTitleProbe + " -", StringComparison.Ordinal) ||
+                normTxt.StartsWith(_expectedDomTitleProbe + " ", StringComparison.Ordinal))
+                return true;
+            if (!string.IsNullOrEmpty(_expectedDomArtistProbe) && normTxt.Contains(_expectedDomArtistProbe))
+                return true;
+            return false;
         }
 
         private static void CheckTextAgainstDomProbe(string rawCandidateText, bool hasBounds, int lx, int ly, int lw, int lh)
         {
             if (string.IsNullOrEmpty(_expectedDomTitleProbe) || string.IsNullOrEmpty(rawCandidateText)) return;
 
-            // If window has valid desktop bounds, ignore static playlist/feed rows in the middle of the page
-            // so ONLY the bottom Player Bar, top transport bar, or right Now-Playing sidebar validates DOM freshness!
+            // Reject offscreen / scrolled-out rows completely; for browsers also restrict to player transport regions
             if (_probeValidWin && hasBounds && lw > 0 && lh > 0)
             {
                 int winW = Math.Max(1, _probeTopWinRc.Right - _probeTopWinRc.Left);
                 int winH = Math.Max(1, _probeTopWinRc.Bottom - _probeTopWinRc.Top);
                 float cx = lx + lw * 0.5f;
                 float cy = ly + lh * 0.5f;
-                // Ignore offscreen / scrolled-out rows completely
                 if (cx < _probeTopWinRc.Left - 24 || cx > _probeTopWinRc.Right + 24 ||
                     cy < _probeTopWinRc.Top - 24 || cy > _probeTopWinRc.Bottom + 24)
                     return;
-                float relX = (cx - _probeTopWinRc.Left) / (float)winW;
-                float relY = (cy - _probeTopWinRc.Top) / (float)winH;
-                // Dedicated music players (e.g. Yandex Music "Моя волна" VibePlayerBar) render the active track title at relY ~ 0.42..0.68!
-                float minBottomRegion = _probeIsBrowser ? 0.70f : 0.36f;
-                bool inTransportRegion = (relY >= minBottomRegion) || (relY <= 0.24f) || (relX >= 0.64f);
-                if (!inTransportRegion) return;
+                if (_probeIsBrowser)
+                {
+                    float relX = (cx - _probeTopWinRc.Left) / (float)winW;
+                    float relY = (cy - _probeTopWinRc.Top) / (float)winH;
+                    bool inTransportRegion = (relY >= 0.68f) || (relY <= 0.24f) || (relX >= 0.64f);
+                    if (!inTransportRegion) return;
+                }
             }
 
-            string normTxt = Norm(rawCandidateText);
+            string normTxt = NormProbeText(rawCandidateText);
             if (string.IsNullOrEmpty(normTxt)) return;
 
             if (_expectedDomTitleProbe.Length < 4)
             {
-                // Short titles ("L", "8", "Да"): require exact match or "title — artist" prefix, plus artist match when available!
+                // Short titles ("Ace", "L", "8", "Да"): order-independent title + artist confirmation!
                 if (normTxt == _expectedDomTitleProbe ||
-                    normTxt.StartsWith(_expectedDomTitleProbe + " —", StringComparison.Ordinal) ||
-                    normTxt.StartsWith(_expectedDomTitleProbe + " -", StringComparison.Ordinal))
+                    normTxt.StartsWith(_expectedDomTitleProbe + " -", StringComparison.Ordinal) ||
+                    normTxt.StartsWith(_expectedDomTitleProbe + " ", StringComparison.Ordinal))
                 {
-                    if (string.IsNullOrEmpty(_expectedDomArtistProbe) || normTxt.Contains(_expectedDomArtistProbe))
-                        _domTitleProbeMatched = true;
-                    else
-                        _domTitleProbeMatched = _domArtistProbeMatched;
+                    _domShortTitleSeen = true;
                 }
                 if (!string.IsNullOrEmpty(_expectedDomArtistProbe) && normTxt.Contains(_expectedDomArtistProbe))
                 {
                     _domArtistProbeMatched = true;
+                }
+                if (_domShortTitleSeen && (string.IsNullOrEmpty(_expectedDomArtistProbe) || _domArtistProbeMatched))
+                {
+                    _domTitleProbeMatched = true;
                 }
             }
             else if (normTxt.Contains(_expectedDomTitleProbe))
@@ -5437,7 +5473,13 @@ namespace DynamicIslandWin
             string rl = roleLower ?? "";
             string tg = tagLower ?? "";
 
-            // Player Bar containers (Yandex Music PlayerBarDesktop/VibePlayerBar/SonataControls, Spotify now-playing-bar/contentinfo, YouTube Music ytmusic-player-bar, UWP TransportControls)
+            // Player Bar containers (check VibePlayerBar BEFORE generic playerbar_ so labels are exact!)
+            if (c.Contains("vibeplayerbar") || c.Contains("vibeplayercontrols"))
+            {
+                isPlayerBar = true;
+                label = "VibePlayerBar";
+                return;
+            }
             if (c.Contains("playerbardesktop") || c.Contains("playerdesktopcontrols") || c.Contains("sonatacontrols") ||
                 c.Contains("now-playing-bar") || c.Contains("nowplayingbar") || c.Contains("ytmusic-player-bar") ||
                 c.Contains("transportcontrols") || c.Contains("audio_page_player") || c.Contains("player-bar") ||
@@ -5445,12 +5487,6 @@ namespace DynamicIslandWin
             {
                 isPlayerBar = true;
                 label = c.Contains("playerbardesktop") ? "PlayerBarDesktop" : (c.Contains("now-playing") ? "NowPlayingBar" : "PlayerBar");
-                return;
-            }
-            if (c.Contains("vibeplayerbar") || c.Contains("vibeplayercontrols"))
-            {
-                isPlayerBar = true;
-                label = "VibePlayerBar";
                 return;
             }
             if (rl == "contentinfo" || tg == "footer" ||
@@ -5796,6 +5832,7 @@ namespace DynamicIslandWin
             catch { }
 
             bool topVisible = topHwnd == IntPtr.Zero || NativeWin32.IsWindowVisible(topHwnd);
+            bool topIsFg = topHwnd == IntPtr.Zero || (NativeWin32.GetForegroundWindow() == topHwnd);
             int winW = topWinRc.Right - topWinRc.Left, winH = topWinRc.Bottom - topWinRc.Top;
             bool validWin = !topIconic && topVisible && winW >= 200 && winH >= 120;
             int maxBtnW = (int)Math.Ceiling(260f * dpiScale);
@@ -5827,7 +5864,8 @@ namespace DynamicIslandWin
             {
                 var m = items[k];
                 if (m.Enabled == 0) continue;
-                if (validWin && m.IsOffscreen) continue;
+                // Only reject STATE_SYSTEM_OFFSCREEN on foreground windows (occluded background Chromium windows mark valid player-bar buttons offscreen!)
+                if (validWin && topIsFg && m.IsOffscreen) continue;
 
                 // Never self-anchor (aIdx != k) and never bridge across head/tail scan segments!
                 int minStrong = int.MaxValue, minPlay = int.MaxValue;
@@ -5984,10 +6022,11 @@ namespace DynamicIslandWin
             string ancContainerLabel, bool inPlayerBarAnc, bool inPlaylistCardAnc, int curGroupId, int segmentId, ref int nextGroupId,
             List<CandidateMeta> items, List<int> strongAnchors, List<int> playAnchors)
         {
-            if (acc == null || depth > 34 || visitedNodes > 6000) return;
+            if (acc == null || depth > 30 || visitedNodes > 2500) return;
             visitedNodes++;
 
             int role = 0, state = 0, childCount = 0;
+            string roleStr = "";
             bool addedSelf = false;
             var accNat = acc as IAccessibleNative;
             try
@@ -5995,7 +6034,11 @@ namespace DynamicIslandWin
                 if (accNat != null)
                 {
                     object rObj;
-                    if (accNat.get_accRole(_boxedChildSelf, out rObj) == 0 && rObj is int) role = (int)rObj;
+                    if (accNat.get_accRole(_boxedChildSelf, out rObj) == 0)
+                    {
+                        if (rObj is int) role = (int)rObj;
+                        else if (rObj is string) roleStr = ((string)rObj).Trim().ToLowerInvariant();
+                    }
                     object sObj;
                     if (accNat.get_accState(_boxedChildSelf, out sObj) == 0 && sObj is int) state = (int)sObj;
                     accNat.get_accChildCount(out childCount);
@@ -6005,75 +6048,105 @@ namespace DynamicIslandWin
                     Type t = acc.GetType();
                     object rObj = t.InvokeMember("accRole", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf });
                     if (rObj is int) role = (int)rObj;
+                    else if (rObj is string) roleStr = ((string)rObj).Trim().ToLowerInvariant();
                     object sObj = t.InvokeMember("accState", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf });
                     if (sObj is int) state = (int)sObj;
                     object cObj = t.InvokeMember("accChildCount", BindingFlags.GetProperty, null, acc, null);
                     if (cObj is int) childCount = (int)cObj;
                 }
 
-                // Track ancestor container traits (PlayerBar / contentinfo / footer vs PlaylistRow / Card) on container nodes
-                if (childCount > 0 && depth >= 1 && depth <= 22 && role != 43 && role != 44 && role != 62)
+                // Prune invisible container subtrees on visible windows (skips hidden modals/tabs/offscreen pages instantly!)
+                if (!allowInvisible && (state & 0x8000) != 0 && depth >= 2)
+                    return;
+
+                // Track ancestor container traits ONLY on container nodes BEFORE we enter PlayerBar or PlaylistOrCard (saves ~90% of COM IPC!)
+                if (childCount > 0 && depth >= 1 && depth <= 14 && !inPlayerBarAnc && !inPlaylistCardAnc &&
+                    role != 43 && role != 44 && role != 62 && role != 42 && role != 40 && role != 30)
                 {
-                    string cCls, cId, cAria, cXmlRole, cTag;
-                    bool cChk;
-                    ParseIA2AttributesFast(acc, out cCls, out cId, out cChk, out cAria, out cXmlRole, out cTag);
-                    string cNm = "";
-                    if (!string.IsNullOrEmpty(cXmlRole) || !string.IsNullOrEmpty(cCls) || role == 20 || role == 16)
-                    {
-                        try
-                        {
-                            string rawCNm = null;
-                            if (accNat != null) accNat.get_accName(_boxedChildSelf, out rawCNm);
-                            cNm = Norm(rawCNm);
-                        }
-                        catch { }
-                    }
-                    bool isBarNode, isListNode;
-                    string nodeLbl;
-                    ClassifyContainerTraits(cCls, cId, cNm, cXmlRole, cTag, out isBarNode, out isListNode, out nodeLbl);
-                    if (isBarNode)
+                    if (roleStr == "footer")
                     {
                         inPlayerBarAnc = true;
                         inPlaylistCardAnc = false;
-                        ancContainerLabel = nodeLbl;
+                        ancContainerLabel = "footer";
                         curGroupId = ++nextGroupId;
                     }
-                    else if (isListNode && !inPlayerBarAnc)
+                    else if (roleStr == "article" || role == 28)
                     {
-                        inPlaylistCardAnc = true;
-                        ancContainerLabel = nodeLbl;
+                        // Explicit article/table-row outside PlayerBar -> prune huge tracklist/feed rows immediately!
+                        return;
                     }
-                    else if ((role == 20 || role == 16 || role == 15) && childCount >= 2 && childCount <= 28 && !string.IsNullOrEmpty(cCls) &&
-                             (cCls.Contains("bar") || cCls.Contains("controls") || cCls.Contains("player") || cCls.Contains("sonata")))
+                    else
                     {
-                        curGroupId = ++nextGroupId;
+                        string cCls, cId, cAria, cXmlRole, cTag;
+                        bool cChk;
+                        ParseIA2AttributesFast(acc, out cCls, out cId, out cChk, out cAria, out cXmlRole, out cTag);
+                        string cNm = "";
+                        if (cXmlRole == "contentinfo" || cXmlRole == "region" || cTag == "footer")
+                        {
+                            try
+                            {
+                                string rawCNm = null;
+                                if (accNat != null) accNat.get_accName(_boxedChildSelf, out rawCNm);
+                                cNm = Norm(rawCNm);
+                            }
+                            catch { }
+                        }
+                        bool isBarNode, isListNode;
+                        string nodeLbl;
+                        ClassifyContainerTraits(cCls, cId, cNm, cXmlRole, cTag, out isBarNode, out isListNode, out nodeLbl);
+                        if (isBarNode)
+                        {
+                            inPlayerBarAnc = true;
+                            inPlaylistCardAnc = false;
+                            ancContainerLabel = nodeLbl;
+                            curGroupId = ++nextGroupId;
+                        }
+                        else if (isListNode)
+                        {
+                            // Explicit multi-item tracklist / playlist card / row: prune entire subtree so we never scan 50+ playlist hearts!
+                            bool safeToPrune = (cCls.Contains("tracklist") || cCls.Contains("track-list") || cCls.Contains("track_list") ||
+                                                cCls.Contains("trackrow") || cCls.Contains("playlistcard") || cCls.Contains("entitycard") ||
+                                                cCls.Contains("horizontalcard") || cCls.Contains("albumcard") || cCls.Contains("playlist-track") ||
+                                                cXmlRole == "row" || cXmlRole == "gridcell" || cXmlRole == "article");
+                            if (safeToPrune)
+                                return;
+                            inPlaylistCardAnc = true;
+                            ancContainerLabel = nodeLbl;
+                        }
+                        else if ((role == 20 || role == 16 || role == 15 || role == 0) && childCount >= 2 && childCount <= 28 && !string.IsNullOrEmpty(cCls) &&
+                                 (cCls.Contains("bar") || cCls.Contains("controls") || cCls.Contains("player") || cCls.Contains("sonata")))
+                        {
+                            curGroupId = ++nextGroupId;
+                        }
                     }
                 }
 
-                if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) && depth >= 2)
+                // Fast DOM title probe: ONLY inspect text/link/button/leaf nodes, and ONLY call accLocation when text actually matches!
+                if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) && depth >= 2 &&
+                    (role == 42 || role == 30 || role == 43 || childCount == 0))
                 {
                     try
                     {
-                        int plx = 0, ply = 0, plw = 0, plh = 0;
-                        bool pHasLoc = false;
-                        if (_probeValidWin && accNat != null)
-                        {
-                            if (accNat.accLocation(out plx, out ply, out plw, out plh, _boxedChildSelf) == 0)
-                                pHasLoc = (plw > 0 && plh > 0);
-                        }
-
                         string probeNm = null;
                         if (accNat != null) accNat.get_accName(_boxedChildSelf, out probeNm);
                         else probeNm = acc.GetType().InvokeMember("accName", BindingFlags.GetProperty, null, acc, new object[] { _boxedChildSelf }) as string;
 
-                        if (!string.IsNullOrEmpty(probeNm))
+                        if (!string.IsNullOrEmpty(probeNm) && MightMatchDomProbeFast(probeNm))
+                        {
+                            int plx = 0, ply = 0, plw = 0, plh = 0;
+                            bool pHasLoc = _probeValidWin && accNat != null && accNat.accLocation(out plx, out ply, out plw, out plh, _boxedChildSelf) == 0 && plw > 0 && plh > 0;
                             CheckTextAgainstDomProbe(probeNm, pHasLoc, plx, ply, plw, plh);
+                        }
 
-                        if (!_domTitleProbeMatched && accNat != null && (role == 42 || role == 30 || role == 20))
+                        if (!_domTitleProbeMatched && accNat != null && (role == 42 || role == 30))
                         {
                             string probeVal;
-                            if (accNat.get_accValue(_boxedChildSelf, out probeVal) == 0 && !string.IsNullOrEmpty(probeVal))
+                            if (accNat.get_accValue(_boxedChildSelf, out probeVal) == 0 && !string.IsNullOrEmpty(probeVal) && MightMatchDomProbeFast(probeVal))
+                            {
+                                int plx = 0, ply = 0, plw = 0, plh = 0;
+                                bool pHasLoc = _probeValidWin && accNat.accLocation(out plx, out ply, out plw, out plh, _boxedChildSelf) == 0 && plw > 0 && plh > 0;
                                 CheckTextAgainstDomProbe(probeVal, pHasLoc, plx, ply, plw, plh);
+                            }
                         }
                     }
                     catch { }
@@ -6189,7 +6262,7 @@ namespace DynamicIslandWin
                             try
                             {
                                 string cNm;
-                                if (accNat.get_accName(k, out cNm) == 0 && !string.IsNullOrEmpty(cNm))
+                                if (accNat.get_accName(k, out cNm) == 0 && !string.IsNullOrEmpty(cNm) && MightMatchDomProbeFast(cNm))
                                 {
                                     int clx = 0, cly = 0, clw = 0, clh = 0;
                                     bool cHasLoc = _probeValidWin && accNat.accLocation(out clx, out cly, out clw, out clh, k) == 0 && clw > 0 && clh > 0;
@@ -6674,8 +6747,9 @@ namespace DynamicIslandWin
             NativeWin32.RECT winRc;
             if (!NativeWin32.GetWindowRect(topHwnd, out winRc)) winRc = new NativeWin32.RECT();
             bool isIconic = NativeWin32.IsIconic(topHwnd);
+            bool isTopVis = NativeWin32.IsWindowVisible(topHwnd);
             _probeTopWinRc = winRc;
-            _probeValidWin = !isIconic && (winRc.Right - winRc.Left) >= 200 && (winRc.Bottom - winRc.Top) >= 120;
+            _probeValidWin = !isIconic && isTopVis && (winRc.Right - winRc.Left) >= 200 && (winRc.Bottom - winRc.Top) >= 120;
             _probeIsBrowser = isBrowser;
 
             var clsSb = new StringBuilder(128);
@@ -6707,7 +6781,9 @@ namespace DynamicIslandWin
                     if (hitAccR != null)
                     {
                         debugSummary = subDbg;
-                        EnrichWinnerWithBridgedUia(uiaAny, hitAccR, ref isCurrentlyLiked, ref debugSummary);
+                        // Only bridge to UIA (750-1100ms cross-process overhead!) when IA2 could not read authoritative state!
+                        if (!hitAccR.StateReadable)
+                            EnrichWinnerWithBridgedUia(uiaAny, hitAccR, ref isCurrentlyLiked, ref debugSummary);
                         return hitAccR;
                     }
                     if (!string.IsNullOrEmpty(subDbg)) lastAttemptDbg = "IA2Render:" + subDbg;
@@ -6716,7 +6792,8 @@ namespace DynamicIslandWin
                 if (hitAccTop != null)
                 {
                     debugSummary = subDbg;
-                    EnrichWinnerWithBridgedUia(uiaAny, hitAccTop, ref isCurrentlyLiked, ref debugSummary);
+                    if (!hitAccTop.StateReadable)
+                        EnrichWinnerWithBridgedUia(uiaAny, hitAccTop, ref isCurrentlyLiked, ref debugSummary);
                     return hitAccTop;
                 }
                 if (!string.IsNullOrEmpty(subDbg)) lastAttemptDbg = "IA2Top:" + subDbg;
@@ -7470,22 +7547,27 @@ namespace DynamicIslandWin
                     return;
                 }
 
+                var scanSw = Stopwatch.StartNew();
                 string titleProbe = ExtractDomTitleProbe(job.Snapshot.Title);
-                string artistProbe = Norm(job.Snapshot.Artist);
+                string artistProbe = NormProbeText(job.Snapshot.Artist);
+                string normWinTitle = NormProbeText(winTitle);
                 _expectedDomTitleProbe = titleProbe;
                 _expectedDomArtistProbe = artistProbe;
-                _domArtistProbeMatched = !string.IsNullOrEmpty(artistProbe) && Norm(winTitle).Contains(artistProbe);
-                _domTitleProbeMatched = !string.IsNullOrEmpty(titleProbe) && titleProbe.Length >= 4 && Norm(winTitle).Contains(titleProbe);
+                _domShortTitleSeen = false;
+                _domArtistProbeMatched = !string.IsNullOrEmpty(artistProbe) && normWinTitle.Contains(artistProbe);
+                _domTitleProbeMatched = !string.IsNullOrEmpty(titleProbe) && titleProbe.Length >= 4 && normWinTitle.Contains(titleProbe);
 
                 bool playerLiked; string dbg;
                 var ctrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, true, out playerLiked, out dbg);
 
                 bool isChromiumPlayer = isYandex || isSpotify || isBrowser;
                 bool isMinOrHidden = NativeWin32.IsIconic(topHwnd) || !NativeWin32.IsWindowVisible(topHwnd);
+                bool isForegroundPlayer = (NativeWin32.GetForegroundWindow() == topHwnd);
 
-                // If Chromium/Electron is minimized, hidden, occluded behind a game, or mid-transition on track skip (!_domTitleProbeMatched),
-                // pulse DWM/PrintWindow compositor silently (zero window restore, zero focus steal!) and re-scan once!
-                if (isChromiumPlayer && !string.IsNullOrEmpty(titleProbe) && !_domTitleProbeMatched)
+                // Only pulse DWM/PrintWindow compositor when window is NOT already foreground (minimized, hidden, or occluded behind another app)
+                // and DOM title probe did not match yet — never waste time re-scanning a live foreground window!
+                if (isChromiumPlayer && !string.IsNullOrEmpty(titleProbe) && !_domTitleProbeMatched &&
+                    (isMinOrHidden || !isForegroundPlayer || isBrowser))
                 {
                     if (ctrl != null) { ReleaseCom(ctrl.ComNode); ctrl = null; }
                     PulseWindowCompositorSilent(topHwnd);
@@ -7495,14 +7577,17 @@ namespace DynamicIslandWin
                     var sbFreshTitle = new StringBuilder(256);
                     NativeWin32.GetWindowText(topHwnd, sbFreshTitle, 256);
                     winTitle = sbFreshTitle.ToString();
-                    _domArtistProbeMatched = !string.IsNullOrEmpty(artistProbe) && Norm(winTitle).Contains(artistProbe);
-                    _domTitleProbeMatched = !string.IsNullOrEmpty(titleProbe) && titleProbe.Length >= 4 && Norm(winTitle).Contains(titleProbe);
+                    normWinTitle = NormProbeText(winTitle);
+                    _domShortTitleSeen = false;
+                    _domArtistProbeMatched = !string.IsNullOrEmpty(artistProbe) && normWinTitle.Contains(artistProbe);
+                    _domTitleProbeMatched = !string.IsNullOrEmpty(titleProbe) && titleProbe.Length >= 4 && normWinTitle.Contains(titleProbe);
 
                     ctrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, false, out playerLiked, out dbg);
                 }
 
                 _expectedDomTitleProbe = null;
                 _expectedDomArtistProbe = null;
+                scanSw.Stop();
 
                 // Abort if track or generation superseded while scanning!
                 if (job.Generation < Volatile.Read(ref _latestSubmittedGen))
@@ -7526,20 +7611,18 @@ namespace DynamicIslandWin
                         {
                             _lastLoggedPassiveSync = unrSig;
                             LogDiagnostic("STAGE:UNKNOWN", string.Format(
-                                "Track='{0}' Player='{1}' ({2}) WinState={3} Source={4} Status=unknown (button exposes no readable toggle/aria/text state or mid-transition conflict) [{5}]",
-                                job.TrackKey, playerLabel, job.Snapshot.AppId, winState, srcLabel, dbg));
+                                "Track='{0}' Player='{1}' ({2}) WinState={3} Source={4} Status=unknown ms={5} (button exposes no readable toggle/aria/text state or mid-transition conflict) [{6}]",
+                                job.TrackKey, playerLabel, job.Snapshot.AppId, winState, srcLabel, scanSw.ElapsedMilliseconds, dbg));
                         }
                         res.SyncedFromPlayer = false;
                         if (job.Callback != null) job.Callback(res);
                         return;
                     }
 
-                    bool isForegroundPlayer = (NativeWin32.GetForegroundWindow() == topHwnd);
-
                     // Guard against stale DOM:
                     // 1) Minimized/Hidden/Occluded Chromium window whose AXTree still holds an earlier song;
                     // 2) Browser playing music in a background tab while user views another tab;
-                    // 3) Provisional first-pass right after track change (+450ms) when even a foreground Electron bar hasn't rendered the new song title yet!
+                    // 3) Provisional first-pass right after track change (+450ms) before React renders the new song title!
                     bool domStaleForTrack = isChromiumPlayer && !string.IsNullOrEmpty(titleProbe) && !_domTitleProbeMatched &&
                                             (isMinOrHidden || !isForegroundPlayer || isBrowser || job.IsProvisionalFirstPass);
                     if (domStaleForTrack)
@@ -7549,8 +7632,8 @@ namespace DynamicIslandWin
                         {
                             _lastLoggedPassiveSync = occSig;
                             LogDiagnostic("STAGE:DEFERRED_DOM", string.Format(
-                                "Track='{0}' Player='{1}' ({2}) WinState={3} Source={4} Status=unknown (DOM title probe '{5}' not yet rendered; preserving cache & retrying) [{6}]",
-                                job.TrackKey, playerLabel, job.Snapshot.AppId, winState, srcLabel, titleProbe, dbg));
+                                "Track='{0}' Player='{1}' ({2}) WinState={3} Source={4} Status=unknown ms={5} (DOM title probe '{6}' not yet rendered; preserving cache & retrying) [{7}]",
+                                job.TrackKey, playerLabel, job.Snapshot.AppId, winState, srcLabel, scanSw.ElapsedMilliseconds, titleProbe, dbg));
                         }
                         res.SyncedFromPlayer = false;
                         if (job.Callback != null) job.Callback(res);
@@ -7564,8 +7647,8 @@ namespace DynamicIslandWin
                     {
                         _lastLoggedPassiveSync = sigLog;
                         LogDiagnostic("STAGE:READ", string.Format(
-                            "Track='{0}' Player='{1}' ({2}) WinState={3} Source={4} Status={5} [{6}]",
-                            job.TrackKey, playerLabel, job.Snapshot.AppId, winState, srcLabel, playerLiked ? "true" : "false", dbg));
+                            "Track='{0}' Player='{1}' ({2}) WinState={3} Source={4} Status={5} ms={6} [{7}]",
+                            job.TrackKey, playerLabel, job.Snapshot.AppId, winState, srcLabel, playerLiked ? "true" : "false", scanSw.ElapsedMilliseconds, dbg));
                     }
                     if (job.Callback != null) job.Callback(res);
                 }
@@ -7576,8 +7659,8 @@ namespace DynamicIslandWin
                     {
                         _lastLoggedPassiveSync = missCtrlSig;
                         LogDiagnostic("STAGE:SCAN", string.Format(
-                            "Track='{0}' Player='{1}' ({2}) WinState={3} WinTitle='{4}' Source=UIA/IA2 Status=unknown (Like control not matched in player bar) [{5}]",
-                            job.TrackKey, playerLabel, job.Snapshot.AppId, winState, winTitle, dbg));
+                            "Track='{0}' Player='{1}' ({2}) WinState={3} WinTitle='{4}' Source=UIA/IA2 Status=unknown ms={5} (Like control not matched in player bar) [{6}]",
+                            job.TrackKey, playerLabel, job.Snapshot.AppId, winState, winTitle, scanSw.ElapsedMilliseconds, dbg));
                     }
                     res.SyncedFromPlayer = false;
                     if (job.Callback != null) job.Callback(res);
@@ -7585,6 +7668,7 @@ namespace DynamicIslandWin
                 return;
             }
 
+            var toggleSw = Stopwatch.StartNew();
             LogDiagnostic("STAGE:TOGGLE_START", string.Format(
                 "Track='{0}' Player='{1}' ({2}) WinState={3} targetLiked={4} hwnd=0x{5:X}",
                 job.TrackKey, playerLabel, job.Snapshot.AppId, winState, job.ExpectedTargetLiked ? "true" : "false", topHwnd.ToInt64()));
@@ -7599,14 +7683,17 @@ namespace DynamicIslandWin
             }
 
             string toggleProbe = ExtractDomTitleProbe(job.Snapshot.Title);
-            string toggleArtist = Norm(job.Snapshot.Artist);
+            string toggleArtist = NormProbeText(job.Snapshot.Artist);
+            string toggleNormWin = NormProbeText(winTitle);
             _expectedDomTitleProbe = toggleProbe;
             _expectedDomArtistProbe = toggleArtist;
-            _domArtistProbeMatched = !string.IsNullOrEmpty(toggleArtist) && Norm(winTitle).Contains(toggleArtist);
-            _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && toggleProbe.Length >= 4 && Norm(winTitle).Contains(toggleProbe);
+            _domShortTitleSeen = false;
+            _domArtistProbeMatched = !string.IsNullOrEmpty(toggleArtist) && toggleNormWin.Contains(toggleArtist);
+            _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && toggleProbe.Length >= 4 && toggleNormWin.Contains(toggleProbe);
 
             bool curLikedBefore; string beforeDbg;
             var likeCtrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, true, out curLikedBefore, out beforeDbg);
+            bool beforeDomMatched = _domTitleProbeMatched;
             _expectedDomTitleProbe = null;
             _expectedDomArtistProbe = null;
 
@@ -7614,13 +7701,16 @@ namespace DynamicIslandWin
             if (job.Generation < Volatile.Read(ref _latestSubmittedGen))
             {
                 if (likeCtrl != null) ReleaseCom(likeCtrl.ComNode);
-                LogDiagnostic("STAGE:TOGGLE_ABORT", "Skipped stale toggle for '" + job.TrackKey + "' (generation superseded)");
+                LogDiagnostic("STAGE:TOGGLE_ABORT", "Skipped stale toggle for '" + job.TrackKey + "' (generation superseded, ms=" + toggleSw.ElapsedMilliseconds + ")");
                 return;
             }
 
             bool isWinLive = !NativeWin32.IsIconic(topHwnd) && NativeWin32.IsWindowVisible(topHwnd);
             bool isChromiumLike = isYandex || isSpotify || isBrowser;
-            bool domIsLive = isWinLive && (!isChromiumLike || string.IsNullOrEmpty(toggleProbe) || _domTitleProbeMatched);
+            // DOM is live on current track whenever AXTree already contains the current track title (even if hidden/minimized!) or non-Chromium visible window
+            bool domIsLive = (!isChromiumLike && isWinLive) ||
+                             (string.IsNullOrEmpty(toggleProbe) && isWinLive) ||
+                             beforeDomMatched;
 
             if (likeCtrl != null)
             {
@@ -7634,8 +7724,8 @@ namespace DynamicIslandWin
                     res.IsLiked = curLikedBefore;
                     res.Source = beforeSource;
                     _lastLoggedPassiveSync = job.TrackKey + "|" + curLikedBefore + "|" + winState + "|" + beforeSource;
-                    LogDiagnostic("STAGE:ALIGNED", string.Format("Track='{0}' Player='{1}' WinState={2} Source={3} Status={4} (player already in target state) [{5}]",
-                        job.TrackKey, playerLabel, winState, beforeSource, curLikedBefore ? "true" : "false", beforeDbg));
+                    LogDiagnostic("STAGE:ALIGNED", string.Format("Track='{0}' Player='{1}' WinState={2} Source={3} Status={4} ms={5} (player already in target state) [{6}]",
+                        job.TrackKey, playerLabel, winState, beforeSource, curLikedBefore ? "true" : "false", toggleSw.ElapsedMilliseconds, beforeDbg));
                     if (job.Callback != null) job.Callback(res);
                     return;
                 }
@@ -7649,14 +7739,14 @@ namespace DynamicIslandWin
                 {
                     Volatile.Write(ref _lastManualToggleTick, Environment.TickCount);
 
-                    // Always run post-click verification read ~450-550ms later (open AND minimized/background, without ever restoring window!)
+                    // Always run post-click verification read ~420ms later (open AND minimized/background, without ever restoring window!)
                     bool verifiedLiked = curLikedBefore;
                     bool verifiedReadable = false;
                     bool verifiedDomMatched = domIsLive;
                     bool settled = false;
                     string verifiedDbg = beforeDbg;
                     string verifiedSource = beforeSource;
-                    int[] waits = new int[] { 450, 350 };
+                    int[] waits = new int[] { 420, 340 };
                     for (int w = 0; w < waits.Length; w++)
                     {
                         Thread.Sleep(waits[w]);
@@ -7668,8 +7758,9 @@ namespace DynamicIslandWin
 
                         _expectedDomTitleProbe = toggleProbe;
                         _expectedDomArtistProbe = toggleArtist;
-                        _domArtistProbeMatched = !string.IsNullOrEmpty(toggleArtist) && Norm(winTitle).Contains(toggleArtist);
-                        _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && toggleProbe.Length >= 4 && Norm(winTitle).Contains(toggleProbe);
+                        _domShortTitleSeen = false;
+                        _domArtistProbeMatched = !string.IsNullOrEmpty(toggleArtist) && toggleNormWin.Contains(toggleArtist);
+                        _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && toggleProbe.Length >= 4 && toggleNormWin.Contains(toggleProbe);
 
                         bool vLiked; string vDbg;
                         var checkCtrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, false, out vLiked, out vDbg);
@@ -7689,7 +7780,8 @@ namespace DynamicIslandWin
                                 verifiedDomMatched = curDomMatched;
                                 verifiedDbg = vDbg;
                                 verifiedSource = vSrc;
-                                if (vLiked == job.ExpectedTargetLiked && (domIsLive || curDomMatched))
+                                // Direct state transition (curLikedBefore -> ExpectedTargetLiked) proves the click worked even when minimized/hidden!
+                                if (vLiked == job.ExpectedTargetLiked && (domIsLive || curDomMatched || vLiked != curLikedBefore))
                                 {
                                     settled = true;
                                     break;
@@ -7704,8 +7796,8 @@ namespace DynamicIslandWin
                         res.IsLiked = verifiedLiked;
                         res.Source = verifiedSource;
                         _lastLoggedPassiveSync = job.TrackKey + "|" + verifiedLiked + "|" + winState + "|" + verifiedSource;
-                        LogDiagnostic("STAGE:TOGGLE_VERIFY", string.Format("Track='{0}' Player='{1}' WinState={2} Method={3} Source={4} Status={5} (confirmed {6}->{5}) [{7}]",
-                            job.TrackKey, playerLabel, winState, usedMethod, verifiedSource, verifiedLiked ? "true" : "false", curLikedBefore ? "true" : "false", verifiedDbg));
+                        LogDiagnostic("STAGE:TOGGLE_VERIFY", string.Format("Track='{0}' Player='{1}' WinState={2} Method={3} Source={4} Status={5} ms={6} (confirmed {7}->{5}) [{8}]",
+                            job.TrackKey, playerLabel, winState, usedMethod, verifiedSource, verifiedLiked ? "true" : "false", toggleSw.ElapsedMilliseconds, curLikedBefore ? "true" : "false", verifiedDbg));
                         if (job.Callback != null) job.Callback(res);
                         return;
                     }
@@ -7717,8 +7809,8 @@ namespace DynamicIslandWin
                         res.IsLiked = verifiedLiked;
                         res.Source = verifiedSource;
                         _lastLoggedPassiveSync = job.TrackKey + "|" + verifiedLiked + "|" + winState + "|" + verifiedSource;
-                        LogDiagnostic("STAGE:TOGGLE_VERIFY_REAL", string.Format("Track='{0}' Player='{1}' WinState={2} Method={3} Source={4} Status={5} (wanted {6}, player stayed {5}) [{7}]",
-                            job.TrackKey, playerLabel, winState, usedMethod, verifiedSource, verifiedLiked ? "true" : "false", job.ExpectedTargetLiked ? "true" : "false", verifiedDbg));
+                        LogDiagnostic("STAGE:TOGGLE_VERIFY_REAL", string.Format("Track='{0}' Player='{1}' WinState={2} Method={3} Source={4} Status={5} ms={6} (wanted {7}, player stayed {5}) [{8}]",
+                            job.TrackKey, playerLabel, winState, usedMethod, verifiedSource, verifiedLiked ? "true" : "false", toggleSw.ElapsedMilliseconds, job.ExpectedTargetLiked ? "true" : "false", verifiedDbg));
                         if (job.Callback != null) job.Callback(res);
                         return;
                     }
@@ -7727,8 +7819,8 @@ namespace DynamicIslandWin
                     // keep user's optimistic toggle intact without overwriting cache with false!
                     res.SyncedFromPlayer = false;
                     res.Source = "Cache";
-                    LogDiagnostic("STAGE:TOGGLE_VERIFY_BG", string.Format("Track='{0}' Player='{1}' WinState={2} Method={3} Source=Cache Status=unknown (background DOM frozen; kept optimistic target={4}) [{5}]",
-                        job.TrackKey, playerLabel, winState, usedMethod, job.ExpectedTargetLiked ? "true" : "false", verifiedDbg));
+                    LogDiagnostic("STAGE:TOGGLE_VERIFY_BG", string.Format("Track='{0}' Player='{1}' WinState={2} Method={3} Source=Cache Status=unknown ms={4} (background DOM frozen; kept optimistic target={5}) [{6}]",
+                        job.TrackKey, playerLabel, winState, usedMethod, toggleSw.ElapsedMilliseconds, job.ExpectedTargetLiked ? "true" : "false", verifiedDbg));
                     if (job.Callback != null) job.Callback(res);
                     return;
                 }
@@ -7746,8 +7838,9 @@ namespace DynamicIslandWin
 
                 _expectedDomTitleProbe = toggleProbe;
                 _expectedDomArtistProbe = toggleArtist;
-                _domArtistProbeMatched = !string.IsNullOrEmpty(toggleArtist) && Norm(winTitle).Contains(toggleArtist);
-                _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && toggleProbe.Length >= 4 && Norm(winTitle).Contains(toggleProbe);
+                _domShortTitleSeen = false;
+                _domArtistProbeMatched = !string.IsNullOrEmpty(toggleArtist) && toggleNormWin.Contains(toggleArtist);
+                _domTitleProbeMatched = !string.IsNullOrEmpty(toggleProbe) && toggleProbe.Length >= 4 && toggleNormWin.Contains(toggleProbe);
 
                 bool afterLiked; string afterDbg;
                 var verifyCtrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, false, out afterLiked, out afterDbg);
@@ -7755,7 +7848,7 @@ namespace DynamicIslandWin
                 _expectedDomTitleProbe = null;
                 _expectedDomArtistProbe = null;
 
-                if (verifyCtrl != null && verifyCtrl.StateReadable && (domIsLive || afterDomMatched))
+                if (verifyCtrl != null && verifyCtrl.StateReadable && (domIsLive || afterDomMatched || afterLiked == job.ExpectedTargetLiked))
                 {
                     string afterSrc = ResolveSyncSource(verifyCtrl, afterDbg);
                     ReleaseCom(verifyCtrl.ComNode);
@@ -9322,7 +9415,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.5";
+        public const string CurrentVersionStr = "3.6.6";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -13139,7 +13232,9 @@ namespace DynamicIslandWin
         private string _trackLikePendingKey = "";
         private int _trackLikePendingUntilTick = 0;
         private string _lastLoggedCacheFallbackKey = "";
+        private string _lastConfirmedTrackKey = "";
         private int _lastMinimizeEndResyncTick = 0;
+        private int _lastForegroundResyncTick = 0;
         private readonly object _likeCacheLock = new object();
         private readonly Dictionary<string, bool> _sessionLikedByTrack = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
@@ -13606,7 +13701,7 @@ namespace DynamicIslandWin
                     {
                         if (hwnd != Handle) AssertIslandTopMostSafe(false, true);
                     }
-                    if (evType == NativeWin32.EVENT_SYSTEM_MINIMIZEEND && !_isFullscreenAppActive)
+                    if (evType == NativeWin32.EVENT_SYSTEM_MINIMIZEEND && !_hiddenByFullscreen)
                     {
                         int nowMin = Environment.TickCount;
                         if (unchecked(nowMin - _lastMinimizeEndResyncTick) >= 500)
@@ -13616,12 +13711,32 @@ namespace DynamicIslandWin
                             ThreadPool.QueueUserWorkItem(__ =>
                             {
                                 Thread.Sleep(240);
-                                if (_disposing || _isFullscreenAppActive || Volatile.Read(ref _likeActionGeneration) != resyncGen) return;
+                                if (_disposing || _hiddenByFullscreen || Volatile.Read(ref _likeActionGeneration) != resyncGen) return;
                                 MediaSessionSnapshot snapNow;
                                 lock (_stateLock) { snapNow = _currentMedia; }
                                 if (snapNow != null && !string.IsNullOrEmpty(PlayerFavoriteEngine.BuildTrackKey(snapNow)))
                                 {
                                     PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, resyncGen, ApplySyncedFavoriteResult, true, false);
+                                }
+                            });
+                        }
+                    }
+                    else if (evType == NativeWin32.EVENT_SYSTEM_FOREGROUND && !_hiddenByFullscreen && hwnd != Handle)
+                    {
+                        int nowFg = Environment.TickCount;
+                        if (unchecked(nowFg - _lastForegroundResyncTick) >= 1200)
+                        {
+                            _lastForegroundResyncTick = nowFg;
+                            int fgGen = Volatile.Read(ref _likeActionGeneration);
+                            ThreadPool.QueueUserWorkItem(__ =>
+                            {
+                                Thread.Sleep(220);
+                                if (_disposing || _hiddenByFullscreen || Volatile.Read(ref _likeActionGeneration) != fgGen) return;
+                                MediaSessionSnapshot snapNow;
+                                lock (_stateLock) { snapNow = _currentMedia; }
+                                if (snapNow != null && !string.IsNullOrEmpty(PlayerFavoriteEngine.BuildTrackKey(snapNow)))
+                                {
+                                    PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, fgGen, ApplySyncedFavoriteResult, false, false);
                                 }
                             });
                         }
@@ -13910,14 +14025,14 @@ namespace DynamicIslandWin
         {
             _collapseTimer.Stop();
             _liveBannerText = "";
-            if (_expandedPage == 0 && !_isFullscreenAppActive && unchecked(Environment.TickCount - _lastLikeSyncTick) > 900)
+            if (_expandedPage == 0 && !_hiddenByFullscreen && unchecked(Environment.TickCount - _lastLikeSyncTick) > 500)
             {
                 MediaSessionSnapshot snapNow;
                 lock (_stateLock) { snapNow = _currentMedia; }
                 if (snapNow != null && !string.IsNullOrEmpty(PlayerFavoriteEngine.BuildTrackKey(snapNow)))
                 {
                     _lastLikeSyncTick = Environment.TickCount;
-                    PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult);
+                    PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, true, false);
                 }
             }
             float ew, eh;
@@ -13951,7 +14066,6 @@ namespace DynamicIslandWin
                 PlayerFavoriteEngine.RequestUiaClientReset(reason);
             int recGen = Interlocked.Increment(ref _likeActionGeneration);
             PlayerFavoriteEngine.NotifyLatestGeneration(recGen);
-            _lastLikeSyncSig = "";
             _lastLikeSyncTick = 0;
             _forceImmediatePoll = true;
             _bgStateDirty = true;
@@ -13965,7 +14079,7 @@ namespace DynamicIslandWin
                 for (int i = 0; i < delays.Length && !_disposing; i++)
                 {
                     Thread.Sleep(delays[i]);
-                    if (_disposing || _isFullscreenAppActive) return;
+                    if (_disposing || _hiddenByFullscreen) return;
                     try
                     {
                         MediaSessionSnapshot active;
@@ -14610,12 +14724,12 @@ namespace DynamicIslandWin
                         InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
 
                         // Off-UI STA 2-Way Favorite Sync:
-                        // 1) Never stamp _lastLikeSyncSig while fullscreen game is active so exiting the game triggers immediate resync;
-                        // 2) On track change: immediately reset displayed heart, run Pass 0 (+450ms provisional), then Pass 1 (+850ms if false/unknown), then Pass 2 (+900ms if still unknown);
-                        // 3) Lightweight passive STA check (1.6s when Expanded, 3.2s when Playing) so clicking Like inside Yandex Music / Spotify updates the Island!
+                        // 1) Pause only when the island is actually hidden during fullscreen (_hiddenByFullscreen); keep syncing in Neon Telemetry / visible modes!
+                        // 2) On track change: immediately reset displayed heart, run Pass 0 (+400ms), Pass 1 (+850ms if false/unknown), Pass 2 (+900ms if still unconfirmed);
+                        // 3) Fast passive STA check (1.0s when Expanded, 2.0s when Playing, 4.0s when compact in-game or paused).
                         int nowSync = Environment.TickCount;
                         string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
-                        if (_isFullscreenAppActive)
+                        if (_hiddenByFullscreen)
                         {
                             _lastLikeSyncSig = "";
                         }
@@ -14643,8 +14757,8 @@ namespace DynamicIslandWin
                                 bool knownInSession;
                                 lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
                                 int syncIntervalMs = (_mode == IslandMode.Expanded && _expandedPage == 0)
-                                    ? 1600
-                                    : (!knownInSession && _initialLikeSyncAttempts < 10 ? 2000 : (activeSnap.IsPlaying ? 3200 : 8500));
+                                    ? 1000
+                                    : (_isFullscreenAppActive ? 4000 : (!knownInSession && _initialLikeSyncAttempts < 12 ? 1400 : (activeSnap.IsPlaying ? 2000 : 4000)));
                                 if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
                                 {
                                     _lastLikeSyncTick = nowSync;
@@ -14759,7 +14873,7 @@ namespace DynamicIslandWin
                 }
                 catch { }
 
-                int waitMs = (_hiddenByFullscreen) ? 1200 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2000 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2600 : 1500));
+                int waitMs = (_hiddenByFullscreen) ? 1200 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2000 : ((_mode == IslandMode.Expanded) ? 800 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2400 : 1200)));
                 _bgWakeEvent.WaitOne(waitMs);
             }
             if (cpuCounter != null) { try { cpuCounter.Dispose(); } catch { } }
@@ -15522,7 +15636,7 @@ namespace DynamicIslandWin
             // Cancel any pending UIA Like inspection from previous track immediately (rapid-click safe!)
             int skipGen = Interlocked.Increment(ref _likeActionGeneration);
             PlayerFavoriteEngine.NotifyLatestGeneration(skipGen);
-            ResetLikeDisplayForTrackTransition(PlayerFavoriteEngine.BuildTrackKey(snap));
+            ResetLikeDisplayForTrackTransition("");
             _optimisticPlayValue = true;
             _optimisticPlayStateUntilTick = Environment.TickCount + 650;
             snap.IsPlaying = true;
@@ -15633,7 +15747,7 @@ namespace DynamicIslandWin
 
             string tk = PlayerFavoriteEngine.BuildTrackKey(chosen);
             ResetLikeDisplayForTrackTransition(tk);
-            if (!string.IsNullOrEmpty(tk) && !_isFullscreenAppActive)
+            if (!string.IsNullOrEmpty(tk) && !_hiddenByFullscreen)
             {
                 ScheduleTrackFavoriteVerificationPasses(tk, switchGen);
             }
@@ -16039,8 +16153,9 @@ namespace DynamicIslandWin
             _pendingPassiveUnlikeKey = "";
             _pendingPassiveUnlikeFirstTick = 0;
             _lastLoggedCacheFallbackKey = "";
+            _lastConfirmedTrackKey = "";
             _trackLikePendingKey = newTrackKey ?? "";
-            _trackLikePendingUntilTick = string.IsNullOrEmpty(newTrackKey) ? 0 : (Environment.TickCount + 540);
+            _trackLikePendingUntilTick = string.IsNullOrEmpty(newTrackKey) ? 0 : (Environment.TickCount + 950);
             if (!string.IsNullOrEmpty(newTrackKey))
             {
                 lock (_likeCacheLock)
@@ -16055,10 +16170,10 @@ namespace DynamicIslandWin
             if (string.IsNullOrEmpty(expectedKey)) return;
             ThreadPool.QueueUserWorkItem(__ =>
             {
-                // Pass 0 (+450ms): initial UIA/IA2 read after player redraws button for the new track.
-                // Pass 1 (+850ms = ~1300ms total): mandatory verification if Pass 0 returned false or Unknown.
-                // Pass 2 (+900ms = ~2200ms total): late DOM settle retry only if button state is still Unknown.
-                int[] passSleeps = new int[] { 450, 850, 900 };
+                // Pass 0 (+400ms): initial fast IA2/UIA read after player redraws button for the new track.
+                // Pass 1 (+850ms = ~1250ms total): mandatory verification if Pass 0 returned false or Unknown.
+                // Pass 2 (+900ms = ~2150ms total): late DOM settle retry if still not definitively confirmed!
+                int[] passSleeps = new int[] { 400, 850, 900 };
                 for (int pIdx = 0; pIdx < passSleeps.Length; pIdx++)
                 {
                     Thread.Sleep(passSleeps[pIdx]);
@@ -16073,7 +16188,7 @@ namespace DynamicIslandWin
                             hasSessionVal = _sessionLikedByTrack.TryGetValue(expectedKey, out sessionVal);
                         }
                         if (hasSessionVal && sessionVal) return; // Already confirmed true by player!
-                        if (pIdx == 2 && hasSessionVal) return;  // Already confirmed false twice by Pass 1!
+                        if (pIdx == 2 && string.Equals(_lastConfirmedTrackKey, expectedKey, StringComparison.OrdinalIgnoreCase)) return;
                     }
 
                     MediaSessionSnapshot latestSnap;
@@ -16227,12 +16342,12 @@ namespace DynamicIslandWin
                     bool samePending = string.Equals(_pendingPassiveUnlikeKey, res.TrackKey, StringComparison.OrdinalIgnoreCase) &&
                                        _pendingPassiveUnlikeFirstTick != 0;
                     int elapsed = samePending ? unchecked(nowTick - _pendingPassiveUnlikeFirstTick) : -1;
-                    if (samePending && elapsed >= 0 && elapsed < 500)
+                    if (samePending && elapsed >= 0 && elapsed < 350)
                     {
                         // Confirmation check is already in flight — do NOT reset timer or spawn duplicate threads!
                         return;
                     }
-                    bool hasPendingConfirm = samePending && elapsed >= 500 && elapsed <= 7500;
+                    bool hasPendingConfirm = samePending && elapsed >= 350 && elapsed <= 7500;
                     if (!hasPendingConfirm)
                     {
                         _pendingPassiveUnlikeKey = res.TrackKey;
@@ -16241,7 +16356,7 @@ namespace DynamicIslandWin
                         string confirmKey = res.TrackKey;
                         ThreadPool.QueueUserWorkItem(_ =>
                         {
-                            Thread.Sleep(650);
+                            Thread.Sleep(420);
                             if (_disposing || Volatile.Read(ref _likeActionGeneration) != confirmGen) return;
                             MediaSessionSnapshot curSnap;
                             lock (_stateLock) { curSnap = _currentMedia; }
@@ -16257,6 +16372,7 @@ namespace DynamicIslandWin
 
             _pendingPassiveUnlikeKey = "";
             _pendingPassiveUnlikeFirstTick = 0;
+            _lastConfirmedTrackKey = res.TrackKey;
 
             bool uiChanged = false;
             lock (_likeCacheLock)
@@ -18213,7 +18329,7 @@ namespace DynamicIslandWin
                 float line2H = Math.Max(15f, covSz * 0.37f);
                 float line3H = Math.Max(13f, covSz * 0.31f);
 
-                string playerLabel = _currentMedia.DisplayAppName +
+                string playerLabel = (expMedia != null ? expMedia.DisplayAppName : "") +
                     (_allPlayers.Count > 1 ? string.Format("  {0}/{1} ▾", _currentPlayerIdx + 1, _allPlayers.Count) : "");
                 float openBtnSz = Math.Max(17f, Math.Min(21f, line1H + 3f));
                 float maxBadgeW = Math.Max(34f, metaW - openBtnSz - 6f);
@@ -18241,8 +18357,8 @@ namespace DynamicIslandWin
 
                 var titleRc = new RectangleF(metaLeft, inY + line1H, metaW, line2H);
                 var artistRc = new RectangleF(metaLeft, titleRc.Bottom - 1f, metaW, line3H);
-                DrawContrastText(g, _currentMedia.Title, _fontTitle, colWhite, titleRc, _sfLeft);
-                DrawContrastText(g, _currentMedia.Artist, _fontSub, colMuted, artistRc, _sfLeft);
+                DrawContrastText(g, expMedia != null ? expMedia.Title : "", _fontTitle, colWhite, titleRc, _sfLeft);
+                DrawContrastText(g, expMedia != null ? expMedia.Artist : "", _fontSub, colMuted, artistRc, _sfLeft);
 
                 _rcSongClickZone = new RectangleF(inX, titleRc.Y, (_rcLikeBtn.Left - 6f) - inX, line2H + line3H);
 
@@ -18872,8 +18988,8 @@ namespace DynamicIslandWin
                 RequestGracefulShutdownOfOtherInstances(1800);
             }
 
-            // Strict Desktop-Scoped Single-Instance Enforcement with Live Window Handshake (self-heals headless/other-desktop ghosts!)
-            string desktopMutexName = SingleInstanceMutexName + "_" + NativeWin32.GetCurrentDesktopNameSafe();
+            // Strict Session-Scoped Single-Instance Enforcement with Live Window Handshake (prevents ghost duplicates across desktops!)
+            string desktopMutexName = SingleInstanceMutexName;
             bool ownsMutex = false;
             try
             {
