@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("100% Self-Contained Single-File Installer for Dynamic Island Windows 10/11")]
 [assembly: AssemblyProduct("Dynamic Island Studio Setup")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
-[assembly: AssemblyVersion("3.6.6.0")]
-[assembly: AssemblyFileVersion("3.6.6.0")]
+[assembly: AssemblyVersion("3.6.7.0")]
+[assembly: AssemblyFileVersion("3.6.7.0")]
 
 namespace DynamicIslandSetup
 {
@@ -28,6 +28,39 @@ namespace DynamicIslandSetup
     {
         [DllImport("gdi32.dll")]
         public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
+        [DllImport("gdi32.dll", ExactSpelling = true)]
+        public static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        public static void EnablePerMonitorDpiV2()
+        {
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
+        public static void ApplySmoothRoundedWindow(Form form, int radius)
+        {
+            try
+            {
+                if (Environment.OSVersion.Version.Major >= 10 && Environment.OSVersion.Version.Build >= 22000 && form.IsHandleCreated)
+                {
+                    int pref = 2;
+                    if (DwmSetWindowAttribute(form.Handle, 33, ref pref, sizeof(int)) == 0) return;
+                }
+            }
+            catch { }
+            IntPtr hrgn = IntPtr.Zero;
+            try
+            {
+                hrgn = CreateRoundRectRgn(0, 0, form.Width + 1, form.Height + 1, radius * 2, radius * 2);
+                if (hrgn != IntPtr.Zero) form.Region = Region.FromHrgn(hrgn);
+            }
+            catch { }
+            finally { if (hrgn != IntPtr.Zero) { try { DeleteObject(hrgn); } catch { } } }
+        }
 
         [DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
         [DllImport("user32.dll")]
@@ -152,9 +185,9 @@ namespace DynamicIslandSetup
         private bool _draggingTitle = false;
         private Point _dragOffset;
 
-        private readonly Font _fTitle = new Font("Segoe UI Semibold", 15f, FontStyle.Bold);
+        private readonly Font _fTitle = new Font("Segoe UI Semibold", 15f, FontStyle.Regular);
         private readonly Font _fSub = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-        private readonly Font _fBold = new Font("Segoe UI Semibold", 10f, FontStyle.Bold);
+        private readonly Font _fBold = new Font("Segoe UI Semibold", 10f, FontStyle.Regular);
         private readonly Font _fSmall = new Font("Segoe UI", 8.5f, FontStyle.Regular);
 
         private readonly StringFormat _sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter };
@@ -176,7 +209,7 @@ namespace DynamicIslandSetup
             ForeColor = Color.White;
 
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-            Region = Region.FromHrgn(NativeWin32.CreateRoundRectRgn(0, 0, Width + 1, Height + 1, 24, 24));
+            NativeWin32.ApplySmoothRoundedWindow(this, 14);
 
             // Real native WinForms buttons so clicks work 100% reliably on every DPI & monitor
             _btnBrowse = new Button
@@ -261,6 +294,8 @@ namespace DynamicIslandSetup
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
             using (var bgGrad = new LinearGradientBrush(new Point(0, 0), new Point(0, Height),
                 Color.FromArgb(22, 24, 32), Color.FromArgb(14, 15, 20)))
@@ -680,7 +715,7 @@ namespace DynamicIslandSetup
         [STAThread]
         private static void Main(string[] args)
         {
-            try { NativeWin32.SetProcessDPIAware(); } catch { }
+            try { NativeWin32.EnablePerMonitorDpiV2(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
