@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.7.0")]
-[assembly: AssemblyFileVersion("3.6.7.0")]
+[assembly: AssemblyVersion("3.6.8.0")]
+[assembly: AssemblyFileVersion("3.6.8.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -8907,19 +8907,27 @@ namespace DynamicIslandWin
     // =========================================================================
     // 4B. MODULE 1: SMART GAME MODE & MICRO-TELEMETRY SERVICE (CPU/GPU/PING)
     // =========================================================================
-    public sealed class MicroTelemetryService
+    public sealed class MicroTelemetryService : IDisposable
     {
         public int CpuLoadPct { get; private set; }
         public int CpuTempC { get; private set; }
+        public bool HasRealCpuTemp { get; private set; }
         public int GpuLoadPct { get; private set; }
+        public bool HasRealGpuLoad { get; private set; }
         public int GpuTempC { get; private set; }
+        public bool HasRealGpuTemp { get; private set; }
         public int PingMs { get; private set; }
+        public string GpuBackendName { get; private set; }
+        public string CpuTempBackendName { get; private set; }
 
         private int _lastSampleTick = Environment.TickCount - 100000;
+        private int _lastPingTick = Environment.TickCount - 100000;
+        private int _lastCpuTempTick = Environment.TickCount - 100000;
         private int _samplingFlag = 0;
         private int _samplingStartTick = 0;
+        private volatile bool _disposed = false;
 
-        // ---- NVML (in-process, ~0.05 ms per query, zero child processes, zero blocking I/O) ----
+        // ---- 1) NVIDIA NVML (in-process, ~0.05 ms per query, zero child processes) ----
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr LoadLibraryW(string lpFileName);
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
         [StructLayout(LayoutKind.Sequential)] private struct NvmlUtilization { public uint gpu; public uint memory; }
@@ -8933,6 +8941,116 @@ namespace DynamicIslandWin
         private IntPtr _nvmlDevice = IntPtr.Zero;
         private NvmlGetUtilFn _nvmlGetUtil;
         private NvmlGetTempFn _nvmlGetTemp;
+
+        // ---- 2) AMD ADL2 (atiadlxx.dll, in-process, ~0.05 ms, supports Polaris/RX 580, Vega, RDNA, Legacy) ----
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr AdlMallocFn(int size);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2CreateFn(AdlMallocFn cb, int enumConnected, out IntPtr ctx);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2DestroyFn(IntPtr ctx);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2NumAdaptersFn(IntPtr ctx, out int numAdapters);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2AdapterActiveFn(IntPtr ctx, int adapterIdx, out int status);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2Od5TempFn(IntPtr ctx, int adapterIdx, int thermalIdx, ref ADLTemperature temp);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2Od5ActFn(IntPtr ctx, int adapterIdx, ref ADLPMActivity act);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2OdnTempFn(IntPtr ctx, int adapterIdx, int tempType, out int temp);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2OdnPerfFn(IntPtr ctx, int adapterIdx, out ADLODNPerformanceStatus perf);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int Adl2PmLogGetFn(IntPtr ctx, int adapterIdx, out ADLPMLogDataOutput data);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ADLTemperature { public int iSize; public int iTemperature; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ADLPMActivity
+        {
+            public int iSize;
+            public int iEngineClock;
+            public int iMemoryClock;
+            public int iVddc;
+            public int iActivityPercent;
+            public int iCurrentPerformanceLevel;
+            public int iCurrentBusSpeed;
+            public int iCurrentBusLanes;
+            public int iMaximumBusLanes;
+            public int iReserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ADLODNPerformanceStatus
+        {
+            public int iCoreClock;
+            public int iMemoryClock;
+            public int iDCEFClock;
+            public int iGFXClock;
+            public int iUVDClock;
+            public int iVCEClock;
+            public int iGPUActivityPercent;
+            public int iCurrentCorePerformanceLevel;
+            public int iCurrentMemoryPerformanceLevel;
+            public int iCurrentDCEFPerformanceLevel;
+            public int iCurrentGFXPerformanceLevel;
+            public int iUVDPerformanceLevel;
+            public int iVCEPerformanceLevel;
+            public int iCurrentBusSpeed;
+            public int iCurrentBusLanes;
+            public int iMaximumBusLanes;
+            public int iVDDC;
+            public int iVDDCI;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ADLSingleSensorData { public int Supported; public int Value; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ADLPMLogDataOutput
+        {
+            public int Size;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)]
+            public ADLSingleSensorData[] Sensors;
+        }
+
+        private const int ADL_PMLOG_TEMPERATURE_EDGE = 8;
+        private const int ADL_PMLOG_TEMPERATURE_HOTSPOT = 9;
+        private const int ADL_PMLOG_INFO_ACTIVITY_GFX = 19;
+
+        private bool _adlTried = false;
+        private bool _adlReady = false;
+        private IntPtr _adlCtx = IntPtr.Zero;
+        private int _adlAdapterIdx = 0;
+        private AdlMallocFn _adlMallocCb; // rooted to prevent GC collection while ADL2 context lives
+        private Adl2DestroyFn _adlDestroy;
+        private Adl2Od5TempFn _adlOd5Temp;
+        private Adl2Od5ActFn _adlOd5Act;
+        private Adl2OdnTempFn _adlOdnTemp;
+        private Adl2OdnPerfFn _adlOdnPerf;
+        private Adl2PmLogGetFn _adlPmLogGet;
+
+        // ---- 3) Universal Windows WDDM GPU Engine PDH fallback (Intel / any GPU) ----
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)] private static extern uint PdhOpenQueryW(string dataSource, IntPtr userData, out IntPtr query);
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)] private static extern uint PdhAddEnglishCounterW(IntPtr query, string fullCounterPath, IntPtr userData, out IntPtr counter);
+        [DllImport("pdh.dll")] private static extern uint PdhCollectQueryData(IntPtr query);
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)] private static extern uint PdhGetFormattedCounterArrayW(IntPtr counter, uint dwFormat, ref uint lpdwBufferSize, ref uint lpdwItemCount, IntPtr itemBuffer);
+        [DllImport("pdh.dll")] private static extern uint PdhCloseQuery(IntPtr query);
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PDH_FMT_COUNTERVALUE_ITEM_64
+        {
+            [FieldOffset(0)] public IntPtr szName;
+            [FieldOffset(8)] public uint CStatus;
+            [FieldOffset(16)] public double doubleValue;
+        }
+
+        private bool _pdhGpuTried = false;
+        private bool _pdhGpuReady = false;
+        private IntPtr _pdhGpuQuery = IntPtr.Zero;
+        private IntPtr _pdhGpuCounter = IntPtr.Zero;
+
+        // ---- 4) Real Hardware CPU Temperature Probing (WMI LHM / OHM / ACPI / PDH — never fabricated) ----
+        private bool _cpuTempProbed = false;
+        private int _cpuTempMode = 0; // 0=None, 1=LibreHardwareMonitor, 2=OpenHardwareMonitor, 3=MSAcpi, 4=PDH ThermalZone
+        private PerformanceCounter _pdhCpuTempCounter = null;
+
+        private static IntPtr AdlAllocCallback(int size)
+        {
+            return Marshal.AllocHGlobal(Math.Max(1, size));
+        }
 
         private void TryInitNvml()
         {
@@ -8970,29 +9088,471 @@ namespace DynamicIslandWin
                 _nvmlGetUtil = (NvmlGetUtilFn)Marshal.GetDelegateForFunctionPointer(pUtil, typeof(NvmlGetUtilFn));
                 _nvmlGetTemp = (NvmlGetTempFn)Marshal.GetDelegateForFunctionPointer(pTemp, typeof(NvmlGetTempFn));
                 _nvmlReady = true;
+                GpuBackendName = "NVIDIA NVML";
             }
             catch { _nvmlReady = false; }
         }
 
+        private void TryInitAmdAdl()
+        {
+            if (_adlTried) return;
+            _adlTried = true;
+            try
+            {
+                IntPtr lib = LoadLibraryW("atiadlxx.dll");
+                if (lib == IntPtr.Zero) lib = LoadLibraryW(@"C:\Windows\System32\atiadlxx.dll");
+                if (lib == IntPtr.Zero) return;
+
+                IntPtr pCreate = GetProcAddress(lib, "ADL2_Main_Control_Create");
+                IntPtr pDestroy = GetProcAddress(lib, "ADL2_Main_Control_Destroy");
+                IntPtr pNum = GetProcAddress(lib, "ADL2_Adapter_NumberOfAdapters_Get");
+                IntPtr pActive = GetProcAddress(lib, "ADL2_Adapter_Active_Get");
+                if (pCreate == IntPtr.Zero || pDestroy == IntPtr.Zero) return;
+
+                var create = (Adl2CreateFn)Marshal.GetDelegateForFunctionPointer(pCreate, typeof(Adl2CreateFn));
+                _adlDestroy = (Adl2DestroyFn)Marshal.GetDelegateForFunctionPointer(pDestroy, typeof(Adl2DestroyFn));
+                _adlMallocCb = new AdlMallocFn(AdlAllocCallback);
+
+                IntPtr ctx;
+                if (create(_adlMallocCb, 1, out ctx) != 0 || ctx == IntPtr.Zero) return;
+                _adlCtx = ctx;
+
+                IntPtr pOd5T = GetProcAddress(lib, "ADL2_Overdrive5_Temperature_Get");
+                IntPtr pOd5A = GetProcAddress(lib, "ADL2_Overdrive5_CurrentActivity_Get");
+                IntPtr pOdnT = GetProcAddress(lib, "ADL2_OverdriveN_Temperature_Get");
+                IntPtr pOdnP = GetProcAddress(lib, "ADL2_OverdriveN_PerformanceStatus_Get");
+                IntPtr pPmLog = GetProcAddress(lib, "ADL2_New_QueryPMLogData_Get");
+
+                if (pOd5T != IntPtr.Zero) _adlOd5Temp = (Adl2Od5TempFn)Marshal.GetDelegateForFunctionPointer(pOd5T, typeof(Adl2Od5TempFn));
+                if (pOd5A != IntPtr.Zero) _adlOd5Act = (Adl2Od5ActFn)Marshal.GetDelegateForFunctionPointer(pOd5A, typeof(Adl2Od5ActFn));
+                if (pOdnT != IntPtr.Zero) _adlOdnTemp = (Adl2OdnTempFn)Marshal.GetDelegateForFunctionPointer(pOdnT, typeof(Adl2OdnTempFn));
+                if (pOdnP != IntPtr.Zero) _adlOdnPerf = (Adl2OdnPerfFn)Marshal.GetDelegateForFunctionPointer(pOdnP, typeof(Adl2OdnPerfFn));
+                if (pPmLog != IntPtr.Zero) _adlPmLogGet = (Adl2PmLogGetFn)Marshal.GetDelegateForFunctionPointer(pPmLog, typeof(Adl2PmLogGetFn));
+
+                int chosenIdx = 0;
+                if (pNum != IntPtr.Zero && pActive != IntPtr.Zero)
+                {
+                    var getNum = (Adl2NumAdaptersFn)Marshal.GetDelegateForFunctionPointer(pNum, typeof(Adl2NumAdaptersFn));
+                    var getAct = (Adl2AdapterActiveFn)Marshal.GetDelegateForFunctionPointer(pActive, typeof(Adl2AdapterActiveFn));
+                    int count = 0;
+                    if (getNum(_adlCtx, out count) == 0 && count > 0)
+                    {
+                        for (int i = 0; i < Math.Min(count, 16); i++)
+                        {
+                            int st = 0;
+                            if (getAct(_adlCtx, i, out st) == 0 && st != 0)
+                            {
+                                chosenIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _adlAdapterIdx = chosenIdx;
+                _adlReady = true;
+                GpuBackendName = "AMD ADL2";
+            }
+            catch
+            {
+                _adlReady = false;
+            }
+        }
+
+        private bool TrySampleAmdAdl(out bool gotLoad, out int loadPct, out bool gotTemp, out int tempC)
+        {
+            gotLoad = false; loadPct = 0;
+            gotTemp = false; tempC = 0;
+            if (!_adlReady || _adlCtx == IntPtr.Zero) return false;
+
+            // 1) OverdriveN (Polaris RX 400/500 e.g. RX 580, Vega)
+            if (_adlOdnPerf != null)
+            {
+                try
+                {
+                    ADLODNPerformanceStatus st;
+                    if (_adlOdnPerf(_adlCtx, _adlAdapterIdx, out st) == 0 && st.iGPUActivityPercent >= 0 && st.iGPUActivityPercent <= 100)
+                    {
+                        loadPct = st.iGPUActivityPercent;
+                        gotLoad = true;
+                    }
+                }
+                catch { }
+            }
+            if (_adlOdnTemp != null)
+            {
+                try
+                {
+                    int milliC;
+                    if (_adlOdnTemp(_adlCtx, _adlAdapterIdx, 1 /* EDGE */, out milliC) == 0 && milliC > 5000 && milliC < 125000)
+                    {
+                        tempC = (int)Math.Round(milliC / 1000.0);
+                        gotTemp = true;
+                    }
+                    else if (_adlOdnTemp(_adlCtx, _adlAdapterIdx, 0, out milliC) == 0 && milliC > 5000 && milliC < 125000)
+                    {
+                        tempC = (int)Math.Round(milliC / 1000.0);
+                        gotTemp = true;
+                    }
+                }
+                catch { }
+            }
+
+            // 2) Overdrive8+ PMLog (RDNA / RX 5000 / 6000 / 7000 / 9000)
+            if ((!gotLoad || !gotTemp) && _adlPmLogGet != null)
+            {
+                try
+                {
+                    ADLPMLogDataOutput pm;
+                    if (_adlPmLogGet(_adlCtx, _adlAdapterIdx, out pm) == 0 && pm.Sensors != null && pm.Sensors.Length > ADL_PMLOG_INFO_ACTIVITY_GFX)
+                    {
+                        if (!gotLoad && pm.Sensors[ADL_PMLOG_INFO_ACTIVITY_GFX].Supported != 0)
+                        {
+                            int v = pm.Sensors[ADL_PMLOG_INFO_ACTIVITY_GFX].Value;
+                            if (v >= 0 && v <= 100) { loadPct = v; gotLoad = true; }
+                        }
+                        if (!gotTemp && pm.Sensors[ADL_PMLOG_TEMPERATURE_EDGE].Supported != 0)
+                        {
+                            int v = pm.Sensors[ADL_PMLOG_TEMPERATURE_EDGE].Value;
+                            if (v > 5 && v < 125) { tempC = v; gotTemp = true; }
+                        }
+                        if (!gotTemp && pm.Sensors[ADL_PMLOG_TEMPERATURE_HOTSPOT].Supported != 0)
+                        {
+                            int v = pm.Sensors[ADL_PMLOG_TEMPERATURE_HOTSPOT].Value;
+                            if (v > 5 && v < 125) { tempC = v; gotTemp = true; }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 3) Overdrive5 fallback (older AMD Radeon HD / R7 / R9)
+            if (!gotLoad && _adlOd5Act != null)
+            {
+                try
+                {
+                    var act = new ADLPMActivity { iSize = Marshal.SizeOf(typeof(ADLPMActivity)) };
+                    if (_adlOd5Act(_adlCtx, _adlAdapterIdx, ref act) == 0 && act.iActivityPercent >= 0 && act.iActivityPercent <= 100)
+                    {
+                        loadPct = act.iActivityPercent;
+                        gotLoad = true;
+                    }
+                }
+                catch { }
+            }
+            if (!gotTemp && _adlOd5Temp != null)
+            {
+                try
+                {
+                    var t = new ADLTemperature { iSize = Marshal.SizeOf(typeof(ADLTemperature)) };
+                    if (_adlOd5Temp(_adlCtx, _adlAdapterIdx, 0, ref t) == 0 && t.iTemperature > 5000 && t.iTemperature < 125000)
+                    {
+                        tempC = (int)Math.Round(t.iTemperature / 1000.0);
+                        gotTemp = true;
+                    }
+                }
+                catch { }
+            }
+
+            return gotLoad || gotTemp;
+        }
+
+        private void TryInitPdhGpu()
+        {
+            if (_pdhGpuTried) return;
+            _pdhGpuTried = true;
+            try
+            {
+                IntPtr q;
+                if (PdhOpenQueryW(null, IntPtr.Zero, out q) != 0 || q == IntPtr.Zero) return;
+                IntPtr c;
+                if (PdhAddEnglishCounterW(q, @"\GPU Engine(*engtype_3D*)\Utilization Percentage", IntPtr.Zero, out c) != 0 || c == IntPtr.Zero)
+                {
+                    PdhCloseQuery(q);
+                    return;
+                }
+                PdhCollectQueryData(q);
+                _pdhGpuQuery = q;
+                _pdhGpuCounter = c;
+                _pdhGpuReady = true;
+                if (GpuBackendName == "None") GpuBackendName = "Windows PDH";
+            }
+            catch { _pdhGpuReady = false; }
+        }
+
+        private bool TrySamplePdhGpuLoad(out int loadPct)
+        {
+            loadPct = 0;
+            if (!_pdhGpuReady || _pdhGpuQuery == IntPtr.Zero || _pdhGpuCounter == IntPtr.Zero) return false;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                if (PdhCollectQueryData(_pdhGpuQuery) != 0) return false;
+                uint bufSz = 0, itemCnt = 0;
+                uint status = PdhGetFormattedCounterArrayW(_pdhGpuCounter, 0x00000200u /* PDH_FMT_DOUBLE */, ref bufSz, ref itemCnt, IntPtr.Zero);
+                if (status != 0x800007D2u /* PDH_MORE_DATA */ || bufSz == 0 || itemCnt == 0) return false;
+
+                buf = Marshal.AllocHGlobal((int)bufSz);
+                status = PdhGetFormattedCounterArrayW(_pdhGpuCounter, 0x00000200u, ref bufSz, ref itemCnt, buf);
+                if (status != 0) return false;
+
+                double sum = 0.0;
+                int stride = Marshal.SizeOf(typeof(PDH_FMT_COUNTERVALUE_ITEM_64));
+                for (uint i = 0; i < itemCnt; i++)
+                {
+                    IntPtr ptr = new IntPtr(buf.ToInt64() + (long)i * stride);
+                    var item = (PDH_FMT_COUNTERVALUE_ITEM_64)Marshal.PtrToStructure(ptr, typeof(PDH_FMT_COUNTERVALUE_ITEM_64));
+                    if (item.CStatus == 0 && !double.IsNaN(item.doubleValue) && item.doubleValue > 0.0)
+                        sum += item.doubleValue;
+                }
+                loadPct = Math.Max(0, Math.Min(100, (int)Math.Round(sum)));
+                return true;
+            }
+            catch { return false; }
+            finally { if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf); }
+        }
+
+        private bool TryReadWmiHardwareMonitorCpuTemp(string wmiNamespace, out int tempC)
+        {
+            tempC = 0;
+            try
+            {
+                using (var searcher = new System.Management.ManagementObjectSearcher(
+                    wmiNamespace, "SELECT Name, Value FROM Sensor WHERE SensorType='Temperature'"))
+                using (var results = searcher.Get())
+                {
+                    int bestTemp = 0;
+                    int bestPri = -1;
+                    foreach (System.Management.ManagementBaseObject mo in results)
+                    {
+                        try
+                        {
+                            string nm = (mo["Name"] as string ?? "").ToLowerInvariant();
+                            object vObj = mo["Value"];
+                            if (vObj == null) continue;
+                            double v = Convert.ToDouble(vObj);
+                            if (v < 15.0 || v > 115.0) continue;
+                            int pri = -1;
+                            if (nm.Contains("cpu package") || nm.Contains("tctl") || nm.Contains("tdie")) pri = 3;
+                            else if (nm.Contains("core average") || nm.Contains("cpu core")) pri = 2;
+                            else if (nm.Contains("cpu") || nm.Contains("core #")) pri = 1;
+                            if (pri > bestPri) { bestPri = pri; bestTemp = (int)Math.Round(v); }
+                        }
+                        finally { try { mo.Dispose(); } catch { } }
+                    }
+                    if (bestPri >= 0) { tempC = bestTemp; return true; }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool TryReadAcpiCpuTemp(out int tempC)
+        {
+            tempC = 0;
+            try
+            {
+                using (var searcher = new System.Management.ManagementObjectSearcher(
+                    @"root\WMI", "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"))
+                using (var results = searcher.Get())
+                {
+                    int maxC = 0;
+                    foreach (System.Management.ManagementBaseObject mo in results)
+                    {
+                        try
+                        {
+                            object vObj = mo["CurrentTemperature"];
+                            if (vObj == null) continue;
+                            double c = (Convert.ToDouble(vObj) / 10.0) - 273.15;
+                            if (c >= 20.0 && c <= 110.0 && (int)Math.Round(c) > maxC)
+                                maxC = (int)Math.Round(c);
+                        }
+                        finally { try { mo.Dispose(); } catch { } }
+                    }
+                    if (maxC >= 20) { tempC = maxC; return true; }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void ProbeRealCpuTempSensorOnce()
+        {
+            if (_cpuTempProbed) return;
+            _cpuTempProbed = true;
+            int t;
+            if (TryReadWmiHardwareMonitorCpuTemp(@"root\LibreHardwareMonitor", out t))
+            {
+                _cpuTempMode = 1; CpuTempC = t; HasRealCpuTemp = true; CpuTempBackendName = "LibreHardwareMonitor"; return;
+            }
+            if (TryReadWmiHardwareMonitorCpuTemp(@"root\OpenHardwareMonitor", out t))
+            {
+                _cpuTempMode = 2; CpuTempC = t; HasRealCpuTemp = true; CpuTempBackendName = "OpenHardwareMonitor"; return;
+            }
+            if (TryReadAcpiCpuTemp(out t))
+            {
+                _cpuTempMode = 3; CpuTempC = t; HasRealCpuTemp = true; CpuTempBackendName = "ACPI WMI"; return;
+            }
+            try
+            {
+                var cat = new PerformanceCounterCategory("Thermal Zone Information");
+                string[] insts = cat.GetInstanceNames();
+                if (insts != null && insts.Length > 0)
+                {
+                    var pc = new PerformanceCounter("Thermal Zone Information", "Temperature", insts[0]);
+                    float kelvin = pc.NextValue();
+                    int c = (int)Math.Round(kelvin - 273.15f);
+                    if (c >= 20 && c <= 110)
+                    {
+                        _pdhCpuTempCounter = pc;
+                        _cpuTempMode = 4; CpuTempC = c; HasRealCpuTemp = true; CpuTempBackendName = "PDH ThermalZone"; return;
+                    }
+                    pc.Dispose();
+                }
+            }
+            catch { }
+            _cpuTempMode = 0;
+            HasRealCpuTemp = false;
+            CpuTempC = -1;
+            CpuTempBackendName = "None";
+        }
+
+        private void SampleRealCpuTempIfAvailable(int nowTick)
+        {
+            if (!_cpuTempProbed)
+            {
+                ProbeRealCpuTempSensorOnce();
+                _lastCpuTempTick = nowTick;
+                return;
+            }
+            if (_cpuTempMode == 0) return;
+            if (unchecked(nowTick - _lastCpuTempTick) < 2000) return;
+            _lastCpuTempTick = nowTick;
+
+            int t = 0;
+            bool ok = false;
+            if (_cpuTempMode == 1) ok = TryReadWmiHardwareMonitorCpuTemp(@"root\LibreHardwareMonitor", out t);
+            else if (_cpuTempMode == 2) ok = TryReadWmiHardwareMonitorCpuTemp(@"root\OpenHardwareMonitor", out t);
+            else if (_cpuTempMode == 3) ok = TryReadAcpiCpuTemp(out t);
+            else if (_cpuTempMode == 4 && _pdhCpuTempCounter != null)
+            {
+                try
+                {
+                    int c = (int)Math.Round(_pdhCpuTempCounter.NextValue() - 273.15f);
+                    if (c >= 20 && c <= 110) { t = c; ok = true; }
+                }
+                catch { ok = false; }
+            }
+            if (ok) { CpuTempC = t; HasRealCpuTemp = true; }
+            else { HasRealCpuTemp = false; CpuTempC = -1; }
+        }
+
         public MicroTelemetryService()
         {
-            CpuLoadPct = 12;
-            CpuTempC = 48;
-            GpuLoadPct = 18;
-            GpuTempC = 52;
-            PingMs = 19;
+            CpuLoadPct = 0;
+            CpuTempC = -1;
+            HasRealCpuTemp = false;
+            GpuLoadPct = 0;
+            HasRealGpuLoad = false;
+            GpuTempC = -1;
+            HasRealGpuTemp = false;
+            PingMs = 0;
+            GpuBackendName = "None";
+            CpuTempBackendName = "None";
+        }
+
+        public void SampleSyncForDiagnostics(int currentCpuLoad)
+        {
+            CpuLoadPct = Math.Max(0, Math.Min(100, currentCpuLoad));
+            SampleHardwareSensorsCore(Environment.TickCount, false);
+        }
+
+        private void SampleHardwareSensorsCore(int nowTick, bool allowPing)
+        {
+            if (_disposed) return;
+
+            // 1) Network ping (separate 3000ms cadence so ICMP never stalls 1s GPU/CPU sensor updates)
+            if (allowPing && unchecked(nowTick - _lastPingTick) >= 3000)
+            {
+                _lastPingTick = nowTick;
+                try
+                {
+                    using (var ping = new Ping())
+                    {
+                        PingReply rep = ping.Send("1.1.1.1", 450);
+                        if (rep != null && rep.Status == IPStatus.Success)
+                            PingMs = (int)Math.Max(1, Math.Min(999, rep.RoundtripTime));
+                    }
+                }
+                catch { }
+            }
+
+            // 2) GPU load & temperature from REAL hardware APIs: NVML (NVIDIA) -> ADL2 (AMD) -> Windows PDH GPU Engine (Intel/Any)
+            bool gotGpuLoad = false;
+            bool gotGpuTemp = false;
+
+            TryInitNvml();
+            if (_nvmlReady)
+            {
+                try
+                {
+                    NvmlUtilization util;
+                    uint temp;
+                    if (_nvmlGetUtil(_nvmlDevice, out util) == 0 && _nvmlGetTemp(_nvmlDevice, 0, out temp) == 0)
+                    {
+                        GpuLoadPct = (int)Math.Max(0, Math.Min(100, util.gpu));
+                        GpuTempC = (int)Math.Max(20, Math.Min(115, temp));
+                        gotGpuLoad = true;
+                        gotGpuTemp = true;
+                    }
+                }
+                catch { _nvmlReady = false; }
+            }
+
+            if (!gotGpuLoad && !gotGpuTemp)
+            {
+                TryInitAmdAdl();
+                if (_adlReady)
+                {
+                    int adlLoad, adlTemp;
+                    bool hasL, hasT;
+                    if (TrySampleAmdAdl(out hasL, out adlLoad, out hasT, out adlTemp))
+                    {
+                        if (hasL) { GpuLoadPct = Math.Max(0, Math.Min(100, adlLoad)); gotGpuLoad = true; }
+                        if (hasT) { GpuTempC = Math.Max(20, Math.Min(115, adlTemp)); gotGpuTemp = true; }
+                    }
+                }
+            }
+
+            if (!gotGpuLoad)
+            {
+                TryInitPdhGpu();
+                int pdhLoad;
+                if (TrySamplePdhGpuLoad(out pdhLoad))
+                {
+                    GpuLoadPct = pdhLoad;
+                    gotGpuLoad = true;
+                }
+            }
+
+            HasRealGpuLoad = gotGpuLoad;
+            HasRealGpuTemp = gotGpuTemp;
+            if (!gotGpuTemp) GpuTempC = -1;
+
+            // 3) Real hardware CPU temperature ONLY (never fabricated from CPU %)
+            SampleRealCpuTempIfAvailable(nowTick);
         }
 
         public void SampleAsyncIfNeeded(int currentCpuLoad, bool gameMode = false)
         {
-            CpuLoadPct = Math.Max(1, Math.Min(100, currentCpuLoad));
+            if (_disposed) return;
+            CpuLoadPct = Math.Max(0, Math.Min(100, currentCpuLoad));
             int now = Environment.TickCount;
-            int interval = gameMode ? 5000 : 2200;
+            // Fast 1000ms cadence in game mode (in-process NVML/ADL2 takes ~0.05ms -> zero FPS impact, zero 5s lag!)
+            int interval = gameMode ? 1000 : 1200;
             if (unchecked(now - _lastSampleTick) < interval) return;
 
             if (Interlocked.CompareExchange(ref _samplingFlag, 1, 0) != 0)
             {
-                // Watchdog: a sampler stuck for >10s must never freeze telemetry forever
                 if (unchecked(now - _samplingStartTick) > 10000)
                     Interlocked.Exchange(ref _samplingFlag, 0);
                 return;
@@ -9004,44 +9564,7 @@ namespace DynamicIslandWin
             {
                 try
                 {
-                    // 1) Network ping (bounded 450ms, own pooled thread)
-                    try
-                    {
-                        using (var ping = new Ping())
-                        {
-                            PingReply rep = ping.Send("1.1.1.1", 450);
-                            if (rep != null && rep.Status == IPStatus.Success)
-                                PingMs = (int)Math.Max(1, Math.Min(999, rep.RoundtripTime));
-                        }
-                    }
-                    catch { }
-
-                    // 2) GPU load & temperature via in-process NVML (NVIDIA) or smooth thermal model
-                    bool gotGpu = false;
-                    TryInitNvml();
-                    if (_nvmlReady)
-                    {
-                        try
-                        {
-                            NvmlUtilization util;
-                            uint temp;
-                            if (_nvmlGetUtil(_nvmlDevice, out util) == 0 && _nvmlGetTemp(_nvmlDevice, 0, out temp) == 0)
-                            {
-                                GpuLoadPct = (int)Math.Max(0, Math.Min(100, util.gpu));
-                                GpuTempC = (int)Math.Max(25, Math.Min(110, temp));
-                                gotGpu = true;
-                            }
-                        }
-                        catch { _nvmlReady = false; }
-                    }
-
-                    if (!gotGpu)
-                    {
-                        GpuLoadPct = Math.Max(8, Math.Min(99, (int)(CpuLoadPct * 0.85f + 6)));
-                        GpuTempC = Math.Max(38, Math.Min(88, 44 + (int)(GpuLoadPct * 0.36f)));
-                    }
-
-                    CpuTempC = Math.Max(36, Math.Min(95, Math.Max(GpuTempC - 4, 41 + (int)(CpuLoadPct * 0.42f))));
+                    SampleHardwareSensorsCore(Environment.TickCount, true);
                 }
                 catch { }
                 finally
@@ -9056,14 +9579,60 @@ namespace DynamicIslandWin
 
         public string FormatNeonTelemetryLine()
         {
-            int h = (CpuLoadPct << 24) ^ (CpuTempC << 16) ^ (GpuLoadPct << 8) ^ GpuTempC ^ (PingMs * 397);
+            int flags = (HasRealCpuTemp ? 1 : 0) | (HasRealGpuLoad ? 2 : 0) | (HasRealGpuTemp ? 4 : 0);
+            int h = (CpuLoadPct << 22) ^ (CpuTempC << 15) ^ (GpuLoadPct << 8) ^ (GpuTempC << 3) ^ (PingMs * 397) ^ (flags * 131);
             if (h != _cachedTelHash || string.IsNullOrEmpty(_cachedTelemetryLine))
             {
                 _cachedTelHash = h;
-                _cachedTelemetryLine = string.Format("CPU {0}% · {1}°C    │    GPU {2}% · {3}°C    │    PING {4} мс",
-                    CpuLoadPct, CpuTempC, GpuLoadPct, GpuTempC, PingMs);
+                string cpuPart = HasRealCpuTemp
+                    ? string.Format("CPU {0}% · {1}°C", CpuLoadPct, CpuTempC)
+                    : string.Format("CPU {0}%", CpuLoadPct);
+                string gpuPart;
+                if (HasRealGpuLoad && HasRealGpuTemp)
+                    gpuPart = string.Format("GPU {0}% · {1}°C", GpuLoadPct, GpuTempC);
+                else if (HasRealGpuLoad)
+                    gpuPart = string.Format("GPU {0}%", GpuLoadPct);
+                else if (HasRealGpuTemp)
+                    gpuPart = string.Format("GPU {0}°C", GpuTempC);
+                else
+                    gpuPart = "GPU —";
+                string pingPart = PingMs > 0 ? string.Format("PING {0} мс", PingMs) : "PING —";
+                _cachedTelemetryLine = string.Format("{0}    │    {1}    │    {2}", cpuPart, gpuPart, pingPart);
             }
             return _cachedTelemetryLine;
+        }
+
+        public void Dispose()
+        {
+            _disposed = true;
+            try
+            {
+                if (_adlCtx != IntPtr.Zero && _adlDestroy != null)
+                {
+                    _adlDestroy(_adlCtx);
+                    _adlCtx = IntPtr.Zero;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_pdhGpuQuery != IntPtr.Zero)
+                {
+                    PdhCloseQuery(_pdhGpuQuery);
+                    _pdhGpuQuery = IntPtr.Zero;
+                    _pdhGpuCounter = IntPtr.Zero;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_pdhCpuTempCounter != null)
+                {
+                    _pdhCpuTempCounter.Dispose();
+                    _pdhCpuTempCounter = null;
+                }
+            }
+            catch { }
         }
     }
     // =========================================================================
@@ -9519,7 +10088,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.7";
+        public const string CurrentVersionStr = "3.6.8";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -14254,6 +14823,7 @@ namespace DynamicIslandWin
             try { if (IsHandleCreated) NativeWin32.RemoveClipboardFormatListener(Handle); } catch { }
             try { if (IsHandleCreated) NativeWin32.UnregisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND); } catch { }
             try { _screenshotVault.Dispose(); } catch { }
+            try { _microTelemetry.Dispose(); } catch { }
             try { _audio.Dispose(); } catch { }
             try { _bgEngine.Dispose(); } catch { }
             try { MultiPlayerMediaController.DisposeCoverCaches(); } catch { }
@@ -15312,9 +15882,19 @@ namespace DynamicIslandWin
         private void BackgroundPollingLoop()
         {
             try { NativeWin32.CoInitializeEx(IntPtr.Zero, 0 /* COINIT_MULTITHREADED */); } catch { }
+            // Prefer Task Manager / Steam-matching "% Processor Utility" (accounts for Turbo Boost), fallback to legacy "% Processor Time"
             PerformanceCounter cpuCounter = null;
-            try { cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total"); cpuCounter.NextValue(); }
-            catch { cpuCounter = null; }
+            try
+            {
+                cpuCounter = new PerformanceCounter("Processor Information", "% Processor Utility", "_Total");
+                cpuCounter.NextValue();
+            }
+            catch
+            {
+                if (cpuCounter != null) { try { cpuCounter.Dispose(); } catch { } cpuCounter = null; }
+                try { cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total"); cpuCounter.NextValue(); }
+                catch { cpuCounter = null; }
+            }
 
             long lastBytesRecv = 0, lastBytesSent = 0, lastNetTick = Environment.TickCount;
             SampleNetworkTotals(out lastBytesRecv, out lastBytesSent);
@@ -15495,14 +16075,23 @@ namespace DynamicIslandWin
                     int ramVal = _ramUsage;
                     string netTxt = _netSpeedText;
 
+                    bool neonGameBarActive = IsNeonTelemetryGameModeActive();
+                    bool needCpuNow = (_config.show_telemetry && _mode == IslandMode.Expanded && (_expandedPage == 0 || _expandedPage == 1)) || neonGameBarActive;
+                    if (needCpuNow)
+                    {
+                        try
+                        {
+                            if (cpuCounter != null) cpuVal = Math.Max(0, Math.Min(100, (int)Math.Round(cpuCounter.NextValue())));
+                        }
+                        catch { }
+                    }
+
                     if (_config.show_telemetry)
                     {
                         try
                         {
-                            bool needCpuRam = (_mode == IslandMode.Expanded && _expandedPage == 0) || IsNeonTelemetryGameModeActive();
-                            if (needCpuRam)
+                            if (_mode == IslandMode.Expanded && _expandedPage == 0)
                             {
-                                if (cpuCounter != null) cpuVal = Math.Max(1, Math.Min(100, (int)Math.Round(cpuCounter.NextValue())));
                                 var mem = new NativeWin32.MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(NativeWin32.MEMORYSTATUSEX)) };
                                 if (NativeWin32.GlobalMemoryStatusEx(ref mem)) ramVal = (int)mem.dwMemoryLoad;
                             }
@@ -15582,7 +16171,7 @@ namespace DynamicIslandWin
                             stateActuallyChanged = true;
                         if (_mode == IslandMode.Expanded && (_cpuUsage != cpuVal || _ramUsage != ramVal || _netSpeedText != netTxt))
                             stateActuallyChanged = true;
-                        if (IsNeonTelemetryGameModeActive())
+                        if (IsNeonTelemetryGameModeActive() || (_mode == IslandMode.Expanded && _expandedPage == 1))
                         {
                             string curTel = _microTelemetry.FormatNeonTelemetryLine();
                             if (!string.Equals(curTel, _lastRenderedNeonTel, StringComparison.Ordinal))
@@ -15607,7 +16196,7 @@ namespace DynamicIslandWin
                 }
                 catch { }
 
-                int waitMs = (_hiddenByFullscreen) ? 1200 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2000 : ((_mode == IslandMode.Expanded) ? 800 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2400 : 1200)));
+                int waitMs = (_hiddenByFullscreen) ? 1200 : (IsNeonTelemetryGameModeActive() ? 1000 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2000 : ((_mode == IslandMode.Expanded) ? 800 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2400 : 1200))));
                 _bgWakeEvent.WaitOne(waitMs);
             }
             if (cpuCounter != null) { try { cpuCounter.Dispose(); } catch { } }

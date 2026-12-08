@@ -1,8 +1,8 @@
 {
-  "version": "3.6.7",
+  "version": "3.6.8",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "6ef3c7567faa04390d81bd1a43203b8bd54dfba353cd5e9b2d34635cfe4c7e1d",
+  "sha256": "850303ad23f51e230bd9c64685e97483d1ebc5437581d7b798526a7c8830bb93",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-05T15:26:03+03:00",
-  "changelog": "v3.6.7: Устранены «лесенки» и faux-bold на шрифтах (исправлен DPI при старте, TextContrast, HighQualityBicubic для обложек/иконок, PerMonitorV2 в установщике); усилены контрастность текста, тёмные scrim-подложки карточек и видимость границ/стрелок/точек страниц; все контекстные меню (плееры, подменю автозапуска, док, настройки, трей) переработаны в единый стиль Dynamic Island с попиксельным сглаживанием, векторными иконками и плавной анимацией; добавлены нативная частота кадров монитора (60–240 Гц), UpdateLayeredWindowIndirect (dirty rect), DWM скругления и плавный fade-in окон, снижена нагрузка на CPU/GPU/RAM и устранены утечки COM."
+  "published_at": "2026-12-08T05:25:00+03:00",
+  "changelog": "v3.6.8: Реальная аппаратная телеметрия в «Неоновой телеметрии» и панели показателей поверх улучшений UI/DPI v3.6.7: добавлен прямой опрос видеокарт AMD (atiadlxx.dll ADL2 OverdriveN/PMLog/OD5) и универсальный Windows PDH GPU Engine 3D (помимо NVIDIA NVML), переведён счётчик CPU на «Processor Information\\% Processor Utility» (как в Диспетчере задач и Steam), удалены синтетические формулы расчёта GPU/°C (температура CPU отображается только при наличии реального датчика), ускорено обновление телеметрии в играх до 1 с с отдельным циклом Ping."
 }
