@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.8.0")]
-[assembly: AssemblyFileVersion("3.6.8.0")]
+[assembly: AssemblyVersion("3.6.9.0")]
+[assembly: AssemblyFileVersion("3.6.9.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -1924,6 +1924,8 @@ namespace DynamicIslandWin
         private const int MaxCoverCacheEntries = 12;
         private static int _selectedPlayerIndex = 0;
         private static string _manualSelectedAppId = "";
+        private static DiscoveredMusicPlayer _pendingLaunchPlayer = null;
+        private static int _pendingLaunchUntilTick = 0;
         public static volatile bool SmtcVideoPlayingNow = false;
         public static volatile bool SmtcBrowserPlayingNow = false;
 
@@ -2447,6 +2449,26 @@ namespace DynamicIslandWin
             // otherwise keep user's manual selection strictly pinned (+5000) so GetCurrentSession() / playing browser never snaps back!
             lock (_smtcLock)
             {
+                if (_pendingLaunchPlayer != null)
+                {
+                    if (unchecked(Environment.TickCount - _pendingLaunchUntilTick) > 0)
+                    {
+                        _pendingLaunchPlayer = null;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (InstalledMusicPlayerDiscovery.DoesSmtcSessionMatchPlayer(list[i], _pendingLaunchPlayer))
+                            {
+                                _manualSelectedAppId = list[i].AppId ?? "";
+                                _pendingLaunchPlayer = null;
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 string curManual = _manualSelectedAppId;
                 if (!string.IsNullOrEmpty(curManual))
                 {
@@ -2526,7 +2548,21 @@ namespace DynamicIslandWin
 
         public static void SelectPlayerByAppId(string appId)
         {
-            _manualSelectedAppId = appId ?? "";
+            lock (_smtcLock)
+            {
+                _manualSelectedAppId = appId ?? "";
+                _pendingLaunchPlayer = null;
+            }
+        }
+
+        public static void ExpectLaunchedPlayer(DiscoveredMusicPlayer player, int ttlMs = 20000)
+        {
+            if (player == null) return;
+            lock (_smtcLock)
+            {
+                _pendingLaunchPlayer = player;
+                _pendingLaunchUntilTick = unchecked(Environment.TickCount + Math.Max(3000, ttlMs));
+            }
         }
 
         public static string BuildCoverCacheKey(MediaSessionSnapshot snap)
@@ -3538,7 +3574,7 @@ namespace DynamicIslandWin
                 ShortcutNames = new[] { "яндекс музыка", "yandex music" },
                 UwpPrefixes = new[] { "Yandex.Music_" }, UwpEntryPoint = "App",
                 WebUrl = "https://music.yandex.ru",
-                Keywords = new[] { "яндекс", "yandexmusic", "yandex.music", "music.yandex" }
+                Keywords = new[] { "яндекс", "yandexmusic", "yandex.music", "music.yandex", "ru.yandex.desktop.music" }
             },
             new PlayerCatalogSpec
             {
@@ -4199,6 +4235,59 @@ namespace DynamicIslandWin
             NativeWin32.PostMessage(target, NativeWin32.WM_KEYUP, new IntPtr(0x20 /* VK_SPACE */), lUp);
         }
 
+        public static bool DoesSmtcSessionMatchPlayer(MediaSessionSnapshot session, DiscoveredMusicPlayer player)
+        {
+            if (session == null || player == null || session.NativeSession == null) return false;
+            string appIdLow = (session.AppId ?? "").ToLowerInvariant();
+            string appNameLow = (session.DisplayAppName ?? "").ToLowerInvariant();
+            string titleLow = (session.Title ?? "").ToLowerInvariant();
+
+            if (!player.IsWebFallback)
+            {
+                bool targetIsBrowser = MultiPlayerMediaController.IsBrowserAppId(player.Id) ||
+                                       MultiPlayerMediaController.IsBrowserAppId(player.DisplayName) ||
+                                       MultiPlayerMediaController.IsBrowserAppId(player.LaunchTarget);
+                if (!targetIsBrowser && MultiPlayerMediaController.IsBrowserAppId(session.AppId))
+                    return false;
+
+                string identity = appIdLow + " " + appNameLow;
+                if (player.MatchKeywords != null)
+                {
+                    foreach (string kw in player.MatchKeywords)
+                    {
+                        if (!string.IsNullOrEmpty(kw) && identity.Contains(kw.ToLowerInvariant()))
+                            return true;
+                    }
+                }
+                if (!string.IsNullOrEmpty(player.LaunchTarget) &&
+                    player.LaunchTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        string stem = Path.GetFileNameWithoutExtension(player.LaunchTarget).ToLowerInvariant();
+                        if (!string.IsNullOrEmpty(stem) && stem != "explorer" && identity.Contains(stem))
+                            return true;
+                    }
+                    catch { }
+                }
+                if (!string.IsNullOrEmpty(player.DisplayName) &&
+                    identity.Contains(player.DisplayName.ToLowerInvariant()))
+                    return true;
+                return false;
+            }
+
+            string webComb = appIdLow + " " + appNameLow + " " + titleLow;
+            if (player.MatchKeywords != null)
+            {
+                foreach (string kw in player.MatchKeywords)
+                {
+                    if (!string.IsNullOrEmpty(kw) && webComb.Contains(kw.ToLowerInvariant()))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         private static bool TryMatchAndTriggerSmtcSession(DiscoveredMusicPlayer player, string command, out int totalSessionsCount)
         {
             totalSessionsCount = 0;
@@ -4211,21 +4300,19 @@ namespace DynamicIslandWin
             MediaSessionSnapshot matchedSnap = null;
             foreach (var s in sessions)
             {
-                string comb = (s.AppId + " " + s.DisplayAppName + " " + s.Title).ToLowerInvariant();
-                if (player.MatchKeywords != null)
+                if (DoesSmtcSessionMatchPlayer(s, player))
                 {
-                    foreach (string kw in player.MatchKeywords)
-                        if (!string.IsNullOrEmpty(kw) && comb.Contains(kw.ToLowerInvariant()))
-                        { matchedSnap = s; break; }
+                    matchedSnap = s;
+                    break;
                 }
-                if (matchedSnap != null) break;
             }
-            if (matchedSnap == null && sessions.Count == 1)
-                matchedSnap = sessions[0];
 
             if (matchedSnap == null || matchedSnap.NativeSession == null) return false;
 
             MultiPlayerMediaController.SelectPlayerByAppId(matchedSnap.AppId);
+            if (command == "open")
+                return true;
+
             var nativeSes = (GlobalSystemMediaTransportControlsSession)matchedSnap.NativeSession;
             if (command == "prev")
             {
@@ -4423,6 +4510,7 @@ namespace DynamicIslandWin
         public static void BringRunningPlayerToFrontAsync(DiscoveredMusicPlayer player, IntPtr knownWindowHwnd)
         {
             if (player == null) return;
+            MultiPlayerMediaController.ExpectLaunchedPlayer(player, 15000);
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
@@ -4475,6 +4563,7 @@ namespace DynamicIslandWin
         {
             if (player == null || string.IsNullOrEmpty(player.LaunchTarget)) return;
             SaveLastUsedPlayerConfig(player, cfg);
+            MultiPlayerMediaController.ExpectLaunchedPlayer(player, 20000);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -4486,6 +4575,20 @@ namespace DynamicIslandWin
                 Process startedProc = null;
                 try
                 {
+                    IntPtr existingWin = IntPtr.Zero, existingRender = IntPtr.Zero;
+                    bool alreadyRunning = !player.IsWebFallback &&
+                                          IsPlayerProcessRunning(player, out existingWin, out existingRender) &&
+                                          existingWin != IntPtr.Zero &&
+                                          (NativeWin32.IsWindowVisible(existingWin) || NativeWin32.IsIconic(existingWin));
+                    if (alreadyRunning)
+                    {
+                        NativeWin32.ForceForegroundWindow(existingWin);
+                        int existingCnt;
+                        TryMatchAndTriggerSmtcSession(player, "open", out existingCnt);
+                        if (onReadyWake != null) onReadyWake();
+                        return;
+                    }
+
                     if (!StartDiscoveredPlayerProcess(player, false, "OpenNormalWindow", out startedProc))
                         return;
 
@@ -4494,27 +4597,36 @@ namespace DynamicIslandWin
                         try { startedProc.WaitForInputIdle(3500); } catch { }
                     }
 
-                    if (!player.IsWebFallback)
+                    bool windowFocused = false;
+                    int watchStart = Environment.TickCount;
+                    while (unchecked(Environment.TickCount - watchStart) < 10000)
                     {
-                        int watchStart = Environment.TickCount;
-                        while (unchecked(Environment.TickCount - watchStart) < 6000)
+                        Thread.Sleep(250);
+                        try
                         {
-                            Thread.Sleep(250);
-                            try
+                            int sesCnt;
+                            if (TryMatchAndTriggerSmtcSession(player, "open", out sesCnt))
+                            {
+                                if (onReadyWake != null) onReadyWake();
+                                return;
+                            }
+
+                            if (!player.IsWebFallback && !windowFocused)
                             {
                                 IntPtr wh, wr;
                                 if (IsPlayerProcessRunning(player, out wh, out wr) && wh != IntPtr.Zero &&
                                     (NativeWin32.IsWindowVisible(wh) || NativeWin32.IsIconic(wh)) &&
                                     PlayerFavoriteEngine.IsWindowResponsivePublic(wh))
                                 {
-                                    Thread.Sleep(400);
+                                    Thread.Sleep(350);
                                     if (NativeWin32.IsIconic(wh) || NativeWin32.GetForegroundWindow() != wh)
                                         NativeWin32.ForceForegroundWindow(wh);
-                                    break;
+                                    windowFocused = true;
+                                    if (onReadyWake != null) onReadyWake();
                                 }
                             }
-                            catch { }
                         }
+                        catch { }
                     }
                     if (onReadyWake != null) onReadyWake();
                 }
@@ -4582,6 +4694,7 @@ namespace DynamicIslandWin
             if (player == null || string.IsNullOrEmpty(player.LaunchTarget)) return;
             IntPtr savedForegroundHwnd = NativeWin32.GetForegroundWindow();
             SaveLastUsedPlayerConfig(player, cfg);
+            MultiPlayerMediaController.ExpectLaunchedPlayer(player, 20000);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -4745,7 +4858,7 @@ namespace DynamicIslandWin
                                             NativeWin32.SendMediaKey(NativeWin32.VK_MEDIA_PLAY_PAUSE);
                                     }
 
-                                    if (wantDeferredMinimize && !minimizedAfterInit && readyMs >= 1600 && (appCmdSentOnce || sesCnt > 0))
+                                    if (wantDeferredMinimize && !minimizedAfterInit && readyMs >= 1600 && appCmdSentOnce)
                                     {
                                         EnforceMinimizedNoFocus(pHwnd, savedForegroundHwnd);
                                         minimizedAfterInit = true;
@@ -10088,7 +10201,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.8";
+        public const string CurrentVersionStr = "3.6.9";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -14085,9 +14198,12 @@ namespace DynamicIslandWin
             sub.ShowAsSubmenu(this, bodyScreen, itemTop);
         }
 
+        public static volatile int LastMenuInteractionTick = 0;
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            LastMenuInteractionTick = Environment.TickCount;
             if (_closing || e.Button != MouseButtons.Left) return;
             int i = HitIndex(e.Location);
             if (i < 0) return;
@@ -14100,6 +14216,12 @@ namespace DynamicIslandWin
             Action cb = it.OnClick;
             RootClose();
             if (cb != null) cb();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            LastMenuInteractionTick = Environment.TickCount;
         }
 
         // ------------------------------------------------------------------ rendering
@@ -16321,6 +16443,11 @@ namespace DynamicIslandWin
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            if (Volatile.Read(ref _ownDialogOrMenuDepth) > 0 ||
+                unchecked(Environment.TickCount - IslandContextMenuForm.LastMenuInteractionTick) < 180)
+            {
+                return;
+            }
             bool pressStateChanged = false;
             if (e.Button == MouseButtons.Left && !_isMousePressed) { _isMousePressed = true; pressStateChanged = true; }
             PointF pt = new PointF(e.X, e.Y);
@@ -17134,15 +17261,29 @@ namespace DynamicIslandWin
         private void LaunchDiscoveredPlayerWithFeedback(DiscoveredMusicPlayer p, string cmd, bool alreadyOpenWindow = false)
         {
             if (p == null) return;
+            bool hasLiveSession;
+            lock (_stateLock)
+            {
+                hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && _currentMedia != null && _currentMedia.NativeSession != null);
+            }
+
             if (cmd == "open")
             {
-                _currentMedia.DisplayAppName = p.DisplayName;
-                _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
-                _currentMedia.Artist = "Открытие окна плеера";
+                if (!hasLiveSession)
+                {
+                    _currentMedia.DisplayAppName = p.DisplayName;
+                    _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
+                    _currentMedia.Artist = "Открытие окна плеера";
+                }
+                else
+                {
+                    _pendingLiveActivityBanner = "Открытие " + p.DisplayName + "...";
+                }
                 RenderLayeredFrame();
                 if (alreadyOpenWindow)
                 {
                     InstalledMusicPlayerDiscovery.BringRunningPlayerToFrontAsync(p, IntPtr.Zero);
+                    TriggerFastMediaSessionBurstRefresh();
                 }
                 else
                 {
@@ -17156,10 +17297,17 @@ namespace DynamicIslandWin
                 }
                 return;
             }
-            _currentMedia.DisplayAppName = p.DisplayName;
-            _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
-            _currentMedia.Artist = alreadyOpenWindow ? "Запуск воспроизведения..." : "Автостарт воспроизведения";
-            if (cmd == "play") _currentMedia.IsPlaying = true;
+            if (!hasLiveSession)
+            {
+                _currentMedia.DisplayAppName = p.DisplayName;
+                _currentMedia.Title = alreadyOpenWindow ? p.DisplayName : ("Запуск " + p.DisplayName + "...");
+                _currentMedia.Artist = alreadyOpenWindow ? "Запуск воспроизведения..." : "Автостарт воспроизведения";
+                if (cmd == "play") _currentMedia.IsPlaying = true;
+            }
+            else
+            {
+                _pendingLiveActivityBanner = "Запуск " + p.DisplayName + "...";
+            }
             RenderLayeredFrame();
             InstalledMusicPlayerDiscovery.LaunchPlayerAndAutoPlayAsync(p, _config, _audio, cmd, () =>
             {
@@ -17217,8 +17365,13 @@ namespace DynamicIslandWin
         private void ShowDiscoveredPlayersContextMenu(List<DiscoveredMusicPlayer> discovered, string cmd, Point screenPt)
         {
             if (discovered == null || _disposing) return;
+            bool hasLiveSession;
+            lock (_stateLock)
+            {
+                hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && _currentMedia != null && _currentMedia.NativeSession != null);
+            }
             var menu = new IslandContextMenuForm();
-            menu.AddHeader("Нет активной сессии — открыть плеер");
+            menu.AddHeader(hasLiveSession ? "Открыть другой плеер" : "Нет активной сессии — открыть плеер");
             menu.AddSeparator();
 
             bool addedLocal = false;
@@ -17290,7 +17443,7 @@ namespace DynamicIslandWin
                 }, false, playerSnap.IsPlaying ? "play" : "pause", null, isCur, isCur);
             }
             menu.AddSeparator();
-            menu.AddItem("Запустить другой плеер...", () => HandleInactiveMediaButtonOrPrompt("play", screenPt, true), false, "plus");
+            menu.AddItem("Запустить другой плеер...", () => HandleInactiveMediaButtonOrPrompt("open", screenPt, true), false, "plus");
             ShowTrackedContextMenu(menu, screenPt);
         }
 
