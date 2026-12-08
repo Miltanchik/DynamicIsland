@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.9.0")]
-[assembly: AssemblyFileVersion("3.6.9.0")]
+[assembly: AssemblyVersion("3.6.10.0")]
+[assembly: AssemblyFileVersion("3.6.10.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -10201,7 +10201,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.9";
+        public const string CurrentVersionStr = "3.6.10";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -10375,12 +10375,32 @@ namespace DynamicIslandWin
             ser.MaxJsonLength = int.MaxValue;
 
             string manifestJson = null;
-            string fallbackSetupUrl = "https://raw.githubusercontent.com/" + repo + "/main/release/DynamicIslandWin_Setup.exe";
+            string resolvedRef = "main";
 
-            // 1) Primary source: raw.githubusercontent.com/<repo>/main/release/version.json (cache-busted)
+            // 0) Resolve exact HEAD commit SHA of branch 'main' via GitHub Git Ref API (~200 bytes)
+            //    to bypass Fastly CDN's 5-minute cache (max-age=300) on raw.githubusercontent.com/main/...
             try
             {
-                string rawManifestUrl = "https://raw.githubusercontent.com/" + repo + "/main/release/version.json?cb=" + unchecked((uint)Environment.TickCount);
+                string refJson = HttpGetString("https://api.github.com/repos/" + repo + "/git/ref/heads/main", 6500);
+                var refDict = ser.Deserialize<Dictionary<string, object>>(refJson);
+                if (refDict != null && refDict.ContainsKey("object"))
+                {
+                    var objDict = refDict["object"] as Dictionary<string, object>;
+                    if (objDict != null && objDict.ContainsKey("sha"))
+                    {
+                        string shaVal = (Convert.ToString(objDict["sha"]) ?? "").Trim();
+                        if (shaVal.Length == 40) resolvedRef = shaVal;
+                    }
+                }
+            }
+            catch { resolvedRef = "main"; }
+
+            string fallbackSetupUrl = "https://raw.githubusercontent.com/" + repo + "/" + resolvedRef + "/release/DynamicIslandWin_Setup.exe";
+
+            // 1) Primary source: raw.githubusercontent.com/<repo>/<resolvedRef>/release/version.json
+            try
+            {
+                string rawManifestUrl = "https://raw.githubusercontent.com/" + repo + "/" + resolvedRef + "/release/version.json?cb=" + unchecked((uint)Environment.TickCount);
                 manifestJson = HttpGetString(rawManifestUrl, 8500);
             }
             catch (WebException)
@@ -10487,7 +10507,15 @@ namespace DynamicIslandWin
                 string relPath = setupUrl.TrimStart('/');
                 if (!relPath.StartsWith("release/", StringComparison.OrdinalIgnoreCase))
                     relPath = "release/" + relPath;
-                setupUrl = "https://raw.githubusercontent.com/" + repo + "/main/" + relPath;
+                setupUrl = "https://raw.githubusercontent.com/" + repo + "/" + resolvedRef + "/" + relPath;
+            }
+            else if (resolvedRef != "main")
+            {
+                string rawMainPrefix = "https://raw.githubusercontent.com/" + repo + "/main/";
+                if (setupUrl.StartsWith(rawMainPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    setupUrl = "https://raw.githubusercontent.com/" + repo + "/" + resolvedRef + "/" + setupUrl.Substring(rawMainPrefix.Length);
+                }
             }
 
             string sha = "";
