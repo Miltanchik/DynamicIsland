@@ -9,8 +9,8 @@ fn main() {
     res.set_manifest_file("app.manifest");
     res.set("ProductName", "Dynamic Island for Windows");
     res.set("FileDescription", "Dynamic Island for Windows (Native Rust)");
-    res.set("FileVersion", "4.0.0.0");
-    res.set("ProductVersion", "4.0.0.0");
+    res.set("FileVersion", "4.0.1.0");
+    res.set("ProductVersion", "4.0.1.0");
     if let Err(e) = res.compile() {
         println!("cargo:warning=winresource compile failed: {}", e);
     }

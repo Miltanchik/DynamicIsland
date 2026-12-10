@@ -9,12 +9,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1GradientStopCollection,
-    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    ID2D1Layer, ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH, D2D1_DASH_STYLE_SOLID,
     D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -625,6 +625,45 @@ impl LayeredSurface {
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
+        }
+    }
+
+    pub fn push_rounded_clip(&self, ctx: &D2DContext, r: RectF, radius: f32) -> Option<ID2D1Layer> {
+        if r.w <= 0.5 || r.h <= 0.5 {
+            return None;
+        }
+        unsafe {
+            let rad = radius.min(r.w * 0.5).min(r.h * 0.5);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.to_d2d(),
+                radiusX: rad,
+                radiusY: rad,
+            };
+            let geom = ctx.d2d_factory.CreateRoundedRectangleGeometry(&rr).ok()?;
+            let rt: ID2D1RenderTarget = self.rt.cast().ok()?;
+            let layer = rt.CreateLayer(None).ok()?;
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: r.to_d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows::Foundation::Numerics::Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            rt.PushLayer(&params, &layer);
+            // Drop the ManuallyDrop COM reference inside params after PushLayer AddRef'd it
+            let mut m = params.geometricMask;
+            std::mem::ManuallyDrop::drop(&mut m);
+            Some(layer)
+        }
+    }
+
+    pub fn pop_clip(&self, layer: Option<ID2D1Layer>) {
+        if layer.is_some() {
+            unsafe {
+                self.rt.PopLayer();
+            }
         }
     }
 }

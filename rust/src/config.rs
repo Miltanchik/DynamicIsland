@@ -10,7 +10,7 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 
-pub const CURRENT_VERSION_STR: &str = "4.0.0";
+pub const CURRENT_VERSION_STR: &str = "4.0.1";
 pub const DEFAULT_GITHUB_REPO: &str = "Miltanchik/DynamicIsland";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

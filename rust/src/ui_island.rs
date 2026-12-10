@@ -46,11 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE, MSG, SWP_NOACTIVATE,
-    SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGING,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE, MSG,
+    SWP_NOACTIVATE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CANVAS_W: i32 = 1280;
@@ -120,9 +121,12 @@ struct IslandAppState {
     last_frame_t: Instant,
 
     is_hovered: bool,
+    ghost_mode_active: bool,
     ghost_opacity: f32,
     autohide_factor: f32,
     ghost_unlocked: bool,
+    center_hover_start: Option<Instant>,
+    was_fullscreen_game: bool,
     lctrl_held: bool,
     resizing_lctrl: bool,
     resize_start_pt: POINT,
@@ -448,9 +452,12 @@ pub fn run_island_app() {
         anim_dur_ms: cfg_data.anim_duration_ms as f32,
         last_frame_t: Instant::now(),
         is_hovered: false,
+        ghost_mode_active: false,
         ghost_opacity: 1.0,
         autohide_factor: 1.0,
         ghost_unlocked: false,
+        center_hover_start: None,
+        was_fullscreen_game: false,
         lctrl_held: false,
         resizing_lctrl: false,
         resize_start_pt: POINT { x: 0, y: 0 },
@@ -515,6 +522,7 @@ pub fn run_island_app() {
         let _ = RegisterHotKey(hwnd, HOTKEY_ALT_SPACE, MOD_ALT, VK_SPACE.0 as u32);
         render_island(&mut *ptr);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        assert_topmost_no_activate(hwnd);
         SetTimer(hwnd, TIMER_FRAME, 32, None);
         SetTimer(hwnd, TIMER_POLL_BG, 1000, None);
 
@@ -961,7 +969,13 @@ fn on_frame_tick(st: &mut IslandAppState) {
             st.start_transition(&cfg, IslandMode::Idle);
         }
         enforce_game_mode_passive_styles(st.hwnd);
+        st.was_fullscreen_game = true;
     } else {
+        if st.was_fullscreen_game {
+            st.was_fullscreen_game = false;
+            assert_topmost_no_activate(st.hwnd);
+            needs_redraw = true;
+        }
         let lctrl_now = cfg.enable_lctrl_resize && is_lctrl_pressed();
         if lctrl_now != st.lctrl_held {
             st.lctrl_held = lctrl_now;
@@ -985,18 +999,68 @@ fn on_frame_tick(st: &mut IslandAppState) {
         needs_redraw = true;
     }
 
-    // Ghost mode (never wakes from Ctrl in Game Mode!)
-    let ghost_active = cfg.enable_ghost_mode
+    // Cursor position in canvas space
+    let pill = st.current_pill_rect(&cfg, is_fs);
+    let mut cp = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cp);
+    }
+    let lx = (cp.x - st.win_x) as f32;
+    let ly = (cp.y - st.win_y) as f32;
+    let cursor_near = pill.inflate(42.0, 38.0).contains(lx, ly);
+
+    // Ghost Mode (1:1 with C#): ONLY activates when cursor is within 35px proximity buffer!
+    // Outside proximity -> 100% opaque. 500ms center dwell or Alt/Ctrl unlocks and expands.
+    if cfg.enable_ghost_mode
         && st.mode != IslandMode::Expanded
         && !st.lctrl_held
         && !st.resizing_lctrl
         && !want_autohide
-        && !st.ghost_unlocked
-        && !is_fs;
-    if ghost_active && is_modifier_held_for_ghost_exit(is_fs) {
-        st.ghost_unlocked = true;
+        && !is_fs
+    {
+        let base_pill = RectF::new(
+            (CANVAS_W as f32 - pill.w) * 0.5,
+            14.0 + cfg.top_margin as f32,
+            pill.w,
+            pill.h,
+        );
+        let prox_zone = base_pill.inflate(35.0, 35.0);
+        let center_core = base_pill.inflate(-base_pill.w * 0.16, 0.0);
+
+        if prox_zone.contains(lx, ly) {
+            if is_modifier_held_for_ghost_exit(is_fs) {
+                st.ghost_unlocked = true;
+                st.ghost_mode_active = false;
+                st.center_hover_start = None;
+                st.expand();
+            } else if !st.ghost_unlocked {
+                if center_core.contains(lx, ly) {
+                    let t0 = *st.center_hover_start.get_or_insert(now);
+                    if t0.elapsed() >= Duration::from_millis(500) {
+                        st.ghost_unlocked = true;
+                        st.ghost_mode_active = false;
+                        st.center_hover_start = None;
+                        st.expand();
+                    } else {
+                        st.ghost_mode_active = true;
+                    }
+                } else {
+                    st.center_hover_start = None;
+                    st.ghost_mode_active = true;
+                }
+            }
+        } else {
+            st.ghost_mode_active = false;
+            st.ghost_unlocked = false;
+            st.center_hover_start = None;
+        }
+    } else {
+        st.ghost_mode_active = false;
+        st.center_hover_start = None;
     }
-    let target_ghost = if ghost_active { 0.20 } else { 1.0 };
+
+    let ghost_active = st.ghost_mode_active;
+    let target_ghost = if ghost_active { 0.22 } else { 1.0 };
     if (st.ghost_opacity - target_ghost).abs() > 0.008 {
         st.ghost_opacity = damp(st.ghost_opacity, target_ghost, 18.0, dt);
         needs_redraw = true;
@@ -1033,15 +1097,6 @@ fn on_frame_tick(st: &mut IslandAppState) {
     }
 
     // Hitbox & Hover / Click-Through (skipped in Game Mode where window is strictly passive!)
-    let pill = st.current_pill_rect(&cfg, is_fs);
-    let mut cp = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut cp);
-    }
-    let lx = (cp.x - st.win_x) as f32;
-    let ly = (cp.y - st.win_y) as f32;
-    let cursor_near = pill.inflate(42.0, 38.0).contains(lx, ly);
-
     if !is_fs {
         let infl = if st.lctrl_held { 14.0 } else { 4.0 };
         let inside = st.autohide_factor > 0.05 && !ghost_active && pill.inflate(infl, infl).contains(lx, ly);
@@ -1144,8 +1199,8 @@ fn on_frame_tick(st: &mut IslandAppState) {
         }
     }
 
-    // Periodic TopMost assertion (suppressed when hidden in fullscreen games)
-    if !want_autohide && st.last_topmost_t.elapsed() >= Duration::from_secs(3) {
+    // Periodic TopMost assertion (every 650ms so normal windows never overlap the island)
+    if !want_autohide && st.last_topmost_t.elapsed() >= Duration::from_millis(650) {
         st.last_topmost_t = now;
         if !(is_fs && cfg.fullscreen_mode == "Только по клику") {
             assert_topmost_no_activate(st.hwnd);
@@ -1218,8 +1273,8 @@ fn render_island(st: &mut IslandAppState) {
             .fill_round_rect(sh, radius + spread * 0.4, Rgba::new(2, 4, 12, alpha));
     }
 
-    // Main glass capsule body
-    let bg_a = cfg.bg_opacity.clamp(120, 255) as u8;
+    // Main glass capsule body (opaque dark base so text & icons stay vivid even at lower bg_opacity)
+    let bg_a = cfg.bg_opacity.clamp(210, 255) as u8;
     st.surface.fill_round_rect_grad(
         pill,
         radius,
@@ -1232,7 +1287,10 @@ fn render_island(st: &mut IslandAppState) {
         ],
     );
 
-    // Optional custom background photo
+    // Clip ALL interior contents (custom background, scrim, cover art, HUD) strictly to the rounded pill!
+    let pill_clip = st.surface.push_rounded_clip(&st.ctx, pill, radius);
+
+    // Optional custom background photo (clipped strictly inside the rounded capsule + readability scrim)
     let show_bg = st.bg_engine.has_image()
         && match cfg.custom_bg_scope.as_str() {
             "Только раскрытый" => st.cur_prog > 0.3,
@@ -1242,42 +1300,16 @@ fn render_island(st: &mut IslandAppState) {
     if show_bg {
         if let Some(img) = st.bg_engine.current_image() {
             if let Some(bmp) = st.surface.create_bitmap_bgra(&img.bgra, img.width, img.height) {
-                let dim = (1.0 - (cfg.custom_bg_dim_percent as f32 / 100.0)).clamp(0.1, 1.0);
-                st.surface.draw_bitmap(&bmp, pill.inflate(-2.0, -2.0), dim * 0.7);
+                let dim = (1.0 - (cfg.custom_bg_dim_percent as f32 / 100.0)).clamp(0.15, 0.95);
+                st.surface.draw_bitmap(&bmp, pill, dim);
+                // Dark readability scrim so white text & equalizer stay crisp over bright photos
+                let scrim_a = (105.0 + (cfg.custom_bg_dim_percent as f32 * 1.1)).clamp(95.0, 210.0) as u8;
+                st.surface.fill_round_rect(pill, radius, Rgba::new(8, 10, 16, scrim_a));
             }
         }
     }
 
-    // Crisp rim border
-    let glow_a = (cfg.border_glow.clamp(0, 140) as u8).max(38);
-    if st.is_neon_game_mode(&cfg, is_fs) {
-        st.surface.stroke_round_rect_grad(
-            pill,
-            radius,
-            (pill.x, pill.y),
-            (pill.right(), pill.y),
-            &[(0.0, acc1), (1.0, acc2)],
-            1.55,
-        );
-    } else if st.watchdog.is_countdown_active {
-        st.surface
-            .stroke_round_rect(pill, radius, Rgba::rgb(255, 85, 85), 1.9, None);
-    } else {
-        st.surface.stroke_round_rect_grad(
-            pill,
-            radius,
-            (pill.x, pill.y),
-            (pill.right(), pill.bottom()),
-            &[
-                (0.0, Rgba::new(255, 255, 255, glow_a)),
-                (0.5, acc1.with_alpha((glow_a / 2).max(20))),
-                (1.0, Rgba::new(255, 255, 255, 28)),
-            ],
-            1.1,
-        );
-    }
-
-    // Mode-specific contents
+    // Mode-specific contents (strictly clipped inside capsule)
     if st.is_neon_game_mode(&cfg, is_fs) {
         let line = st.telemetry.format_neon_telemetry_line();
         st.surface.draw_text(
@@ -1307,6 +1339,37 @@ fn render_island(st: &mut IslandAppState) {
         paint_compact_hud(st, &cfg, pill, s, &cur, acc1, acc2);
     } else {
         paint_expanded_dashboard(st, &cfg, pill, s, &players, &cur, cur_idx, acc1, acc2);
+    }
+
+    st.surface.pop_clip(pill_clip);
+
+    // Crisp rim border drawn cleanly on top of clipped capsule
+    let glow_a = (cfg.border_glow.clamp(0, 140) as u8).max(44);
+    if st.is_neon_game_mode(&cfg, is_fs) {
+        st.surface.stroke_round_rect_grad(
+            pill,
+            radius,
+            (pill.x, pill.y),
+            (pill.right(), pill.y),
+            &[(0.0, acc1), (1.0, acc2)],
+            1.55,
+        );
+    } else if st.watchdog.is_countdown_active {
+        st.surface
+            .stroke_round_rect(pill, radius, Rgba::rgb(255, 85, 85), 1.9, None);
+    } else {
+        st.surface.stroke_round_rect_grad(
+            pill,
+            radius,
+            (pill.x, pill.y),
+            (pill.right(), pill.bottom()),
+            &[
+                (0.0, Rgba::new(255, 255, 255, glow_a)),
+                (0.5, acc1.with_alpha((glow_a / 2).max(24))),
+                (1.0, Rgba::new(255, 255, 255, 36)),
+            ],
+            1.1,
+        );
     }
 
     // LCtrl Resize HUD — NEVER shown during fullscreen Game Mode!
@@ -1408,16 +1471,19 @@ fn paint_compact_hud(
         left_x += 46.0 * s;
     }
 
-    // Cover art thumbnail
+    // Cover art thumbnail (clipped to clean rounded corners inside capsule)
     if cfg.show_compact_cover && cur.has_live_session {
-        let csz = (pill.h - 10.0).clamp(16.0, 24.0 * s);
+        let csz = (pill.h - 10.0).clamp(16.0, 22.0 * s);
         let cr = RectF::new(left_x, pill.y + (pill.h - csz) * 0.5, csz, csz);
         if let Some(ref img) = cur.cover {
             if let Some(bmp) = st.surface.create_bitmap_bgra(&img.bgra, img.width, img.height) {
+                let cov_clip = st.surface.push_rounded_clip(&st.ctx, cr, 5.5);
                 st.surface.draw_bitmap(&bmp, cr, 1.0);
+                st.surface.pop_clip(cov_clip);
+                st.surface.stroke_round_rect(cr, 5.5, Rgba::new(255, 255, 255, 42), 0.8, None);
             }
         } else {
-            st.surface.fill_round_rect(cr, 5.0, Rgba::new(255, 255, 255, 28));
+            st.surface.fill_round_rect(cr, 5.5, Rgba::new(255, 255, 255, 28));
         }
         left_x += csz + 7.0 * s;
     }
@@ -1531,7 +1597,10 @@ fn paint_expanded_dashboard(
     let cov_r = RectF::new(media_card.x + 10.0, media_card.y + 8.0, cov_sz, cov_sz);
     if let Some(ref img) = cur.cover {
         if let Some(bmp) = st.surface.create_bitmap_bgra(&img.bgra, img.width, img.height) {
+            let cov_clip = st.surface.push_rounded_clip(&st.ctx, cov_r, 10.0);
             st.surface.draw_bitmap(&bmp, cov_r, 1.0);
+            st.surface.pop_clip(cov_clip);
+            st.surface.stroke_round_rect(cov_r, 10.0, Rgba::new(255, 255, 255, 46), 0.9, None);
         }
     } else {
         st.surface.fill_round_rect(cov_r, 10.0, Rgba::new(255, 255, 255, 22));
@@ -1838,6 +1907,9 @@ unsafe extern "system" fn island_wnd_proc(
             let wp = lparam.0 as *mut WINDOWPOS;
             if !wp.is_null() {
                 (*wp).flags |= SWP_NOACTIVATE;
+                if st.autohide_factor > 0.05 {
+                    (*wp).hwndInsertAfter = HWND_TOPMOST;
+                }
             }
             return LRESULT(0);
         }
