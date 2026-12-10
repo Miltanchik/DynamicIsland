@@ -25,3 +25,4 @@ dist/
 
 # Ignore intermediate binaries in root; keep ready-to-share installer & app in release/
 /*.exe
+rust/target/

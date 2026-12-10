@@ -124,6 +124,30 @@ def update_source_versions(repo_root: Path, ver3: str) -> bool:
             inst_cs.write_text(new_itxt, encoding="utf-8")
             changed = True
 
+    rust_cargo = repo_root / "rust" / "Cargo.toml"
+    if rust_cargo.is_file():
+        rtxt = rust_cargo.read_text(encoding="utf-8")
+        new_rtxt = re.sub(r'(?m)^(version\s*=\s*")[^"]+(")', rf'\g<1>{ver3}\2', rtxt, count=1)
+        if new_rtxt != rtxt:
+            rust_cargo.write_text(new_rtxt, encoding="utf-8")
+            changed = True
+
+    rust_cfg = repo_root / "rust" / "src" / "config.rs"
+    if rust_cfg.is_file():
+        ctxt = rust_cfg.read_text(encoding="utf-8")
+        new_ctxt = re.sub(r'(pub\s+const\s+CURRENT_VERSION_STR:\s*&str\s*=\s*")[^"]+(")', rf'\g<1>{ver3}\2', ctxt, count=1)
+        if new_ctxt != ctxt:
+            rust_cfg.write_text(new_ctxt, encoding="utf-8")
+            changed = True
+
+    rust_build = repo_root / "rust" / "build.rs"
+    if rust_build.is_file():
+        btxt = rust_build.read_text(encoding="utf-8")
+        new_btxt = re.sub(r'(res\.set\("(?:FileVersion|ProductVersion)",\s*")[^"]+("\))', rf'\g<1>{ver4}\2', btxt)
+        if new_btxt != btxt:
+            rust_build.write_text(new_btxt, encoding="utf-8")
+            changed = True
+
     return changed
 
 
@@ -133,6 +157,16 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest().lower()
+
+
+def find_cargo() -> Optional[str]:
+    direct = shutil.which("cargo")
+    if direct:
+        return direct
+    cand = os.path.expandvars(r"%USERPROFILE%\.cargo\bin\cargo.exe")
+    if os.path.isfile(cand):
+        return cand
+    return None
 
 
 def compile_release_binaries(repo_root: Path) -> Tuple[Path, Path]:
@@ -145,23 +179,46 @@ def compile_release_binaries(repo_root: Path) -> Tuple[Path, Path]:
     out_setup = rel_dir / "DynamicIslandWin_Setup.exe"
     out_legacy_setup = rel_dir / "DinamicIsland-Setup.exe"
 
-    app_cmd = [
-        csc,
-        "/nologo",
-        "/optimize+",
-        "/platform:x64",
-        "/target:winexe",
-        f"/win32icon:{ico_path}",
-        f"/out:{out_app}",
-        *[f"/r:{r}" for r in winrt_refs],
-        f"/r:{os.path.join(fw_dir, 'System.Web.Extensions.dll')}",
-        f"/r:{os.path.join(fw_dir, 'System.Windows.Forms.dll')}",
-        f"/r:{os.path.join(fw_dir, 'System.Drawing.dll')}",
-        str(repo_root / "NativeDynamicIsland.cs"),
-    ]
-    res1 = subprocess.run(app_cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if res1.returncode != 0:
-        raise RuntimeError(f"DynamicIslandWin.exe build failed:\n{res1.stdout}\n{res1.stderr}")
+    rust_dir = repo_root / "rust"
+    cargo = find_cargo()
+    if (rust_dir / "Cargo.toml").is_file() and cargo:
+        env = os.environ.copy()
+        cargo_bin = os.path.dirname(cargo)
+        env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
+        res_rust = subprocess.run(
+            [cargo, "build", "--release"],
+            cwd=str(rust_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res_rust.returncode != 0:
+            raise RuntimeError(f"Rust DynamicIslandWin.exe build failed:\n{res_rust.stdout}\n{res_rust.stderr}")
+        rust_bin = rust_dir / "target" / "release" / "DynamicIslandWin.exe"
+        if not rust_bin.is_file():
+            raise RuntimeError(f"Expected Rust binary not found at {rust_bin}")
+        shutil.copy2(rust_bin, out_app)
+    else:
+        app_cmd = [
+            csc,
+            "/nologo",
+            "/optimize+",
+            "/platform:x64",
+            "/target:winexe",
+            f"/win32icon:{ico_path}",
+            f"/out:{out_app}",
+            *[f"/r:{r}" for r in winrt_refs],
+            f"/r:{os.path.join(fw_dir, 'System.Web.Extensions.dll')}",
+            f"/r:{os.path.join(fw_dir, 'System.Windows.Forms.dll')}",
+            f"/r:{os.path.join(fw_dir, 'System.Drawing.dll')}",
+            str(repo_root / "NativeDynamicIsland.cs"),
+        ]
+        res1 = subprocess.run(app_cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if res1.returncode != 0:
+            raise RuntimeError(f"DynamicIslandWin.exe build failed:\n{res1.stdout}\n{res1.stderr}")
 
     setup_cmd = [
         csc,
@@ -269,7 +326,7 @@ def git_commit_and_push(repo_root: Path, version_str: str, create_tag: bool) -> 
 
     st = run_g(["status", "--porcelain"])
     if st.stdout.strip():
-        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "release/"], check=False)
+        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "rust/", "release/", ".gitignore", "tools/publish_release.py"], check=False)
         run_g(["add", "-u"], check=False)
         staged = run_g(["diff", "--cached", "--name-only"])
         if staged.stdout.strip():

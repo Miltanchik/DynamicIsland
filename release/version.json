@@ -1,8 +1,8 @@
 {
-  "version": "3.6.10",
+  "version": "4.0.0",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "500aceb0140e7a78f9f33609bf63b04ad53c66996b1e94ecf3590264d2e1e684",
+  "sha256": "895df81486d499d466a12025d8cba69a0ba4b541592ffa74370cea328226fa72",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-08T19:49:08+03:00",
-  "changelog": "Dynamic Island v3.6.10:\nИсправлена задержка появления обновлений (кэш Fastly CDN):\n- Перед проверкой обновлений приложение получает актуальный SHA коммита ветки main через GitHub Git Ref API и загружает version.json и DynamicIslandWin_Setup.exe по commit-pinned URL (с фоллбэком на main при лимите API).\n- Новые релизы теперь определяются мгновенно после публикации на GitHub (без 5-минутной задержки кэша raw.githubusercontent.com и без ошибок несовпадения SHA-256)."
+  "published_at": "2026-12-11T00:33:45+03:00",
+  "changelog": "Dynamic Island v4.0.0:\nПрямой перенос (порт 1-в-1) Dynamic Island на нативный Rust (v4.0.0):\n- Нативный GPU-ускоренный рендеринг Direct2D + DirectWrite (Grayscale AA без «лесенок» на прозрачных окнах, PerMonitorV2 DPI) + WIC + UpdateLayeredWindowIndirect.\n- Прямой маппинг системных API через windows-rs: WASAPI (звук, пики эквалайзера, громкость по приложениям), WinRT SMTC (сессии, обложки, транспорт, строгий матчинг без ложного запуска Opera), COM UI Automation (двусторонняя синхронизация лайков), NVML/PDH телеметрия, WinHTTP апдейтер с обходом кэша Fastly CDN.\n- Исправлен баг игрового режима: окно игрового режима теперь строго пассивно (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW) и полностью игнорирует нажатие/удержание Ctrl в полноэкранных играх.\n- Максимальная оптимизация (opt-level = 3, fat LTO, strip = true, адаптивный VSync/on-demand рендер): размер бинарника 1.04 MB, ~0% CPU в простое, 100% совместимость с текущим config.json и системой автообновления."
 }
