@@ -88,6 +88,8 @@ def compute_next_version(cur_ver: str, target: str) -> str:
     if low in ("sync", "current", "auto-if-changed"):
         return f"{a}.{b}.{c}"
     if low == "patch":
+        if c >= 9:
+            return f"{a}.{b + 1}.0"
         return f"{a}.{b}.{c + 1}"
     if low == "minor":
         return f"{a}.{b + 1}.0"
