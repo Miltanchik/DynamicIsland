@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.7.0.0")]
-[assembly: AssemblyFileVersion("3.7.0.0")]
+[assembly: AssemblyVersion("3.7.1.0")]
+[assembly: AssemblyFileVersion("3.7.1.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -8607,6 +8607,12 @@ namespace DynamicIslandWin
         public const int VK_LCONTROL = 0xA2;
         public const int VK_RCONTROL = 0xA3;
         public const int WM_APP_VSYNC_FRAME = 0x8021;
+        public const uint QS_INPUT = 0x0407; // QS_MOUSE | QS_KEY | QS_RAWINPUT
+        [DllImport("user32.dll")] public static extern uint GetQueueStatus(uint flags);
+        public static bool HasPendingUserInput()
+        {
+            return (GetQueueStatus(QS_INPUT) & 0xFFFFu) != 0;
+        }
         public const byte VK_MENU = 0x12;
         public const uint KEYEVENTF_KEYUP = 0x0002;
         public const int SW_SHOWMAXIMIZED = 3;
@@ -9033,11 +9039,14 @@ namespace DynamicIslandWin
     internal sealed class DwmVsyncPacer : IDisposable
     {
         private readonly ManualResetEventSlim _activeEvt = new ManualResetEventSlim(false);
+        private readonly Stopwatch _paceWatch = Stopwatch.StartNew();
         private volatile IntPtr _targetHwnd = IntPtr.Zero;
         private volatile bool _running = false;
         private volatile bool _disposed = false;
         private int _pendingMsg = 0;
         private int _targetHz = 60;
+        private int _minIntervalMs = 8; // default ~120 FPS cap for silky layered-window transitions without starving input
+        private long _lastPostMs = 0;
         private Thread _thread;
 
         public int TargetHz { get { return Volatile.Read(ref _targetHz); } }
@@ -9051,7 +9060,7 @@ namespace DynamicIslandWin
                 _thread = new Thread(PacerLoop)
                 {
                     IsBackground = true,
-                    Priority = ThreadPriority.AboveNormal,
+                    Priority = ThreadPriority.Normal,
                     Name = "DynamicIslandDwmVsync"
                 };
                 _thread.Start();
@@ -9061,6 +9070,11 @@ namespace DynamicIslandWin
         public void UpdateRefreshHz(int refreshHz)
         {
             Volatile.Write(ref _targetHz, Math.Max(60, Math.Min(360, refreshHz)));
+        }
+
+        public void SetMinIntervalMs(int ms)
+        {
+            Volatile.Write(ref _minIntervalMs, Math.Max(6, Math.Min(100, ms)));
         }
 
         public void SetActive(bool active)
@@ -9099,12 +9113,20 @@ namespace DynamicIslandWin
                 if (hr != 0)
                 {
                     int hz = Math.Max(60, Volatile.Read(ref _targetHz));
-                    Thread.Sleep(Math.Max(3, (int)Math.Floor(1000.0 / hz)));
+                    Thread.Sleep(Math.Max(6, (int)Math.Floor(1000.0 / hz)));
                 }
 
                 if (!_running || _disposed) continue;
+
+                // Respect minimum frame interval (e.g. ~8ms for high-FPS transitions, ~22ms for continuous EQ)
+                long nowMs = _paceWatch.ElapsedMilliseconds;
+                int minMs = Volatile.Read(ref _minIntervalMs);
+                if (nowMs - _lastPostMs < minMs)
+                    continue;
+
                 if (Interlocked.CompareExchange(ref _pendingMsg, 1, 0) == 0)
                 {
+                    _lastPostMs = nowMs;
                     if (!NativeWin32.PostMessage(h, NativeWin32.WM_APP_VSYNC_FRAME, IntPtr.Zero, IntPtr.Zero))
                         Interlocked.Exchange(ref _pendingMsg, 0);
                 }
@@ -10308,7 +10330,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.7.0";
+        public const string CurrentVersionStr = "3.7.1";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -10872,6 +10894,7 @@ namespace DynamicIslandWin
                 needVsync = true;
                 Invalidate();
             }
+            _vsync.SetMinIntervalMs(_openFadeOpacity < 1.0 ? 8 : 22);
             _vsync.SetActive(needVsync);
         }
 
@@ -10998,8 +11021,12 @@ namespace DynamicIslandWin
         {
             if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
             {
-                _vsync.AcknowledgeFrame();
-                StepUpdateAnimFrame();
+                try
+                {
+                    if (!NativeWin32.HasPendingUserInput())
+                        StepUpdateAnimFrame();
+                }
+                finally { _vsync.AcknowledgeFrame(); }
                 return;
             }
             base.WndProc(ref m);
@@ -11807,6 +11834,9 @@ namespace DynamicIslandWin
                 needVsync = true;
             }
 
+            bool fastStageAnim = (_settingsFadeOpacity < 1.0) || _stageAnimating ||
+                                 (Math.Abs(_stageCurW - _stageTargetW) > 0.35f || Math.Abs(_stageCurH - _stageTargetH) > 0.35f);
+            _stageVsync.SetMinIntervalMs(fastStageAnim ? 9 : 24);
             _stageVsync.SetActive(needVsync);
             if (dirty)
                 Invalidate(new Rectangle(0, 0, Width, Math.Min(Height, (int)Math.Ceiling(324f * _renderScale))));
@@ -11963,8 +11993,12 @@ namespace DynamicIslandWin
         {
             if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
             {
-                _stageVsync.AcknowledgeFrame();
-                OnStageTick(this, EventArgs.Empty);
+                try
+                {
+                    if (!NativeWin32.HasPendingUserInput())
+                        OnStageTick(this, EventArgs.Empty);
+                }
+                finally { _stageVsync.AcknowledgeFrame(); }
                 return;
             }
             base.WndProc(ref m);
@@ -14096,8 +14130,12 @@ namespace DynamicIslandWin
         {
             if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
             {
-                _menuVsync.AcknowledgeFrame();
-                OnAnimTick(this, EventArgs.Empty);
+                try
+                {
+                    if (!NativeWin32.HasPendingUserInput())
+                        OnAnimTick(this, EventArgs.Empty);
+                }
+                finally { _menuVsync.AcknowledgeFrame(); }
                 return;
             }
             if (_isSub && m.Msg == NativeWin32.WM_MOUSEACTIVATE)
@@ -15356,8 +15394,12 @@ namespace DynamicIslandWin
         {
             if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
             {
-                _vsyncPacer.AcknowledgeFrame();
-                if (!_disposing) OnFrameTick(this, EventArgs.Empty);
+                try
+                {
+                    if (!_disposing && !NativeWin32.HasPendingUserInput())
+                        OnFrameTick(this, EventArgs.Empty);
+                }
+                finally { _vsyncPacer.AcknowledgeFrame(); }
                 return;
             }
             if (NativeWin32.WM_DI_SHUTDOWN != 0 && (uint)m.Msg == NativeWin32.WM_DI_SHUTDOWN)
@@ -15616,9 +15658,14 @@ namespace DynamicIslandWin
             }
             if (_frameTimer != null)
             {
-                SetHighResTimerActive(true);
-                _vsyncPacer.SetActive(!_isFullscreenAppActive || _lctrlHeld || _isResizingWithLCtrl || _isAnimating);
-                if (_frameTimer.Interval != _monitorFrameMs) _frameTimer.Interval = _monitorFrameMs;
+                bool modalOpen = Volatile.Read(ref _ownDialogOrMenuDepth) > 0;
+                bool wantBurst = !modalOpen && (_isAnimating || _isResizingWithLCtrl || _expandedPageFade < 0.995f);
+                if (wantBurst)
+                {
+                    _vsyncPacer.SetMinIntervalMs(8);
+                    _vsyncPacer.SetActive(true);
+                }
+                if (_frameTimer.Interval > 24) _frameTimer.Interval = 24;
                 if (!_frameTimer.Enabled) _frameTimer.Start();
             }
         }
@@ -16218,16 +16265,40 @@ namespace DynamicIslandWin
 
             RectangleF hoverProx = RectangleF.Inflate(pill, 42f, 38f);
             bool cursorInHoverZone = hoverProx.Contains(localPt.X, localPt.Y);
-            bool activeVisuals = _isAnimating || _isHovered || _lctrlHeld || _isResizingWithLCtrl ||
-                                 _mode != IslandMode.Idle || (customBgVisible && _bgEngine.IsAnimated) ||
-                                 (_currentMedia.IsPlaying && eqVisible) ||
-                                 _expandedPageFade < 0.995f || _dockTooltipAlpha > 0.01f || _dockSettleAnimating ||
-                                 _watchdog.IsActiveDownloadDetected || _watchdog.IsCountdownActive || _updater.IsDownloading;
+            bool modalOpen = Volatile.Read(ref _ownDialogOrMenuDepth) > 0;
 
-            bool useNativeVsync = activeVisuals && !gameThrottle && !_hiddenByFullscreen && !_hiddenByVideo;
-            _vsyncPacer.SetActive(useNativeVsync);
-            SetHighResTimerActive(useNativeVsync);
-            int desiredInterval = useNativeVsync ? 80 : (gameThrottle ? 180 : (cursorInHoverZone ? 24 : 260));
+            // High-FPS transitions (~100-120 Hz): ONLY while springs, fades, page-turns, or drags are actively moving!
+            bool ghostOrHideMoving = Math.Abs(_ghostOpacityFactor - targetGhostOpacity) > 0.008f ||
+                                     Math.Abs(_fullscreenAutoHideFactor - targetFsAlpha) > 0.008f;
+            bool tipMoving = Math.Abs(_dockTooltipAlpha - targetTipAlpha) > 0.015f;
+            bool activeDrag = _draggingVolume || _draggingMusicVolume || _draggingSeek || _isDraggingDockApp || _isResizingWithLCtrl;
+            bool fastTransition = _isAnimating || _expandedPageFade < 0.995f || tipMoving || _dockSettleAnimating ||
+                                  ghostOrHideMoving || activeDrag;
+
+            // Continuous ambient visuals (wave/bar equalizer, animated GIF, watchdog wave): smooth ~45 FPS (22ms)
+            // so GDI+ + UpdateLayeredWindow NEVER saturate the UI thread or delay Play/Pause & window clicks!
+            bool continuousVisual = (_currentMedia.IsPlaying && eqVisible) ||
+                                    (customBgVisible && _bgEngine.IsAnimated) ||
+                                    _watchdog.IsActiveDownloadDetected || _watchdog.IsCountdownActive || _updater.IsDownloading;
+
+            bool useVsync = !modalOpen && !gameThrottle && !_hiddenByFullscreen && !_hiddenByVideo &&
+                            (fastTransition || continuousVisual);
+
+            if (useVsync)
+            {
+                // ~110-120 FPS (8ms) during fast transitions; ~45 FPS (22ms) during continuous EQ/GIF
+                _vsyncPacer.SetMinIntervalMs(fastTransition ? 8 : 22);
+                _vsyncPacer.SetActive(true);
+            }
+            else
+            {
+                _vsyncPacer.SetActive(false);
+            }
+
+            SetHighResTimerActive(fastTransition && !gameThrottle);
+            int desiredInterval = useVsync ? 80
+                                : (gameThrottle ? 180
+                                : ((_isHovered || _mode == IslandMode.Expanded || cursorInHoverZone || _lctrlHeld) ? 24 : 260));
             if (_frameTimer.Interval != desiredInterval)
                 _frameTimer.Interval = desiredInterval;
         }
@@ -17241,6 +17312,7 @@ namespace DynamicIslandWin
         private void ShowTrackedContextMenu(IslandContextMenuForm menu, Point screenPt)
         {
             if (menu == null) return;
+            _vsyncPacer.SetActive(false);
             Interlocked.Increment(ref _ownDialogOrMenuDepth);
             _collapseTimer.Stop();
             menu.FormClosed += (s, e) =>
@@ -18244,6 +18316,7 @@ namespace DynamicIslandWin
             };
             if (manual)
             {
+                _vsyncPacer.SetActive(false);
                 Interlocked.Increment(ref _ownDialogOrMenuDepth);
                 try { dlg.ShowDialog(owner ?? this); }
                 finally
@@ -18261,6 +18334,7 @@ namespace DynamicIslandWin
 
         public void OpenSettingsDialog()
         {
+            _vsyncPacer.SetActive(false);
             Interlocked.Increment(ref _ownDialogOrMenuDepth);
             try
             {
