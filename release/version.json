@@ -1,8 +1,8 @@
 {
-  "version": "4.0.1",
+  "version": "3.6.10",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "ab523090e1a3f45db9cf1af0edc5aef66f52ad8ba21ada7fc8f56cd4496c8b8d",
+  "sha256": "500aceb0140e7a78f9f33609bf63b04ad53c66996b1e94ecf3590264d2e1e684",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-11T00:49:14+03:00",
-  "changelog": "Dynamic Island v4.0.1:\nИсправлена отрисовка, Z-order и интерактивность окна острова (v4.0.1):\n- Восстановлен стабильный Z-order (HWND_TOPMOST в WM_WINDOWPOSCHANGING, при запуске, при выходе из игр/скрытия и каждые 650 мс) — обычные окна больше не перекрывают остров.\n- Исправлена логика режима «Призрака» (Ghost Mode): 20% прозрачность и click-through теперь включаются только при приближении курсора к зоне ±35px (с раскрытием при удержании в центре 500 мс), а вне зоны остров всегда 100% непрозрачный и контрастный.\n- Добавлен Direct2D-клиппинг (ID2D1RoundedRectangleGeometry + PushLayer) для всей капсулы (включая кастомный фон с тёмной подложкой-scrim) и скруглённых обложек треков."
+  "published_at": "2026-12-08T19:49:08+03:00",
+  "changelog": "Dynamic Island v3.6.10:\nИсправлена задержка появления обновлений (кэш Fastly CDN):\n- Перед проверкой обновлений приложение получает актуальный SHA коммита ветки main через GitHub Git Ref API и загружает version.json и DynamicIslandWin_Setup.exe по commit-pinned URL (с фоллбэком на main при лимите API).\n- Новые релизы теперь определяются мгновенно после публикации на GitHub (без 5-минутной задержки кэша raw.githubusercontent.com и без ошибок несовпадения SHA-256)."
 }
