@@ -1,8 +1,8 @@
 {
-  "version": "3.6.10",
+  "version": "3.6.11",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "500aceb0140e7a78f9f33609bf63b04ad53c66996b1e94ecf3590264d2e1e684",
+  "sha256": "ec961d2b2723a7848544c7f46158b47afe2b007d90cef594191f5ec3b8eaeb6f",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-08T19:49:08+03:00",
-  "changelog": "Dynamic Island v3.6.10:\nИсправлена задержка появления обновлений (кэш Fastly CDN):\n- Перед проверкой обновлений приложение получает актуальный SHA коммита ветки main через GitHub Git Ref API и загружает version.json и DynamicIslandWin_Setup.exe по commit-pinned URL (с фоллбэком на main при лимите API).\n- Новые релизы теперь определяются мгновенно после публикации на GitHub (без 5-минутной задержки кэша raw.githubusercontent.com и без ошибок несовпадения SHA-256)."
+  "published_at": "2026-12-11T01:09:54+03:00",
+  "changelog": "Dynamic Island v3.6.11:\nВысокий FPS под нативную герцовку монитора (120/144/165/240 Hz), максимальная плавность окон и RCtrl в игровом режиме (v3.6.11):\n- Добавлен энергоэффективный DWM VSync-пейсер (dwmapi!DwmFlush + WM_APP_VSYNC_FRAME): снимает ограничение WM_TIMER (~64 Hz) и выводит анимации острова, эквалайзер, контекстные меню, окно настроек и окно обновления на нативную герцовку монитора (например, 144 Hz) с мгновенным засыпанием (0% CPU) в простое и скрытии.\n- Эквалайзер, кроссфейд цветов и пружинные переходы переведены на субмиллисекундный Stopwatch dt (одинаковый темп и ультра-плавность на 60/120/144/165/240 Hz).\n- Убрано 1-кадровое мигание при открытии окна настроек и окна обновления (Opacity=0 до первого показа + QuinticEaseOut на нативном VSync).\n- В игровом режиме настройка окна метрик переведена строго на правый Ctrl (VK_RCONTROL = 0xA3): левый Ctrl (LCtrl) в играх полностью игнорируется, а без удержания RCtrl окно метрик остаётся строго пассивным (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)."
 }

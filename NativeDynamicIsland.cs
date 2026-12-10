@@ -34,8 +34,8 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island Studio")]
 [assembly: AssemblyCompany("DynamicIslandWin")]
 [assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.6.10.0")]
-[assembly: AssemblyFileVersion("3.6.10.0")]
+[assembly: AssemblyVersion("3.6.11.0")]
+[assembly: AssemblyFileVersion("3.6.11.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -8605,6 +8605,8 @@ namespace DynamicIslandWin
         public const byte VK_MEDIA_PREV_TRACK = 0xB1;
         public const byte VK_MEDIA_PLAY_PAUSE = 0xB3;
         public const int VK_LCONTROL = 0xA2;
+        public const int VK_RCONTROL = 0xA3;
+        public const int WM_APP_VSYNC_FRAME = 0x8021;
         public const byte VK_MENU = 0x12;
         public const uint KEYEVENTF_KEYUP = 0x0002;
         public const int SW_SHOWMAXIMIZED = 3;
@@ -8932,9 +8934,16 @@ namespace DynamicIslandWin
             keybd_event(vk, scanCode, keyUp ? KEYEVENTF_KEYUP : 0u, UIntPtr.Zero);
         }
 
+        [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+
         public static bool IsLCtrlPressed()
         {
             return (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+        }
+
+        public static bool IsRCtrlPressed()
+        {
+            return (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
         }
 
         public static bool ForceForegroundWindow(IntPtr hWnd)
@@ -9014,7 +9023,105 @@ namespace DynamicIslandWin
                 if (hrgn != IntPtr.Zero) { try { DeleteObject(hrgn); } catch { } }
             }
         }
-    }    // =========================================================================
+    }
+
+    /// <summary>
+    /// On-demand DWM VSync frame pacer: drives native monitor refresh rate (120/144/165/240 Hz)
+    /// via dwmapi!DwmFlush() ONLY while active, and blocks on ManualResetEventSlim (0% CPU) when idle.
+    /// Coalesces WM_APP_VSYNC_FRAME messages so the UI thread queue never backs up.
+    /// </summary>
+    internal sealed class DwmVsyncPacer : IDisposable
+    {
+        private readonly ManualResetEventSlim _activeEvt = new ManualResetEventSlim(false);
+        private volatile IntPtr _targetHwnd = IntPtr.Zero;
+        private volatile bool _running = false;
+        private volatile bool _disposed = false;
+        private int _pendingMsg = 0;
+        private int _targetHz = 60;
+        private Thread _thread;
+
+        public int TargetHz { get { return Volatile.Read(ref _targetHz); } }
+
+        public void Attach(IntPtr hwnd, int refreshHz)
+        {
+            _targetHwnd = hwnd;
+            Volatile.Write(ref _targetHz, Math.Max(60, Math.Min(360, refreshHz)));
+            if (_thread == null && !_disposed)
+            {
+                _thread = new Thread(PacerLoop)
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = "DynamicIslandDwmVsync"
+                };
+                _thread.Start();
+            }
+        }
+
+        public void UpdateRefreshHz(int refreshHz)
+        {
+            Volatile.Write(ref _targetHz, Math.Max(60, Math.Min(360, refreshHz)));
+        }
+
+        public void SetActive(bool active)
+        {
+            if (_disposed) return;
+            if (active == _running) return;
+            _running = active;
+            if (active) _activeEvt.Set();
+            else _activeEvt.Reset();
+        }
+
+        public void AcknowledgeFrame()
+        {
+            Interlocked.Exchange(ref _pendingMsg, 0);
+        }
+
+        private void PacerLoop()
+        {
+            while (!_disposed)
+            {
+                if (!_running)
+                {
+                    try { _activeEvt.Wait(); } catch { break; }
+                    if (_disposed) break;
+                }
+
+                IntPtr h = _targetHwnd;
+                if (h == IntPtr.Zero || !NativeWin32.IsWindow(h))
+                {
+                    Thread.Sleep(25);
+                    continue;
+                }
+
+                int hr = -1;
+                try { hr = NativeWin32.DwmFlush(); } catch { hr = -1; }
+                if (hr != 0)
+                {
+                    int hz = Math.Max(60, Volatile.Read(ref _targetHz));
+                    Thread.Sleep(Math.Max(3, (int)Math.Floor(1000.0 / hz)));
+                }
+
+                if (!_running || _disposed) continue;
+                if (Interlocked.CompareExchange(ref _pendingMsg, 1, 0) == 0)
+                {
+                    if (!NativeWin32.PostMessage(h, NativeWin32.WM_APP_VSYNC_FRAME, IntPtr.Zero, IntPtr.Zero))
+                        Interlocked.Exchange(ref _pendingMsg, 0);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _running = false;
+            try { _activeEvt.Set(); } catch { }
+            try { _activeEvt.Dispose(); } catch { }
+        }
+    }
+
+    // =========================================================================
     // 5. APPLE macOS SEQUOIA / iOS 18 CUSTOM-DRAWN SETTINGS STUDIO
     // =========================================================================
     // =========================================================================
@@ -10201,7 +10308,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.6.10";
+        public const string CurrentVersionStr = "3.6.11";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -10677,6 +10784,7 @@ namespace DynamicIslandWin
         private readonly IslandConfigData _cfg;
         private readonly bool _noActivate;
         private readonly System.Windows.Forms.Timer _animTimer;
+        private readonly DwmVsyncPacer _vsync = new DwmVsyncPacer();
         private readonly Action _stateHandler;
 
         private sealed class Hit { public RectangleF Rect; public Action Click; }
@@ -10717,6 +10825,7 @@ namespace DynamicIslandWin
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             BackColor = ColChassis;
+            try { Opacity = 0.0; } catch { }
             KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Escape)
@@ -10739,22 +10848,31 @@ namespace DynamicIslandWin
             };
             _um.OnStateChanged += _stateHandler;
 
-            _animTimer = new System.Windows.Forms.Timer { Interval = 16 };
-            _animTimer.Tick += delegate
-            {
-                if (_openFadeOpacity < 1.0)
-                {
-                    double t = Math.Min(1.0, _openFadeWatch.Elapsed.TotalMilliseconds / 135.0);
-                    double inv = 1.0 - t;
-                    _openFadeOpacity = 1.0 - inv * inv * inv;
-                    try { Opacity = _openFadeOpacity; } catch { }
-                    if (t >= 1.0) { _openFadeOpacity = 1.0; try { Opacity = 1.0; } catch { } }
-                }
-                UpdateCheckState s = _um.State;
-                if (s == UpdateCheckState.Checking || s == UpdateCheckState.Downloading || s == UpdateCheckState.Installing)
-                    Invalidate();
-            };
+            _animTimer = new System.Windows.Forms.Timer { Interval = 250 };
+            _animTimer.Tick += delegate { StepUpdateAnimFrame(); };
             _animTimer.Start();
+        }
+
+        private void StepUpdateAnimFrame()
+        {
+            if (IsDisposed) return;
+            bool needVsync = false;
+            if (_openFadeOpacity < 1.0)
+            {
+                double t = Math.Min(1.0, _openFadeWatch.Elapsed.TotalMilliseconds / 145.0);
+                double inv = 1.0 - t;
+                _openFadeOpacity = 1.0 - inv * inv * inv * inv * inv; // silky QuinticEaseOut
+                try { Opacity = _openFadeOpacity; } catch { }
+                if (t >= 1.0) { _openFadeOpacity = 1.0; try { Opacity = 1.0; } catch { } }
+                else needVsync = true;
+            }
+            UpdateCheckState s = _um.State;
+            if (s == UpdateCheckState.Checking || s == UpdateCheckState.Downloading || s == UpdateCheckState.Installing)
+            {
+                needVsync = true;
+                Invalidate();
+            }
+            _vsync.SetActive(needVsync);
         }
 
         protected override bool ShowWithoutActivation { get { return _noActivate; } }
@@ -10771,6 +10889,7 @@ namespace DynamicIslandWin
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            try { _vsync.Dispose(); } catch { }
             try { _um.OnStateChanged -= _stateHandler; } catch { }
             try { _animTimer.Stop(); _animTimer.Dispose(); } catch { }
             try { _fTitle.Dispose(); _fHuge.Dispose(); _fMono.Dispose(); _fTiny.Dispose(); _fBody.Dispose(); _fBtn.Dispose(); _fHead.Dispose(); } catch { }
@@ -10869,15 +10988,25 @@ namespace DynamicIslandWin
             _openFadeOpacity = 0.0;
             try { Opacity = 0.0; } catch { }
             _openFadeWatch.Restart();
+            int hz = NativeWin32.GetMonitorRefreshRateHz(Screen.FromControl(this).DeviceName);
+            _vsync.Attach(Handle, hz);
+            _vsync.SetActive(true);
             Invalidate();
         }
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
+            {
+                _vsync.AcknowledgeFrame();
+                StepUpdateAnimFrame();
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg == NativeWin32.WM_DPICHANGED)
             {
                 ApplyUpdateDialogScale();
+                _vsync.UpdateRefreshHz(NativeWin32.GetMonitorRefreshRateHz(Screen.FromControl(this).DeviceName));
                 Invalidate();
             }
         }
@@ -11321,6 +11450,7 @@ namespace DynamicIslandWin
 
         // Live 60Hz Stage Physics & Oscilloscope State
         private readonly System.Windows.Forms.Timer _stageTimer;
+        private readonly DwmVsyncPacer _stageVsync = new DwmVsyncPacer();
         private readonly Stopwatch _stageAnimWatch = new Stopwatch();
         private readonly CustomBackgroundEngine _stageBgPreview = new CustomBackgroundEngine();
         private bool _stageAnimating = false;
@@ -11410,6 +11540,7 @@ namespace DynamicIslandWin
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             BackColor = ColChassis;
             ForeColor = ColTextMain;
+            try { Opacity = 0.0; } catch { }
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             SyncSettingsWindowScale(false);
 
@@ -11453,7 +11584,7 @@ namespace DynamicIslandWin
             _stageCurH = _stageTargetH;
             _stageCurExp = _stageTargetExp;
 
-            _stageTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _stageTimer = new System.Windows.Forms.Timer { Interval = 220 };
             _stageTimer.Tick += OnStageTick;
             _stageTimer.Start();
         }
@@ -11588,6 +11719,7 @@ namespace DynamicIslandWin
             _stageAnimDurMs = Math.Max(110, _cfg.anim_duration_ms);
             _stageAnimWatch.Restart();
             _stageAnimating = true;
+            _stageVsync.SetActive(true);
         }
 
         private void TriggerTestPulse()
@@ -11602,29 +11734,33 @@ namespace DynamicIslandWin
             _stageAnimDurMs = Math.Max(120, _cfg.anim_duration_ms);
             _stageAnimWatch.Restart();
             _stageAnimating = true;
+            _stageVsync.SetActive(true);
             Invalidate();
         }
 
         private void OnStageTick(object sender, EventArgs e)
         {
+            if (IsDisposed) return;
             bool dirty = false;
+            bool needVsync = false;
             if (_settingsFadeOpacity < 1.0)
             {
-                double ft = Math.Min(1.0, _settingsFadeWatch.Elapsed.TotalMilliseconds / 135.0);
+                double ft = Math.Min(1.0, _settingsFadeWatch.Elapsed.TotalMilliseconds / 145.0);
                 double finv = 1.0 - ft;
-                _settingsFadeOpacity = 1.0 - finv * finv * finv;
+                _settingsFadeOpacity = 1.0 - finv * finv * finv * finv * finv; // silky QuinticEaseOut
                 try { Opacity = _settingsFadeOpacity; } catch { }
                 if (ft >= 1.0) { _settingsFadeOpacity = 1.0; try { Opacity = 1.0; } catch { } }
+                else needVsync = true;
             }
             long nowT = _stageDtWatch.ElapsedTicks;
-            float dt = _stageLastTicks > 0 ? Math.Max(0.001f, Math.Min(0.05f, (float)(nowT - _stageLastTicks) / Stopwatch.Frequency)) : 0.016f;
+            float dt = _stageLastTicks > 0 ? Math.Max(0.001f, Math.Min(0.05f, (float)(nowT - _stageLastTicks) / Stopwatch.Frequency)) : 0.008f;
             _stageLastTicks = nowT;
             _stageWavePhase += 9.6f * dt;
             if (Updater != null && Updater.State != _lastShownUpdState) { _lastShownUpdState = Updater.State; dirty = true; }
 
             if (_stageAnimating)
             {
-                float rawT = Math.Max(0f, Math.Min(1f, _stageAnimWatch.ElapsedMilliseconds / (float)_stageAnimDurMs));
+                float rawT = Math.Max(0f, Math.Min(1f, (float)(_stageAnimWatch.Elapsed.TotalMilliseconds / _stageAnimDurMs)));
                 float s = EvaluateStageSpring(rawT, _stageExpanding);
                 _stageCurW = _stageStartW + (_stageTargetW - _stageStartW) * s;
                 _stageCurH = _stageStartH + (_stageTargetH - _stageStartH) * s;
@@ -11636,17 +11772,20 @@ namespace DynamicIslandWin
                     _stageCurExp = _stageTargetExp;
                     _stageAnimating = false;
                 }
+                else needVsync = true;
                 dirty = true;
             }
             else
             {
-                // Smooth immediate tracking when user drags geometry sliders
-                if (Math.Abs(_stageCurW - _stageTargetW) > 0.4f || Math.Abs(_stageCurH - _stageTargetH) > 0.4f)
+                // Smooth frame-rate-independent tracking when user drags geometry sliders
+                if (Math.Abs(_stageCurW - _stageTargetW) > 0.35f || Math.Abs(_stageCurH - _stageTargetH) > 0.35f)
                 {
-                    _stageCurW += (_stageTargetW - _stageCurW) * 0.38f;
-                    _stageCurH += (_stageTargetH - _stageCurH) * 0.38f;
-                    _stageCurExp += (_stageTargetExp - _stageCurExp) * 0.38f;
+                    float alpha = 1.0f - (float)Math.Exp(-28.0f * dt);
+                    _stageCurW += (_stageTargetW - _stageCurW) * alpha;
+                    _stageCurH += (_stageTargetH - _stageCurH) * alpha;
+                    _stageCurExp += (_stageTargetExp - _stageCurExp) * alpha;
                     dirty = true;
+                    needVsync = true;
                 }
                 else
                 {
@@ -11657,11 +11796,18 @@ namespace DynamicIslandWin
             }
 
             if (_stageBgPreview.AdvanceAnimationFrame())
+            {
                 dirty = true;
+                needVsync = true;
+            }
 
             if (_stageMode != StagePreviewMode.Idle || (Environment.TickCount - _stagePulseStartMs) < 900)
+            {
                 dirty = true;
+                needVsync = true;
+            }
 
+            _stageVsync.SetActive(needVsync);
             if (dirty)
                 Invalidate(new Rectangle(0, 0, Width, Math.Min(Height, (int)Math.Ceiling(324f * _renderScale))));
         }
@@ -11807,15 +11953,25 @@ namespace DynamicIslandWin
             _settingsFadeOpacity = 0.0;
             try { Opacity = 0.0; } catch { }
             _settingsFadeWatch.Restart();
+            int hz = NativeWin32.GetMonitorRefreshRateHz(Screen.FromControl(this).DeviceName);
+            _stageVsync.Attach(Handle, hz);
+            _stageVsync.SetActive(true);
             Invalidate();
         }
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
+            {
+                _stageVsync.AcknowledgeFrame();
+                OnStageTick(this, EventArgs.Empty);
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg == NativeWin32.WM_DPICHANGED)
             {
                 SyncSettingsWindowScale(true);
+                _stageVsync.UpdateRefreshHz(NativeWin32.GetMonitorRefreshRateHz(Screen.FromControl(this).DeviceName));
                 Invalidate();
             }
         }
@@ -13520,9 +13676,9 @@ namespace DynamicIslandWin
             string[,] hotkeys =
             {
                 { "ALT + SPACE", "ВЫХОД ИЗ ПРИЗРАКА / РАСКРЫТЬ" },
-                { "LCTRL + ЛКМ", "РАСТЯГИВАНИЕ ОСТРОВА МЫШЬЮ" },
-                { "LCTRL + КОЛЕСО", "МАСШТАБ ТЕКСТА И ИКОНОК" },
-                { "LCTRL + СКМ", "МГНОВЕННЫЙ СБРОС РАЗМЕРОВ" }
+                { "LCTRL + ЛКМ", "РЕСАЙЗ НА РАБОЧЕМ СТОЛЕ" },
+                { "RCTRL + МЫШЬ", "НАСТРОЙКА В ИГРОВОМ РЕЖИМЕ" },
+                { "CTRL + КОЛЕСО / СКМ", "МАСШТАБ / СБРОС РАЗМЕРОВ" }
             };
             float hkColW = (mw - 18f) * 0.5f;
             for (int i = 0; i < 4; i++)
@@ -13852,6 +14008,7 @@ namespace DynamicIslandWin
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            try { _stageVsync.Dispose(); } catch { }
             try { _stageTimer.Stop(); _stageTimer.Dispose(); } catch { }
             try { _stageBgPreview.Dispose(); } catch { }
             try { _fConsoleBrand.Dispose(); _fBentoHeader.Dispose(); _fLabel.Dispose(); _fSub.Dispose(); _fChip.Dispose(); _fMonoBig.Dispose(); _fMonoVal.Dispose(); _fMonoTiny.Dispose(); } catch { }
@@ -13898,6 +14055,7 @@ namespace DynamicIslandWin
         private Graphics _g;
 
         private System.Windows.Forms.Timer _anim;
+        private readonly DwmVsyncPacer _menuVsync = new DwmVsyncPacer();
         private readonly Stopwatch _animWatch = new Stopwatch();
         private bool _animOpening = true;
         private float _animDurMs = 150f;
@@ -13936,6 +14094,12 @@ namespace DynamicIslandWin
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
+            {
+                _menuVsync.AcknowledgeFrame();
+                OnAnimTick(this, EventArgs.Empty);
+                return;
+            }
             if (_isSub && m.Msg == NativeWin32.WM_MOUSEACTIVATE)
             {
                 m.Result = (IntPtr)NativeWin32.MA_NOACTIVATE;
@@ -14113,21 +14277,31 @@ namespace DynamicIslandWin
         private void StartAnim(bool opening)
         {
             _animOpening = opening;
-            _animDurMs = opening ? 150f : 100f;
-            if (_anim == null)
-            {
-                _anim = new System.Windows.Forms.Timer { Interval = 10 };
-                _anim.Tick += OnAnimTick;
-            }
+            _animDurMs = opening ? 155f : 105f;
             _animWatch.Restart();
-            _anim.Start();
+            if (IsHandleCreated)
+            {
+                int hz = NativeWin32.GetMonitorRefreshRateHz(Screen.FromControl(this).DeviceName);
+                _menuVsync.Attach(Handle, hz);
+                _menuVsync.SetActive(true);
+            }
+            else
+            {
+                if (_anim == null)
+                {
+                    _anim = new System.Windows.Forms.Timer { Interval = 10 };
+                    _anim.Tick += OnAnimTick;
+                }
+                _anim.Start();
+            }
         }
 
         private void OnAnimTick(object sender, EventArgs e)
         {
+            if (IsDisposed) return;
             float t = Math.Max(0f, Math.Min(1f, (float)(_animWatch.Elapsed.TotalMilliseconds / _animDurMs)));
             float inv = 1f - t;
-            float eased = 1f - inv * inv * inv;
+            float eased = 1f - inv * inv * inv * inv * inv; // silky QuinticEaseOut at native VSync Hz
             if (_animOpening)
             {
                 _alpha = (int)Math.Round(255f * eased);
@@ -14135,13 +14309,14 @@ namespace DynamicIslandWin
             }
             else
             {
-                _alpha = (int)Math.Round(255f * (1f - t));
-                _yOff = -3f * _s * t;
+                _alpha = (int)Math.Round(255f * (1f - t * t));
+                _yOff = -3.5f * _s * t;
             }
             Present();
             if (t >= 1f)
             {
-                _anim.Stop();
+                _menuVsync.SetActive(false);
+                if (_anim != null) _anim.Stop();
                 if (!_animOpening) { try { Close(); } catch { } }
             }
         }
@@ -14479,6 +14654,7 @@ namespace DynamicIslandWin
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            try { _menuVsync.Dispose(); } catch { }
             try { if (_anim != null) { _anim.Stop(); _anim.Dispose(); _anim = null; } } catch { }
             if (_childMenu != null) { var c = _childMenu; _childMenu = null; try { c.Close(); } catch { } }
             try { if (_g != null) { _g.Dispose(); _g = null; } } catch { }
@@ -14602,6 +14778,8 @@ namespace DynamicIslandWin
         private int _prevDirtyRight = CanvasW;
         private bool _highResTimerActive = false;
         private int _monitorFrameMs = 14;
+        private int _monitorRefreshHz = 60;
+        private readonly DwmVsyncPacer _vsyncPacer = new DwmVsyncPacer();
         private readonly Stopwatch _frameDtWatch = Stopwatch.StartNew();
         private long _lastFrameTicks = 0;
         private float _expandedPageFade = 1.0f;
@@ -14964,6 +15142,7 @@ namespace DynamicIslandWin
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _disposing = true;
+            try { _vsyncPacer.Dispose(); } catch { }
             SetHighResTimerActive(false);
             Program.CleanupTrayIconSafe();
             try { _bgWakeEvent.Set(); } catch { }
@@ -15032,6 +15211,7 @@ namespace DynamicIslandWin
         {
             base.OnShown(e);
             PlayerFavoriteEngine.IslandOverlayHwnd = Handle;
+            _vsyncPacer.Attach(Handle, _monitorRefreshHz);
             try { NativeWin32.AddClipboardFormatListener(Handle); } catch { }
             try { NativeWin32.RegisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND, NativeWin32.MOD_ALT, NativeWin32.VK_SPACE); } catch { }
 
@@ -15174,6 +15354,12 @@ namespace DynamicIslandWin
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == NativeWin32.WM_APP_VSYNC_FRAME)
+            {
+                _vsyncPacer.AcknowledgeFrame();
+                if (!_disposing) OnFrameTick(this, EventArgs.Empty);
+                return;
+            }
             if (NativeWin32.WM_DI_SHUTDOWN != 0 && (uint)m.Msg == NativeWin32.WM_DI_SHUTDOWN)
             {
                 m.Result = new IntPtr(1);
@@ -15346,7 +15532,9 @@ namespace DynamicIslandWin
             _config.monitor_index = idx;
             _cachedActiveScreen = screens[idx];
             int monHz = NativeWin32.GetMonitorRefreshRateHz(screens[idx].DeviceName);
-            _monitorFrameMs = Math.Max(4, Math.Min(16, (int)Math.Floor(1000.0 / Math.Max(60, monHz))));
+            _monitorRefreshHz = Math.Max(60, monHz);
+            _monitorFrameMs = Math.Max(4, Math.Min(16, (int)Math.Floor(1000.0 / _monitorRefreshHz)));
+            _vsyncPacer.UpdateRefreshHz(_monitorRefreshHz);
             _cachedMonWorkW = Math.Max(320, screens[idx].WorkingArea.Width - 16);
             _cachedMonWorkH = Math.Max(180, screens[idx].WorkingArea.Height - 24);
             Rectangle bounds = screens[idx].Bounds;
@@ -15429,6 +15617,7 @@ namespace DynamicIslandWin
             if (_frameTimer != null)
             {
                 SetHighResTimerActive(true);
+                _vsyncPacer.SetActive(!_isFullscreenAppActive || _lctrlHeld || _isResizingWithLCtrl || _isAnimating);
                 if (_frameTimer.Interval != _monitorFrameMs) _frameTimer.Interval = _monitorFrameMs;
                 if (!_frameTimer.Enabled) _frameTimer.Start();
             }
@@ -15588,7 +15777,10 @@ namespace DynamicIslandWin
                 TriggerLiveActivity(banner);
             }
 
-            bool lctrlNow = _config.enable_lctrl_resize && NativeWin32.IsLCtrlPressed();
+            // GAME MODE STRICT CTRL SEPARATION:
+            // In fullscreen games, ONLY Right Ctrl (VK_RCONTROL = 0xA3) activates overlay resize/setup — Left Ctrl is 100% ignored!
+            bool lctrlNow = _config.enable_lctrl_resize &&
+                            (_isFullscreenAppActive ? NativeWin32.IsRCtrlPressed() : NativeWin32.IsLCtrlPressed());
             bool lctrlChanged = (lctrlNow != _lctrlHeld);
             _lctrlHeld = lctrlNow;
             if (!_lctrlHeld && _isResizingWithLCtrl)
@@ -15747,9 +15939,11 @@ namespace DynamicIslandWin
                 _ghostLiftOffsetY = targetGhostLift;
             }
 
-            bool inside = !fullyHiddenFade && !wantAutoHideAny && !_ghostModeActive && hitBox.Contains(localPt.X, localPt.Y);
+            // In Game Mode, stay strictly passive & click-through (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) unless RCtrl is held
+            bool gameModePassive = _isFullscreenAppActive && !_lctrlHeld && !_isResizingWithLCtrl;
+            bool inside = !gameModePassive && !fullyHiddenFade && !wantAutoHideAny && !_ghostModeActive && hitBox.Contains(localPt.X, localPt.Y);
 
-            SetWin32ClickThrough((!inside || _ghostModeActive || wantAutoHideAny) && !_isResizingWithLCtrl);
+            SetWin32ClickThrough((gameModePassive || !inside || _ghostModeActive || wantAutoHideAny) && !_isResizingWithLCtrl);
 
             if (inside && !_isHovered)
             {
@@ -15792,8 +15986,8 @@ namespace DynamicIslandWin
 
             if (_isAnimating && !_isResizingWithLCtrl)
             {
-                long elapsed = _animWatch.ElapsedMilliseconds;
-                float rawT = Math.Max(0f, Math.Min(1f, elapsed / (float)_animDurationMs));
+                double elapsedMs = _animWatch.Elapsed.TotalMilliseconds;
+                float rawT = Math.Max(0f, Math.Min(1f, (float)(elapsedMs / _animDurationMs)));
                 float eased = EvaluateDampedSpring(rawT, _animExpanding);
                 _curW = _startW + (_targetW - _startW) * eased;
                 _curH = _startH + (_targetH - _startH) * eased;
@@ -15819,17 +16013,23 @@ namespace DynamicIslandWin
                 float masterPeak, leftPeak, rightPeak;
                 _audio.SampleAudioPeaks(out masterPeak, out leftPeak, out rightPeak);
 
+                // Normalize per-frame smoothing to real dt so 120/144/165/240 Hz matches exact 60Hz musical tempo smoothly
+                float dt60 = Math.Max(0.15f, Math.Min(2.5f, dt * 60.0f));
                 float sensGain = Math.Max(0.40f, Math.Min(2.20f, _config.eq_sensitivity_pct / 100f));
                 float smoothNorm = Math.Max(0.10f, Math.Min(0.95f, _config.eq_smoothing_pct / 100f));
-                float attackRate = Math.Max(0.18f, 0.74f - smoothNorm * 0.52f);
-                float releaseRate = Math.Max(0.07f, 0.42f - smoothNorm * 0.33f);
-                float idleDecay = 0.64f + smoothNorm * 0.30f;
+                float baseAttack = Math.Max(0.18f, 0.74f - smoothNorm * 0.52f);
+                float baseRelease = Math.Max(0.07f, 0.42f - smoothNorm * 0.33f);
+                float attackRate = 1.0f - (float)Math.Pow(1.0f - baseAttack, dt60);
+                float releaseRate = 1.0f - (float)Math.Pow(1.0f - baseRelease, dt60);
+                float idleDecay = (float)Math.Pow(0.64f + smoothNorm * 0.30f, dt60);
 
                 float expSensGain = Math.Max(0.35f, Math.Min(1.80f, _config.exp_eq_height_pct / 100f));
                 float expSmoothNorm = Math.Max(0.10f, Math.Min(0.95f, _config.exp_eq_smoothing_pct / 100f));
-                float expAttackRate = Math.Max(0.18f, 0.74f - expSmoothNorm * 0.52f);
-                float expReleaseRate = Math.Max(0.07f, 0.42f - expSmoothNorm * 0.33f);
-                float expIdleDecay = 0.64f + expSmoothNorm * 0.30f;
+                float baseExpAttack = Math.Max(0.18f, 0.74f - expSmoothNorm * 0.52f);
+                float baseExpRelease = Math.Max(0.07f, 0.42f - expSmoothNorm * 0.33f);
+                float expAttackRate = 1.0f - (float)Math.Pow(1.0f - baseExpAttack, dt60);
+                float expReleaseRate = 1.0f - (float)Math.Pow(1.0f - baseExpRelease, dt60);
+                float expIdleDecay = (float)Math.Pow(0.64f + expSmoothNorm * 0.30f, dt60);
 
                 float rawL = (float)Math.Pow(Math.Max(0f, leftPeak), 0.50);
                 float rawR = (float)Math.Pow(Math.Max(0f, rightPeak), 0.50);
@@ -15862,9 +16062,10 @@ namespace DynamicIslandWin
                     if (Math.Abs(_smoothCoverEq1.R - targetC1.R) + Math.Abs(_smoothCoverEq1.G - targetC1.G) + Math.Abs(_smoothCoverEq1.B - targetC1.B) > 3 ||
                         Math.Abs(_smoothCoverEq2.R - targetC2.R) + Math.Abs(_smoothCoverEq2.G - targetC2.G) + Math.Abs(_smoothCoverEq2.B - targetC2.B) > 3)
                     {
-                        _smoothCoverEq1 = ColorThemeUtils.Blend(_smoothCoverEq1, targetC1, 0.16f);
-                        _smoothCoverEq2 = ColorThemeUtils.Blend(_smoothCoverEq2, targetC2, 0.16f);
-                        _smoothCoverEq3 = ColorThemeUtils.Blend(_smoothCoverEq3, targetC3, 0.16f);
+                        float colorStep = 1.0f - (float)Math.Pow(1.0f - 0.16f, dt60);
+                        _smoothCoverEq1 = ColorThemeUtils.Blend(_smoothCoverEq1, targetC1, colorStep);
+                        _smoothCoverEq2 = ColorThemeUtils.Blend(_smoothCoverEq2, targetC2, colorStep);
+                        _smoothCoverEq3 = ColorThemeUtils.Blend(_smoothCoverEq3, targetC3, colorStep);
                         needsRedraw = true;
                     }
                 }
@@ -15873,7 +16074,7 @@ namespace DynamicIslandWin
                 if (audioActive)
                 {
                     float activeSmooth = (_mode == IslandMode.Expanded) ? expSmoothNorm : smoothNorm;
-                    _eqPhase += (0.26f + Math.Min(1.3f, rawM) * 0.36f) * (1.18f - activeSmooth * 0.45f);
+                    _eqPhase += (0.26f + Math.Min(1.3f, rawM) * 0.36f) * (1.18f - activeSmooth * 0.45f) * dt60;
                     if (wantCompactEq && _curProg < 0.95f)
                     {
                         for (int i = 0; i < compactBands; i++)
@@ -16005,6 +16206,7 @@ namespace DynamicIslandWin
             if ((_hiddenByFullscreen || _hiddenByVideo) && !_isAnimating)
             {
                 _audio.SetPeakSamplingDemand(false);
+                _vsyncPacer.SetActive(false);
                 SetHighResTimerActive(false);
                 if (_frameTimer.Interval != 400) _frameTimer.Interval = 400;
                 return;
@@ -16022,9 +16224,10 @@ namespace DynamicIslandWin
                                  _expandedPageFade < 0.995f || _dockTooltipAlpha > 0.01f || _dockSettleAnimating ||
                                  _watchdog.IsActiveDownloadDetected || _watchdog.IsCountdownActive || _updater.IsDownloading;
 
-            SetHighResTimerActive(activeVisuals && !gameThrottle);
-            int desiredInterval = activeVisuals ? _monitorFrameMs : (cursorInHoverZone ? 28 : 260);
-            if (gameThrottle) desiredInterval = 180;
+            bool useNativeVsync = activeVisuals && !gameThrottle && !_hiddenByFullscreen && !_hiddenByVideo;
+            _vsyncPacer.SetActive(useNativeVsync);
+            SetHighResTimerActive(useNativeVsync);
+            int desiredInterval = useNativeVsync ? 80 : (gameThrottle ? 180 : (cursorInHoverZone ? 24 : 260));
             if (_frameTimer.Interval != desiredInterval)
                 _frameTimer.Interval = desiredInterval;
         }
@@ -18924,8 +19127,9 @@ namespace DynamicIslandWin
                 g.FillRectangle(hBrush, cx - 15f, pill.Bottom - 2.5f, 30f, 5f);
             }
 
-            string info = string.Format("{0:0} × {1:0} px  •  {2}%  (Мышь: размер • Колесико: масштаб • СКМ: сброс)",
-                pill.Width, pill.Height, _config.ui_scale_percent);
+            string keyHint = _isFullscreenAppActive ? "RCtrl" : "LCtrl";
+            string info = string.Format("[{0}] {1:0} × {2:0} px  •  {3}%  (Мышь: размер • Колесо: масштаб • СКМ: сброс)",
+                keyHint, pill.Width, pill.Height, _config.ui_scale_percent);
             var badgeRc = new RectangleF(pill.Left + (pill.Width - 410f) / 2f, Math.Min(CanvasH - 26f, pill.Bottom + 6f), 410f, 22f);
             using (GraphicsPath bp = CreateRoundedRectPath(badgeRc, 11f))
             using (var bFill = new SolidBrush(Color.FromArgb(235, 18, 20, 28)))
