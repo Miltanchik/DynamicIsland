@@ -1,4 +1,4 @@
-name: Build & Publish Dynamic Island Release (main/release/version.json)
+name: Publish Dynamic Island GitHub Release
 
 on:
   push:
@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version_target:
-        description: 'Версия: patch | minor | major | sync | или точный номер (например 3.2.1)'
+        description: 'Версия: patch | minor | major | sync | или точный номер (например 3.7.2)'
         required: true
-        default: 'patch'
+        default: 'sync'
       changelog:
-        description: 'Описание изменений для version.json (необязательно — иначе соберётся из коммитов)'
+        description: 'Описание изменений для version.json и GitHub Release'
         required: false
         default: ''
 
@@ -22,7 +22,7 @@ jobs:
   publish-release:
     runs-on: windows-latest
     steps:
-      - name: Checkout main branch
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
@@ -33,49 +33,61 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Build x64 Binaries & Generate release/version.json
+      - name: Build Binaries on Manual Dispatch
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
           INPUT_TARGET: ${{ github.event.inputs.version_target }}
           INPUT_NOTES: ${{ github.event.inputs.changelog }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME -match '^v(\d+\.\d+\.\d+)') {
-              $target = $Matches[1]
-          } elseif ([string]::IsNullOrWhiteSpace($env:INPUT_TARGET)) {
-              $target = "sync"
-          } else {
-              $target = $env:INPUT_TARGET.Trim()
-          }
-
+          $target = if ([string]::IsNullOrWhiteSpace($env:INPUT_TARGET)) { "sync" } else { $env:INPUT_TARGET.Trim() }
           if ([string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) {
-              python tools/publish_release.py $target --repo "${{ github.repository }}" --no-push
+              python tools/publish_release.py $target --repo "${{ github.repository }}" --no-push --no-gh-release
           } else {
-              python tools/publish_release.py $target -m "$env:INPUT_NOTES" --repo "${{ github.repository }}" --no-push
+              python tools/publish_release.py $target -m "$env:INPUT_NOTES" --repo "${{ github.repository }}" --no-push --no-gh-release
           }
 
-      - name: Commit & Push Updated release/version.json and Binaries to main
+      - name: Commit & Push Updated release/ and README.md (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           $ver = (Get-Content "release/version.json" -Raw | ConvertFrom-Json).version
-          git add NativeDynamicIsland.cs NativeInstaller.cs release/
+          git add NativeDynamicIsland.cs NativeInstaller.cs app.manifest README.md release/
           $staged = git diff --cached --name-only
           if ($staged) {
               git commit -m "chore(release): publish Dynamic Island v$ver [skip ci]"
               git pull --rebase origin main
               git push origin HEAD:main
           }
+          git tag -f "v$ver"
+          git push origin "v$ver" --force
 
-      - name: Attach Artifacts to GitHub Release (on tag push)
+      - name: Extract Release Notes from release/version.json
+        if: startsWith(github.ref, 'refs/tags/')
+        id: notes
+        shell: pwsh
+        run: |
+          $m = Get-Content "release/version.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $ver = $m.version
+          $body = $m.changelog
+          $sums = if (Test-Path "release/SHA256SUMS.txt") { Get-Content "release/SHA256SUMS.txt" -Raw -Encoding UTF8 } else { "" }
+          $fullBody = "$body`n`n### SHA-256`n``````text`n$($sums.Trim())`n``````"
+          [System.IO.File]::WriteAllText("$PWD/release_notes.md", $fullBody, [System.Text.UTF8Encoding]::new($false))
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Publish Official GitHub Release with Artifacts
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
+          name: Dynamic Island v${{ steps.notes.outputs.version }}
+          body_path: release_notes.md
+          make_latest: true
           files: |
             release/DynamicIslandWin_Setup.exe
-            release/DinamicIsland-Setup.exe
+            release/DynamicIslandWin_Portable.zip
             release/DynamicIslandWin.exe
+            release/DinamicIsland-Setup.exe
             release/SHA256SUMS.txt
             release/version.json

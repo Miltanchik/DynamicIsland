@@ -13,6 +13,9 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -284,6 +287,234 @@ def write_manifest_and_sums(
     return manifest
 
 
+def update_readme_for_release(repo_root: Path, repo_slug: str, version_str: str, changelog: str) -> bool:
+    readme_path = repo_root / "README.md"
+    if not readme_path.is_file():
+        return False
+    txt = readme_path.read_text(encoding="utf-8")
+    new_txt = txt
+
+    # 1) Update top link text "Релиз vX.Y.Z"
+    new_txt = re.sub(
+        r'(<a href="https://github\.com/[^"]+/releases/latest">Релиз v)[^<]+(</a>)',
+        rf'\g<1>{version_str}\2',
+        new_txt,
+    )
+
+    # 2) Update version badge between markers
+    badge_block = (
+        f"<!-- VERSION_BADGE_START -->\n"
+        f"  <img src=\"https://img.shields.io/badge/Version-{version_str}-22D3EE?style=flat\" alt=\"Version {version_str}\" />\n"
+        f"  <!-- VERSION_BADGE_END -->"
+    )
+    new_txt = re.sub(
+        r"<!-- VERSION_BADGE_START -->.*?<!-- VERSION_BADGE_END -->",
+        badge_block,
+        new_txt,
+        flags=re.DOTALL,
+    )
+
+    # 3) Update "Последнее обновление" section between markers
+    lines = [ln.strip() for ln in changelog.splitlines() if ln.strip()]
+    if lines and (lines[0].lower().startswith("dynamic island") or lines[0].lower().startswith("v" + version_str.lower())):
+        lines = lines[1:]
+    bullets = []
+    for ln in lines:
+        if ln.startswith("- ") or ln.startswith("* "):
+            bullets.append(ln)
+        else:
+            bullets.append(f"- {ln}")
+    if not bullets:
+        bullets = [f"- Обновления стабильности, производительности и функционала версии v{version_str}."]
+    body_md = "\n".join(bullets)
+    latest_block = (
+        f"<!-- LATEST_UPDATE_START -->\n"
+        f"## 🆕 Последнее обновление — v{version_str}\n\n"
+        f"{body_md}\n\n"
+        f"📦 [Скачать релиз v{version_str} в GitHub Releases](https://github.com/{repo_slug}/releases/tag/v{version_str}) · "
+        f"[SHA256SUMS.txt](https://github.com/{repo_slug}/releases/latest/download/SHA256SUMS.txt)\n"
+        f"<!-- LATEST_UPDATE_END -->"
+    )
+    new_txt = re.sub(
+        r"<!-- LATEST_UPDATE_START -->.*?<!-- LATEST_UPDATE_END -->",
+        lambda _m: latest_block,
+        new_txt,
+        flags=re.DOTALL,
+    )
+
+    if new_txt != txt:
+        readme_path.write_text(new_txt, encoding="utf-8")
+        return True
+    return False
+
+
+def get_github_token(repo_root: Path) -> Optional[str]:
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    try:
+        git = find_git()
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        res = subprocess.run(
+            [git, "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.startswith("password="):
+                    tok = line.split("=", 1)[1].strip()
+                    if tok:
+                        return tok
+    except Exception:
+        pass
+    return None
+
+
+def publish_github_release(repo_root: Path, repo_slug: str, version_str: str, changelog: str) -> Optional[str]:
+    token = get_github_token(repo_root)
+    if not token:
+        print("[Release] Warning: GitHub token unavailable for direct API release; GitHub Actions tag workflow will publish it.")
+        return None
+
+    tag_name = f"v{version_str}"
+    sums_path = repo_root / "release" / "SHA256SUMS.txt"
+    sums_txt = sums_path.read_text(encoding="utf-8").strip() if sums_path.is_file() else ""
+    body = changelog.strip()
+    if sums_txt:
+        body += f"\n\n### SHA-256\n```text\n{sums_txt}\n```"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "DynamicIsland-ReleasePublisher",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    def api_json(method: str, url: str, payload: Optional[dict] = None) -> Tuple[int, dict]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, (json.loads(raw) if raw.strip() else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"message": raw}
+
+    # Check if release for tag already exists; create or update it
+    st_code, rel_data = api_json("GET", f"https://api.github.com/repos/{repo_slug}/releases/tags/{tag_name}")
+    payload = {
+        "tag_name": tag_name,
+        "target_commitish": "main",
+        "name": f"Dynamic Island {tag_name}",
+        "body": body,
+        "draft": False,
+        "prerelease": False,
+        "make_latest": "true",
+    }
+    if st_code == 200 and rel_data.get("id"):
+        rel_id = rel_data["id"]
+        st_code, rel_data = api_json("PATCH", f"https://api.github.com/repos/{repo_slug}/releases/{rel_id}", payload)
+    else:
+        st_code, rel_data = api_json("POST", f"https://api.github.com/repos/{repo_slug}/releases", payload)
+
+    if st_code not in (200, 201) or not rel_data.get("id"):
+        print(f"[Release] Warning: GitHub Release API returned HTTP {st_code}: {rel_data.get('message', '')}")
+        return None
+
+    rel_id = rel_data["id"]
+    html_url = rel_data.get("html_url", f"https://github.com/{repo_slug}/releases/tag/{tag_name}")
+
+    # Delete existing assets with same name before uploading fresh ones
+    existing_assets = {a.get("name"): a.get("id") for a in rel_data.get("assets", []) if isinstance(a, dict)}
+    rel_dir = repo_root / "release"
+    asset_names = [
+        "DynamicIslandWin_Setup.exe",
+        "DynamicIslandWin_Portable.zip",
+        "DynamicIslandWin.exe",
+        "DinamicIsland-Setup.exe",
+        "SHA256SUMS.txt",
+        "version.json",
+    ]
+    for name in asset_names:
+        fpath = rel_dir / name
+        if not fpath.is_file():
+            continue
+        if name in existing_assets:
+            api_json("DELETE", f"https://api.github.com/repos/{repo_slug}/releases/assets/{existing_assets[name]}")
+        upload_url = f"https://uploads.github.com/repos/{repo_slug}/releases/{rel_id}/assets?name={urllib.parse.quote(name)}"
+        raw_bytes = fpath.read_bytes()
+        ctype = "application/zip" if name.endswith(".zip") else (
+            "application/json" if name.endswith(".json") else (
+                "text/plain" if name.endswith(".txt") else "application/octet-stream"
+            )
+        )
+        req = urllib.request.Request(upload_url, data=raw_bytes, method="POST", headers=headers)
+        req.add_header("Content-Type", ctype)
+        req.add_header("Content-Length", str(len(raw_bytes)))
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                _ = resp.read()
+        except urllib.error.HTTPError as e:
+            print(f"[Release] Warning: failed uploading asset {name}: HTTP {e.code}")
+
+    return html_url
+
+
+def update_local_installed_app(repo_root: Path) -> bool:
+    src_exe = repo_root / "release" / "DynamicIslandWin.exe"
+    if not src_exe.is_file():
+        return False
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app:
+        return False
+    install_dir = Path(local_app) / "Programs" / "DynamicIslandWin"
+    install_dir.mkdir(parents=True, exist_ok=True)
+    dst_exe = install_dir / "DynamicIslandWin.exe"
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "Get-Process -Name DynamicIslandWin -ErrorAction SilentlyContinue | Stop-Process -Force"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    import time
+    time.sleep(0.5)
+    shutil.copy2(src_exe, dst_exe)
+    ico_src = repo_root / "DynamicIslandWin.ico"
+    if ico_src.is_file():
+        try:
+            shutil.copy2(ico_src, install_dir / "DynamicIslandWin.ico")
+        except OSError:
+            pass
+    subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '\"{dst_exe}\"' }} | Out-Null",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return True
+
+
 def git_commit_and_push(repo_root: Path, version_str: str, create_tag: bool) -> str:
     git = find_git()
     env = os.environ.copy()
@@ -297,7 +528,7 @@ def git_commit_and_push(repo_root: Path, version_str: str, create_tag: bool) -> 
 
     st = run_g(["status", "--porcelain"])
     if st.stdout.strip():
-        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "app.manifest", "tools/publish_release.py", "release/"], check=False)
+        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "app.manifest", "README.md", ".cursorrules", "CLAUDE.md", "GEMINI.md", ".github/workflows/release.yml", "tools/publish_release.py", "release/"], check=False)
         run_g(["add", "-u"], check=False)
         staged = run_g(["diff", "--cached", "--name-only"])
         if staged.stdout.strip():
@@ -351,7 +582,11 @@ def main() -> int:
     parser.add_argument("--no-build", action="store_true", help="Skip csc.exe build and use existing binaries in release/")
     parser.add_argument("--no-push", action="store_true", help="Do not run git commit / git push")
     parser.add_argument("--install", action="store_true", help="Silently install built Setup locally after build")
-    parser.add_argument("--tag", action="store_true", help="Also create & push git tag vX.Y.Z")
+    parser.add_argument("--update-local", action="store_true", help="Stop running app, copy fresh binary to LocalAppData without touching config.json, and relaunch")
+    parser.add_argument("--tag", action="store_true", help="Create & push git tag vX.Y.Z (enabled by default)")
+    parser.add_argument("--no-tag", action="store_true", help="Do not create/push git tag vX.Y.Z")
+    parser.add_argument("--no-gh-release", action="store_true", help="Skip direct GitHub Releases API publication")
+    parser.add_argument("--skip-readme", action="store_true", help="Do not auto-update README.md")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -406,13 +641,25 @@ def main() -> int:
     manifest = write_manifest_and_sums(repo_root, args.repo, next_ver, final_notes, out_app, out_setup)
     print(f"[Release] Updated release/version.json -> v{manifest['version']} (sha256={manifest['sha256'][:16]}...)")
 
+    if not args.skip_readme:
+        if update_readme_for_release(repo_root, args.repo, next_ver, final_notes):
+            print(f"[Release] Updated README.md -> v{next_ver}")
+
     if args.install:
         print("[Release] Installing updated DynamicIslandWin_Setup.exe (--silent)...")
         subprocess.run([str(out_setup), "--silent"], cwd=str(repo_root), check=False)
+    elif args.update_local:
+        if update_local_installed_app(repo_root):
+            print(f"[Release] Updated local installed app to v{next_ver} (config preserved)")
 
     if not args.no_push:
-        sha = git_commit_and_push(repo_root, next_ver, args.tag)
+        do_tag = not args.no_tag
+        sha = git_commit_and_push(repo_root, next_ver, do_tag)
         print(f"[Release] Published to GitHub main: [{sha}] v{next_ver}")
+        if do_tag and not args.no_gh_release:
+            rel_url = publish_github_release(repo_root, args.repo, next_ver, final_notes)
+            if rel_url:
+                print(f"[Release] Published GitHub Release: {rel_url}")
 
     return 0
 

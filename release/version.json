@@ -3,6 +3,6 @@
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
   "sha256": "626e820400569b8be1d76771e3ff9fd656fc1c4c4bf153455da8a435b47f6454",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-11T16:33:19+03:00",
+  "published_at": "2026-12-11T16:38:37+03:00",
   "changelog": "Dynamic Island v3.7.2:\nУстранение эвристических триггеров антивирусов и Opera Safe Browsing (v3.7.2):\n- Удалены вызовы DeleteFileW(\":Zone.Identifier\") (сигнатура обхода Mark-of-the-Web MITRE T1553.005) и устаревший COM-фоллбэк WScript.Shell из установщика NativeInstaller.cs (оставлен чистый нативный IShellLinkW).\n- Переименованы встроенные ресурсы установщика (убрано подозрительное слово Payload -> DynamicIslandWin.App.bin / DynamicIslandWin.App.ico) и исправлено отображение актуальной версии установщика.\n- Добавлен чистый Win32-манифест app.manifest (asInvoker, PerMonitorV2, совместимость Windows 10/11) и полные метаданные сборок (AssemblyTitle, Description, Company, Product, Copyright, Trademark, InformationalVersion) для обоих бинарников.\n- Добавлена сборка чистого портативного архива release/DynamicIslandWin_Portable.zip и его SHA-256 в release/SHA256SUMS.txt."
 }
