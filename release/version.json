@@ -1,8 +1,8 @@
 {
-  "version": "3.7.1",
+  "version": "3.7.2",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "e0223098dcf2436e65366ea2291eed33cb98c11b89c433b73d75ac9fbf21d3f9",
+  "sha256": "626e820400569b8be1d76771e3ff9fd656fc1c4c4bf153455da8a435b47f6454",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-11T01:53:21+03:00",
-  "changelog": "Dynamic Island v3.7.1:\nИсправлена критическая задержка отклика интерфейса и паузы/плей (v3.7.1):\n- Устранено голодание очереди ввода Win32: DwmVsyncPacer теперь сбрасывает флаг кадра строго в finally после завершения отрисовки, снижен приоритет потока до Normal и добавлена проверка GetQueueStatus(QS_INPUT) — клики мыши, Play/Pause и открытие окон всегда имеют 100% приоритет над рендером.\n- Разделены частоты обновления: короткие анимации и переходы (раскрытие/сворачивание, страницы, меню, появление окон) идут на высоком FPS (~110-120 FPS VSync), фоновый эквалайзер — на плавных и лёгких ~45 FPS (в 3 раза меньше нагрузки на GDI+ и DWM), а при статичном наведении/раскрытом острове без анимаций VSync-пейсер полностью выключается (0% простоя UI-потока).\n- При открытии настроек, окна обновлений и контекстных меню пейсер острова мгновенно ставится на паузу, исключая конкуренцию за UI-поток."
+  "published_at": "2026-12-11T16:33:19+03:00",
+  "changelog": "Dynamic Island v3.7.2:\nУстранение эвристических триггеров антивирусов и Opera Safe Browsing (v3.7.2):\n- Удалены вызовы DeleteFileW(\":Zone.Identifier\") (сигнатура обхода Mark-of-the-Web MITRE T1553.005) и устаревший COM-фоллбэк WScript.Shell из установщика NativeInstaller.cs (оставлен чистый нативный IShellLinkW).\n- Переименованы встроенные ресурсы установщика (убрано подозрительное слово Payload -> DynamicIslandWin.App.bin / DynamicIslandWin.App.ico) и исправлено отображение актуальной версии установщика.\n- Добавлен чистый Win32-манифест app.manifest (asInvoker, PerMonitorV2, совместимость Windows 10/11) и полные метаданные сборок (AssemblyTitle, Description, Company, Product, Copyright, Trademark, InformationalVersion) для обоих бинарников.\n- Добавлена сборка чистого портативного архива release/DynamicIslandWin_Portable.zip и его SHA-256 в release/SHA256SUMS.txt."
 }

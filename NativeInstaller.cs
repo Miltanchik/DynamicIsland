@@ -1,4 +1,4 @@
-// Language: C# (.NET 4.8 / Apple macOS Sequoia Single-File Setup with Native Buttons, IShellLinkW & Zone Unblocker)
+// Language: C# (.NET 4.8 / Standalone Setup with Native Controls & IShellLinkW)
 // File: dynamic_island/NativeInstaller.cs -> Compiles to DynamicIslandWin_Setup.exe
 
 using System;
@@ -15,12 +15,16 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Dynamic Island for Windows — Single-File Setup")]
-[assembly: AssemblyDescription("100% Self-Contained Single-File Installer for Dynamic Island Windows 10/11")]
-[assembly: AssemblyProduct("Dynamic Island Studio Setup")]
-[assembly: AssemblyCompany("DynamicIslandWin")]
-[assembly: AssemblyVersion("3.7.1.0")]
-[assembly: AssemblyFileVersion("3.7.1.0")]
+[assembly: AssemblyTitle("Dynamic Island for Windows — Setup")]
+[assembly: AssemblyDescription("Installer for Dynamic Island desktop overlay on Windows 10 and Windows 11")]
+[assembly: AssemblyConfiguration("Release")]
+[assembly: AssemblyCompany("Miltanchik & Kayot (DynamicIslandWin)")]
+[assembly: AssemblyProduct("Dynamic Island for Windows")]
+[assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
+[assembly: AssemblyTrademark("Dynamic Island for Windows")]
+[assembly: AssemblyVersion("3.7.2.0")]
+[assembly: AssemblyFileVersion("3.7.2.0")]
+[assembly: AssemblyInformationalVersion("3.7.2")]
 
 namespace DynamicIslandSetup
 {
@@ -99,11 +103,7 @@ namespace DynamicIslandSetup
             }
         }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool DeleteFileW(string lpFileName);
-
-        // Native Shell32 IShellLinkW COM Interface (Works even when WScript.Shell is disabled!)
+        // Native Shell32 IShellLinkW COM Interface
         [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
         internal class ShellLinkComObject { }
 
@@ -141,22 +141,6 @@ namespace DynamicIslandSetup
                 link.SetDescription(description);
                 IPersistFile file = (IPersistFile)link;
                 file.Save(lnkPath, false);
-                return;
-            }
-            catch { }
-
-            try
-            {
-                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-                if (shellType == null) return;
-                object shell = Activator.CreateInstance(shellType);
-                object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
-                Type scType = shortcut.GetType();
-                scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetExe });
-                scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workDir });
-                scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { iconPath + ",0" });
-                scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
-                scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
             }
             catch { }
         }
@@ -474,12 +458,8 @@ namespace DynamicIslandSetup
                 string targetIco = Path.Combine(_installDir, "DynamicIslandWin.ico");
                 string targetUninst = Path.Combine(_installDir, "Uninstall.exe");
 
-                SafeExtractEmbeddedResource("DynamicIslandWin.Payload.exe", targetExe);
-                SafeExtractEmbeddedResource("DynamicIslandWin.Payload.ico", targetIco);
-
-                // Remove SmartScreen Zone.Identifier stream so Windows never blocks the installed app
-                try { NativeWin32.DeleteFileW(targetExe + ":Zone.Identifier"); } catch { }
-                try { NativeWin32.DeleteFileW(targetIco + ":Zone.Identifier"); } catch { }
+                SafeExtractEmbeddedResource("DynamicIslandWin.App.bin", targetExe);
+                SafeExtractEmbeddedResource("DynamicIslandWin.App.ico", targetIco);
 
                 if (!string.Equals(Application.ExecutablePath, targetUninst, StringComparison.OrdinalIgnoreCase))
                 {
@@ -491,7 +471,6 @@ namespace DynamicIslandSetup
                             catch { File.Move(targetUninst, targetUninst + "." + Environment.TickCount + ".old"); }
                         }
                         File.Copy(Application.ExecutablePath, targetUninst, true);
-                        try { NativeWin32.DeleteFileW(targetUninst + ":Zone.Identifier"); } catch { }
                     }
                     catch { }
                 }
@@ -516,6 +495,7 @@ namespace DynamicIslandSetup
 
                 try { NativeWin32.SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero); } catch { }
 
+                string appVer = GetInstallerVersionShort();
                 try
                 {
                     using (RegistryKey k = Registry.CurrentUser.CreateSubKey(UninstallRegPath))
@@ -523,8 +503,8 @@ namespace DynamicIslandSetup
                         if (k != null)
                         {
                             k.SetValue("DisplayName", "Dynamic Island for Windows 10/11");
-                            k.SetValue("DisplayVersion", "3.6.8");
-                            k.SetValue("Publisher", "DynamicIslandWin Studio");
+                            k.SetValue("DisplayVersion", appVer);
+                            k.SetValue("Publisher", "Miltanchik & Kayot (DynamicIslandWin)");
                             k.SetValue("DisplayIcon", targetExe);
                             k.SetValue("InstallLocation", _installDir);
                             k.SetValue("UninstallString", "\"" + targetUninst + "\" --uninstall");
@@ -572,7 +552,7 @@ namespace DynamicIslandSetup
                     TopMost = false;
                     MessageBox.Show(
                         this,
-                        "Dynamic Island v3.6.8 Studio Pro успешно установлен!\n\n" +
+                        "Dynamic Island v" + appVer + " Studio Pro успешно установлен!\n\n" +
                         "• Папка установки: " + _installDir + "\n" +
                         "• Ярлык «Dynamic Island» создан на Рабочем столе\n" +
                         "• Островок уже запущен в верхней части вашего экрана!",
@@ -637,6 +617,17 @@ namespace DynamicIslandSetup
                 _statusMessage = "Ошибка удаления: " + ex.Message;
                 Invalidate();
             }
+        }
+
+        private static string GetInstallerVersionShort()
+        {
+            try
+            {
+                Version v = Assembly.GetExecutingAssembly().GetName().Version;
+                if (v != null) return v.Major + "." + v.Minor + "." + v.Build;
+            }
+            catch { }
+            return "3.7.2";
         }
 
         private static void SafeExtractEmbeddedResource(string resourceName, string outPath)

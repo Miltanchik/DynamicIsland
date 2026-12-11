@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -113,6 +114,7 @@ def update_source_versions(repo_root: Path, ver3: str) -> bool:
     )
     new_txt = re.sub(r'(\[assembly:\s*AssemblyVersion\(")[^"]+("\)\])', rf'\g<1>{ver4}\2', new_txt)
     new_txt = re.sub(r'(\[assembly:\s*AssemblyFileVersion\(")[^"]+("\)\])', rf'\g<1>{ver4}\2', new_txt)
+    new_txt = re.sub(r'(\[assembly:\s*AssemblyInformationalVersion\(")[^"]+("\)\])', rf'\g<1>{ver3}\2', new_txt)
     if new_txt != txt:
         app_cs.write_text(new_txt, encoding="utf-8")
         changed = True
@@ -122,8 +124,17 @@ def update_source_versions(repo_root: Path, ver3: str) -> bool:
         itxt = inst_cs.read_text(encoding="utf-8")
         new_itxt = re.sub(r'(\[assembly:\s*AssemblyVersion\(")[^"]+("\)\])', rf'\g<1>{ver4}\2', itxt)
         new_itxt = re.sub(r'(\[assembly:\s*AssemblyFileVersion\(")[^"]+("\)\])', rf'\g<1>{ver4}\2', new_itxt)
+        new_itxt = re.sub(r'(\[assembly:\s*AssemblyInformationalVersion\(")[^"]+("\)\])', rf'\g<1>{ver3}\2', new_itxt)
         if new_itxt != itxt:
             inst_cs.write_text(new_itxt, encoding="utf-8")
+            changed = True
+
+    manifest_path = repo_root / "app.manifest"
+    if manifest_path.is_file():
+        mtxt = manifest_path.read_text(encoding="utf-8")
+        new_mtxt = re.sub(r'(<assemblyIdentity\s+version=")[^"]+(")', rf'\g<1>{ver4}\2', mtxt, count=1)
+        if new_mtxt != mtxt:
+            manifest_path.write_text(new_mtxt, encoding="utf-8")
             changed = True
 
     return changed
@@ -143,9 +154,13 @@ def compile_release_binaries(repo_root: Path) -> Tuple[Path, Path]:
     rel_dir.mkdir(parents=True, exist_ok=True)
 
     ico_path = repo_root / "DynamicIslandWin.ico"
+    manifest_path = repo_root / "app.manifest"
     out_app = rel_dir / "DynamicIslandWin.exe"
     out_setup = rel_dir / "DynamicIslandWin_Setup.exe"
     out_legacy_setup = rel_dir / "DinamicIsland-Setup.exe"
+    out_portable_zip = rel_dir / "DynamicIslandWin_Portable.zip"
+
+    manifest_flag = [f"/win32manifest:{manifest_path}"] if manifest_path.is_file() else []
 
     app_cmd = [
         csc,
@@ -154,6 +169,7 @@ def compile_release_binaries(repo_root: Path) -> Tuple[Path, Path]:
         "/platform:x64",
         "/target:winexe",
         f"/win32icon:{ico_path}",
+        *manifest_flag,
         f"/out:{out_app}",
         *[f"/r:{r}" for r in winrt_refs],
         f"/r:{os.path.join(fw_dir, 'System.Web.Extensions.dll')}",
@@ -172,9 +188,10 @@ def compile_release_binaries(repo_root: Path) -> Tuple[Path, Path]:
         "/platform:x64",
         "/target:winexe",
         f"/win32icon:{ico_path}",
+        *manifest_flag,
         f"/out:{out_setup}",
-        f"/resource:{out_app},DynamicIslandWin.Payload.exe",
-        f"/resource:{ico_path},DynamicIslandWin.Payload.ico",
+        f"/resource:{out_app},DynamicIslandWin.App.bin",
+        f"/resource:{ico_path},DynamicIslandWin.App.ico",
         f"/r:{os.path.join(fw_dir, 'System.Windows.Forms.dll')}",
         f"/r:{os.path.join(fw_dir, 'System.Drawing.dll')}",
         str(repo_root / "NativeInstaller.cs"),
@@ -185,6 +202,11 @@ def compile_release_binaries(repo_root: Path) -> Tuple[Path, Path]:
 
     shutil.copy2(out_setup, out_legacy_setup)
     shutil.copy2(ico_path, rel_dir / "DynamicIslandWin.ico")
+
+    with zipfile.ZipFile(out_portable_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(out_app, arcname="DynamicIslandWin.exe")
+        if ico_path.is_file():
+            zf.write(ico_path, arcname="DynamicIslandWin.ico")
 
     # Best-effort copy to root workspace copies (ignore if currently locked by running exe)
     for src_f, dst_f in ((out_app, repo_root / "DynamicIslandWin.exe"), (out_setup, repo_root / "DynamicIslandWin_Setup.exe")):
@@ -238,12 +260,16 @@ def write_manifest_and_sums(
     rel_dir = repo_root / "release"
     sha_app = sha256_file(out_app)
     sha_setup = sha256_file(out_setup)
+    out_zip = rel_dir / "DynamicIslandWin_Portable.zip"
+    sha_zip = sha256_file(out_zip) if out_zip.is_file() else ""
 
     sums_text = (
         f"{sha_app}  DynamicIslandWin.exe\n"
         f"{sha_setup}  DynamicIslandWin_Setup.exe\n"
         f"{sha_setup}  DinamicIsland-Setup.exe\n"
     )
+    if sha_zip:
+        sums_text += f"{sha_zip}  DynamicIslandWin_Portable.zip\n"
     (rel_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8")
 
     manifest = {
@@ -271,7 +297,7 @@ def git_commit_and_push(repo_root: Path, version_str: str, create_tag: bool) -> 
 
     st = run_g(["status", "--porcelain"])
     if st.stdout.strip():
-        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "release/"], check=False)
+        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "app.manifest", "tools/publish_release.py", "release/"], check=False)
         run_g(["add", "-u"], check=False)
         staged = run_g(["diff", "--cached", "--name-only"])
         if staged.stdout.strip():

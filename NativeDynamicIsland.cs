@@ -30,12 +30,15 @@ using Windows.Storage.Streams;
 
 using System.Reflection;
 [assembly: AssemblyTitle("Dynamic Island for Windows 10/11")]
-[assembly: AssemblyDescription("Standalone Native 60 FPS Dynamic Island Overlay for Windows 10 & Windows 11")]
-[assembly: AssemblyProduct("Dynamic Island Studio")]
-[assembly: AssemblyCompany("DynamicIslandWin")]
-[assembly: AssemblyCopyright("Copyright © 2026")]
-[assembly: AssemblyVersion("3.7.1.0")]
-[assembly: AssemblyFileVersion("3.7.1.0")]
+[assembly: AssemblyDescription("Native High-FPS Dynamic Island Overlay for Windows 10 and Windows 11")]
+[assembly: AssemblyConfiguration("Release")]
+[assembly: AssemblyCompany("Miltanchik & Kayot (DynamicIslandWin)")]
+[assembly: AssemblyProduct("Dynamic Island for Windows")]
+[assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
+[assembly: AssemblyTrademark("Dynamic Island for Windows")]
+[assembly: AssemblyVersion("3.7.2.0")]
+[assembly: AssemblyFileVersion("3.7.2.0")]
+[assembly: AssemblyInformationalVersion("3.7.2")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -10330,7 +10333,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.7.1";
+        public const string CurrentVersionStr = "3.7.2";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
