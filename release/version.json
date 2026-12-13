@@ -1,8 +1,8 @@
 {
-  "version": "3.7.2",
+  "version": "3.7.3",
   "download_url": "https://raw.githubusercontent.com/Miltanchik/DynamicIsland/main/release/DynamicIslandWin_Setup.exe",
-  "sha256": "626e820400569b8be1d76771e3ff9fd656fc1c4c4bf153455da8a435b47f6454",
+  "sha256": "3421b76cb9fc2254a6c99b946068052e11be3280264f93d52a59c96d6204c497",
   "release_url": "https://github.com/Miltanchik/DynamicIsland/tree/main/release",
-  "published_at": "2026-12-11T16:38:37+03:00",
-  "changelog": "Dynamic Island v3.7.2:\nУстранение эвристических триггеров антивирусов и Opera Safe Browsing (v3.7.2):\n- Удалены вызовы DeleteFileW(\":Zone.Identifier\") (сигнатура обхода Mark-of-the-Web MITRE T1553.005) и устаревший COM-фоллбэк WScript.Shell из установщика NativeInstaller.cs (оставлен чистый нативный IShellLinkW).\n- Переименованы встроенные ресурсы установщика (убрано подозрительное слово Payload -> DynamicIslandWin.App.bin / DynamicIslandWin.App.ico) и исправлено отображение актуальной версии установщика.\n- Добавлен чистый Win32-манифест app.manifest (asInvoker, PerMonitorV2, совместимость Windows 10/11) и полные метаданные сборок (AssemblyTitle, Description, Company, Product, Copyright, Trademark, InformationalVersion) для обоих бинарников.\n- Добавлена сборка чистого портативного архива release/DynamicIslandWin_Portable.zip и его SHA-256 в release/SHA256SUMS.txt."
+  "published_at": "2026-12-13T21:47:19+03:00",
+  "changelog": "Dynamic Island v3.7.3:\nПеретаскивание игровых метрик по RAlt, настройка их прозрачности и шпаргалка хоткеев (v3.7.3):\n- Добавлено свободное перетаскивание окна игровых метрик по удержанию правого Alt (RAlt / VK_RMENU) в любую точку экрана с визуальной подсветкой, автосохранением позиции в конфиг, сбросом в центр по RAlt + СКМ и мгновенным возвратом в пассивный click-through режим (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) после отпускания.\n- Обеспечена корректная работа RAlt на любых раскладках (RU/EN/AltGr) со строгим игнорированием LAlt и LCtrl в играх и без конфликтов с RCtrl.\n- Добавлена настройка прозрачности окна игровых метрик от 20% до 100%: живой ползунок в разделе настроек «ЭКРАН И РЕЖИМЫ», интерактивная полоска в оверлее RCtrl и быстрая регулировка в игре через RAlt + колесо мыши (шаг ±5%) с аппаратной композицией без «лесенок» на шрифтах.\n- Добавлено окно-подсказка со всеми актуальными горячими клавишами и жестами в тёмном стиле острова (кнопка «?» в шапке настроек, кнопка «ВСЕ ХОТКЕИ (?)» и пункт «Горячие клавиши и жесты...» в меню трея, плавное открытие/закрытие по Esc или клику вне окна)."
 }
