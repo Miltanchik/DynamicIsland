@@ -36,9 +36,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island for Windows")]
 [assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
 [assembly: AssemblyTrademark("Dynamic Island for Windows")]
-[assembly: AssemblyVersion("3.7.4.0")]
-[assembly: AssemblyFileVersion("3.7.4.0")]
-[assembly: AssemblyInformationalVersion("3.7.4")]
+[assembly: AssemblyVersion("3.7.5.0")]
+[assembly: AssemblyFileVersion("3.7.5.0")]
+[assembly: AssemblyInformationalVersion("3.7.5")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -251,6 +251,7 @@ namespace DynamicIslandWin
         public bool hide_in_fullscreen { get; set; }
         public bool hide_on_video_playback { get; set; }
         public bool ignore_browser_video { get; set; }
+        public bool ignore_video_v375_applied { get; set; }
         public bool video_autohide_v36_applied { get; set; }
         public bool prefer_music_players { get; set; }
         public string default_music_player_id { get; set; }
@@ -337,7 +338,8 @@ namespace DynamicIslandWin
             enable_lctrl_resize = true;
             hide_in_fullscreen = false;
             hide_on_video_playback = true;
-            ignore_browser_video = false;
+            ignore_browser_video = true;
+            ignore_video_v375_applied = false;
             video_autohide_v36_applied = false;
             prefer_music_players = true;
             default_music_player_id = "";
@@ -394,6 +396,7 @@ namespace DynamicIslandWin
             {
                 var def = new IslandConfigData();
                 def.video_autohide_v36_applied = true;
+                def.ignore_video_v375_applied = true;
                 def.pinned_apps.Add(new PinnedAppItem { name = "Explorer", target_path = @"C:\Windows\explorer.exe", kind = "app" });
                 def.pinned_apps.Add(new PinnedAppItem { name = "Notepad", target_path = @"C:\Windows\System32\notepad.exe", kind = "app" });
                 def.pinned_apps.Add(new PinnedAppItem { name = "TaskMgr", target_path = @"C:\Windows\System32\Taskmgr.exe", kind = "app" });
@@ -468,6 +471,12 @@ namespace DynamicIslandWin
                 {
                     cfg.hide_on_video_playback = true;
                     cfg.video_autohide_v36_applied = true;
+                    dirtyMigration = true;
+                }
+                if (!cfg.ignore_video_v375_applied)
+                {
+                    cfg.ignore_browser_video = true;
+                    cfg.ignore_video_v375_applied = true;
                     dirtyMigration = true;
                 }
                 if (cfg.liked_tracks != null && cfg.liked_tracks.Count > 0)
@@ -1774,7 +1783,9 @@ namespace DynamicIslandWin
             if (p.EndsWith(".exe", StringComparison.Ordinal)) p = p.Substring(0, p.Length - 4);
             if (!BrowserProcessStems.Contains(p)) return false;
             if (string.IsNullOrEmpty(browserAppId)) return true;
-            string a = browserAppId.ToLowerInvariant();
+            string resolvedHex = MultiPlayerMediaController.ResolveHexAumid(browserAppId, "");
+            string effAppId = !string.IsNullOrEmpty(resolvedHex) ? resolvedHex : browserAppId;
+            string a = effAppId.ToLowerInvariant();
             string aStem = a.EndsWith(".exe", StringComparison.Ordinal) ? a.Substring(0, a.Length - 4) : a;
             if (a.Contains("opera")) return p == "opera" || p == "opera_gx";
             if (a.Contains("msedge") || a.Contains("microsoftedge") || aStem == "edge") return p == "msedge";
@@ -2042,6 +2053,7 @@ namespace DynamicIslandWin
         public int ProcessId = 0;
         public string ExecutablePath = "";
         public bool HasRealMetadata = false;
+        public string RawTrackKey = "";
 
         public double GetLivePositionSec()
         {
@@ -2432,6 +2444,34 @@ namespace DynamicIslandWin
             }
         }
 
+        public static bool HasVideoFileExtension(string title)
+        {
+            if (string.IsNullOrWhiteSpace(title)) return false;
+            string tLow = title.Trim().ToLowerInvariant();
+            return tLow.EndsWith(".mp4", StringComparison.Ordinal) || tLow.EndsWith(".mkv", StringComparison.Ordinal) ||
+                   tLow.EndsWith(".avi", StringComparison.Ordinal) || tLow.EndsWith(".webm", StringComparison.Ordinal) ||
+                   tLow.EndsWith(".mov", StringComparison.Ordinal) || tLow.EndsWith(".wmv", StringComparison.Ordinal) ||
+                   tLow.EndsWith(".m4v", StringComparison.Ordinal) || tLow.EndsWith(".flv", StringComparison.Ordinal) ||
+                   tLow.EndsWith(".ts", StringComparison.Ordinal) || tLow.EndsWith(".3gp", StringComparison.Ordinal);
+        }
+
+        public static bool IsLocalVideoSession(string appId, bool smtcTypeVideo, bool smtcTypeMusic, string title)
+        {
+            string resolved = MultiPlayerMediaController.ResolveHexAumid(appId, title);
+            string effId = !string.IsNullOrEmpty(resolved) ? resolved : (appId ?? "");
+            if (MultiPlayerMediaController.IsPureMusicOnlyApp(effId))
+                return false;
+            if (smtcTypeVideo)
+                return true;
+            if (HasVideoFileExtension(title))
+                return true;
+            if (MultiPlayerMediaController.IsStrictVideoOnlyApp(effId))
+                return true;
+            if (MultiPlayerMediaController.IsDedicatedVideoApp(effId) && !smtcTypeMusic)
+                return true;
+            return false;
+        }
+
         public static bool ShouldDisplayCompactMedia(bool hasNativeSession, string title, bool hasCover)
         {
             if (!hasNativeSession) return false;
@@ -2471,20 +2511,384 @@ namespace DynamicIslandWin
         private static readonly string[] PureMusicOnlyKeywords = new string[]
         {
             "яндекс", "yandexmusic", "yandex.music", "spotify", "aimp", "foobar",
-            "itunes", "applemusic", "zunemusic", "music.ui", "deezer", "tidal",
+            "itunes", "applemusic", "deezer", "tidal",
             "soundcloud", "vkmusic", "vk music", "winamp", "musicbee"
         };
 
         private static readonly string[] DedicatedVideoAppKeywords = new string[]
         {
-            "vlc", "mpv", "mpc-hc", "mpc-be", "potplayer", "kmplayer",
-            "gom", "zunevideo", "video.ui", "smplayer"
+            "vlc", "mpv", "mpvnet", "mpc-hc", "mpc-be", "potplayer", "kmplayer",
+            "gom", "zunevideo", "video.ui", "smplayer", "microsoft.windows.photos",
+            "photos", "wmplayer", "windowsmediaplayer", "ffplay", "screenbox",
+            "acgplayer", "movies & tv", "кино и тв"
         };
+
+        private static readonly string[] StrictVideoOnlyKeywords = new string[]
+        {
+            "zunevideo", "video.ui", "microsoft.windows.photos", "photos", "movies & tv", "кино и тв"
+        };
+
+        private static readonly Dictionary<string, string> KnownHexAumids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "308046B0AF4A39CB", "Firefox" },
+            { "E7CF176E110C211B", "Firefox" },
+            { "6F193CCC56814779", "Firefox Nightly" },
+            { "CA9422711AE1A81C", "Firefox Developer" },
+            { "A0286619C820C147", "Firefox Beta" },
+            { "308046B0AF4A39CC", "LibreWolf" },
+            { "73A6B88C0C313A0A", "Waterfox" },
+            { "B3589F59220C559B", "Zen" }
+        };
+
+        private static readonly object _hexCacheLock = new object();
+        private static bool _hexRegLoaded = false;
+        private static readonly Dictionary<string, string> _hexRegCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly object _procAliveLock = new object();
+        private static HashSet<string> _runningProcStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static int _runningProcStemsTick = 0;
+
+        private sealed class DismissedSessionEntry
+        {
+            public string TrackKey;
+            public bool WasPlaying;
+            public int DismissedTick;
+        }
+        private static readonly object _dismissLock = new object();
+        private static readonly Dictionary<string, DismissedSessionEntry> _dismissedSessions = new Dictionary<string, DismissedSessionEntry>(StringComparer.OrdinalIgnoreCase);
+
+        public static bool IsHexAumid(string appId)
+        {
+            if (string.IsNullOrWhiteSpace(appId)) return false;
+            string s = appId.Trim();
+            if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                s = s.Substring(0, s.Length - 4);
+            if (s.Length != 16) return false;
+            for (int i = 0; i < 16; i++)
+            {
+                char c = s[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
+        private static void EnsureHexRegistryCacheLoaded()
+        {
+            if (_hexRegLoaded) return;
+            lock (_hexCacheLock)
+            {
+                if (_hexRegLoaded) return;
+                _hexRegLoaded = true;
+                string[][] regTargets = new string[][]
+                {
+                    new[] { @"Software\Mozilla\Firefox\TaskBarIDs", "Firefox" },
+                    new[] { @"Software\Mozilla\Waterfox\TaskBarIDs", "Waterfox" },
+                    new[] { @"Software\Mozilla\LibreWolf\TaskBarIDs", "LibreWolf" },
+                    new[] { @"Software\Zen\TaskBarIDs", "Zen" },
+                    new[] { @"Software\Floorp\TaskBarIDs", "Floorp" }
+                };
+                RegistryKey[] roots = new[] { Registry.LocalMachine, Registry.CurrentUser };
+                foreach (var root in roots)
+                {
+                    foreach (var target in regTargets)
+                    {
+                        try
+                        {
+                            using (var key = root.OpenSubKey(target[0]))
+                            {
+                                if (key == null) continue;
+                                foreach (string valName in key.GetValueNames())
+                                {
+                                    string hash = key.GetValue(valName) as string;
+                                    if (!string.IsNullOrWhiteSpace(hash) && IsHexAumid(hash))
+                                    {
+                                        string label = target[1];
+                                        if (!string.IsNullOrWhiteSpace(valName))
+                                        {
+                                            string lowPath = valName.ToLowerInvariant();
+                                            if (lowPath.Contains("nightly")) label = "Firefox Nightly";
+                                            else if (lowPath.Contains("developer")) label = "Firefox Developer";
+                                            else if (lowPath.Contains("librewolf")) label = "LibreWolf";
+                                            else if (lowPath.Contains("waterfox")) label = "Waterfox";
+                                            else if (lowPath.Contains("floorp")) label = "Floorp";
+                                            else if (lowPath.Contains("zen")) label = "Zen";
+                                        }
+                                        if (!_hexRegCache.ContainsKey(hash.Trim()))
+                                            _hexRegCache[hash.Trim()] = label;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+
+        public static string ResolveHexAumid(string appId, string titleHint = "")
+        {
+            if (!IsHexAumid(appId)) return "";
+            string key = appId.Trim();
+            if (key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                key = key.Substring(0, key.Length - 4);
+
+            string mapped;
+            if (KnownHexAumids.TryGetValue(key, out mapped))
+                return mapped;
+
+            EnsureHexRegistryCacheLoaded();
+            lock (_hexCacheLock)
+            {
+                if (_hexRegCache.TryGetValue(key, out mapped))
+                    return mapped;
+            }
+
+            if (!string.IsNullOrWhiteSpace(titleHint))
+            {
+                string normHint = titleHint.Trim().ToLowerInvariant();
+                string prefix = normHint.Length > 18 ? normHint.Substring(0, 18) : normHint;
+                if (prefix.Length >= 3)
+                {
+                    try
+                    {
+                        uint selfPid = (uint)Process.GetCurrentProcess().Id;
+                        string foundStem = "";
+                        var sb = new StringBuilder(256);
+                        NativeWin32.EnumWindows((hWnd, lParam) =>
+                        {
+                            if (!NativeWin32.IsWindowVisible(hWnd)) return true;
+                            sb.Length = 0;
+                            if (NativeWin32.GetWindowText(hWnd, sb, 256) <= 0) return true;
+                            string wt = sb.ToString().Trim().ToLowerInvariant();
+                            if (wt.Contains(prefix))
+                            {
+                                uint pid;
+                                NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
+                                if (pid != 0 && pid != selfPid)
+                                {
+                                    string stem;
+                                    SystemSensors.TryQueryProcessPathFast(pid, out stem);
+                                    string sl = (stem ?? "").Trim().ToLowerInvariant();
+                                    if (!string.IsNullOrEmpty(sl) &&
+                                        sl != "explorer" && sl != "applicationframehost" && sl != "shellexperiencehost" &&
+                                        sl != "searchhost" && sl != "textinputhost" && sl != "dwm" && sl != "taskmgr" &&
+                                        sl != "notepad" && sl != "code" && sl != "cmd" && sl != "powershell")
+                                    {
+                                        bool isKnownMediaOrBrowser = CoreAudioBridge.BrowserProcessStems.Contains(sl) ||
+                                                                     IsDedicatedVideoApp(sl) || IsPureMusicOnlyApp(sl) ||
+                                                                     sl == "mediaplayer" || sl == "microsoft.media.player" || sl == "music.ui";
+                                        if (isKnownMediaOrBrowser)
+                                        {
+                                            foundStem = stem;
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                            return true;
+                        }, IntPtr.Zero);
+                        if (!string.IsNullOrEmpty(foundStem))
+                        {
+                            string friendly = FormatFriendlyAppName(foundStem);
+                            lock (_hexCacheLock) { _hexRegCache[key] = friendly; }
+                            return friendly;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return "";
+        }
+
+        public static bool ShouldDropSessionStatus(bool isBrowser, int pbStatus, bool hasRealMeta)
+        {
+            // SMTC PlaybackStatus: 0=Closed, 1=Opened, 2=Changing, 3=Stopped, 4=Playing, 5=Paused
+            if (pbStatus == 0 || pbStatus == 1 || pbStatus == 3)
+                return true;
+            if (isBrowser && pbStatus != 4 && pbStatus != 5)
+                return true;
+            if (pbStatus == 2 && !hasRealMeta)
+                return true;
+            return false;
+        }
+
+        public static void DismissSession(string appId, string trackKey, bool wasPlaying)
+        {
+            if (string.IsNullOrWhiteSpace(appId)) return;
+            lock (_dismissLock)
+            {
+                _dismissedSessions[appId.Trim()] = new DismissedSessionEntry
+                {
+                    TrackKey = trackKey ?? "",
+                    WasPlaying = wasPlaying,
+                    DismissedTick = Environment.TickCount
+                };
+            }
+            lock (_smtcLock)
+            {
+                if (string.Equals(_manualSelectedAppId, appId, StringComparison.OrdinalIgnoreCase))
+                    _manualSelectedAppId = "";
+            }
+        }
+
+        public static bool ShouldSuppressDismissedSession(string appId, string trackKey, bool isPlaying)
+        {
+            if (string.IsNullOrWhiteSpace(appId)) return false;
+            string normTrack = trackKey ?? "";
+            lock (_dismissLock)
+            {
+                DismissedSessionEntry entry;
+                if (!_dismissedSessions.TryGetValue(appId.Trim(), out entry) || entry == null)
+                    return false;
+
+                // Track changed -> release suppression so new track/file displays immediately
+                if (!string.Equals(entry.TrackKey, normTrack, StringComparison.Ordinal))
+                {
+                    _dismissedSessions.Remove(appId.Trim());
+                    return false;
+                }
+
+                // Transitioned from Paused -> Playing (user started playback again) -> release suppression
+                if (!entry.WasPlaying && isPlaying)
+                {
+                    _dismissedSessions.Remove(appId.Trim());
+                    return false;
+                }
+
+                // If dismissed while Playing and later paused, update WasPlaying=false so next Play releases it
+                if (entry.WasPlaying && !isPlaying)
+                    entry.WasPlaying = false;
+
+                return true;
+            }
+        }
+
+        public static void PruneDismissedSessions(HashSet<string> activeAppIds)
+        {
+            lock (_dismissLock)
+            {
+                if (_dismissedSessions.Count == 0) return;
+                if (activeAppIds == null || activeAppIds.Count == 0)
+                {
+                    _dismissedSessions.Clear();
+                    return;
+                }
+                var dead = new List<string>();
+                foreach (var kv in _dismissedSessions)
+                    if (!activeAppIds.Contains(kv.Key)) dead.Add(kv.Key);
+                for (int i = 0; i < dead.Count; i++) _dismissedSessions.Remove(dead[i]);
+            }
+        }
+
+        public static void ClearDismissedSession(string appId)
+        {
+            if (string.IsNullOrWhiteSpace(appId)) return;
+            lock (_dismissLock)
+            {
+                _dismissedSessions.Remove(appId.Trim());
+            }
+        }
+
+        public static void ResetDismissedSessions()
+        {
+            lock (_dismissLock) { _dismissedSessions.Clear(); }
+        }
+
+        private static bool IsKnownPlayerProcessAlive(string appId)
+        {
+            if (string.IsNullOrWhiteSpace(appId)) return false;
+            string resolved = ResolveHexAumid(appId, "");
+            string eff = (!string.IsNullOrEmpty(resolved) ? resolved : appId).Trim();
+            string low = eff.ToLowerInvariant();
+
+            var expectedStems = new List<string>();
+            if (low.Contains("zunemusic") || low.Contains("music.ui") || low.Contains("microsoft.media.player"))
+            {
+                expectedStems.Add("microsoft.media.player");
+                expectedStems.Add("mediaplayer");
+                expectedStems.Add("music.ui");
+            }
+            else if (low.Contains("zunevideo") || low.Contains("video.ui"))
+            {
+                expectedStems.Add("video.ui");
+                expectedStems.Add("microsoft.media.player");
+            }
+            else if (low.Contains("microsoft.windows.photos") || low.Contains("photos"))
+            {
+                expectedStems.Add("photos");
+                expectedStems.Add("photosapp");
+                expectedStems.Add("microsoft.photos");
+            }
+            else if (low.Contains("wmplayer") || low.Contains("windowsmediaplayer"))
+            {
+                expectedStems.Add("wmplayer");
+            }
+            else if (low.Contains("vlc")) expectedStems.Add("vlc");
+            else if (low.Contains("mpc-hc")) { expectedStems.Add("mpc-hc64"); expectedStems.Add("mpc-hc"); }
+            else if (low.Contains("mpc-be")) { expectedStems.Add("mpc-be64"); expectedStems.Add("mpc-be"); }
+            else if (low.Contains("potplayer")) { expectedStems.Add("potplayermini64"); expectedStems.Add("potplayermini"); expectedStems.Add("potplayer64"); expectedStems.Add("potplayer"); }
+            else if (low.Contains("mpv")) { expectedStems.Add("mpv"); expectedStems.Add("mpvnet"); }
+            else if (low.Contains("spotify")) expectedStems.Add("spotify");
+            else if (low.Contains("яндекс") || low.Contains("yandex")) { expectedStems.Add("яндекс музыка"); expectedStems.Add("yandexmusic"); expectedStems.Add("yandex.music"); expectedStems.Add("yandex music"); }
+            else if (low.Contains("aimp")) expectedStems.Add("aimp");
+            else if (low.Contains("foobar")) expectedStems.Add("foobar2000");
+            else if (low.Contains("musicbee")) expectedStems.Add("musicbee");
+            else if (low.Contains("itunes")) expectedStems.Add("itunes");
+            else if (low.Contains("applemusic")) { expectedStems.Add("applemusic"); expectedStems.Add("amplibraryagent"); }
+            else if (low.Contains("telegram")) expectedStems.Add("telegram");
+            else if (low.EndsWith(".exe", StringComparison.Ordinal) && !low.Contains("!"))
+            {
+                string stem = Path.GetFileNameWithoutExtension(low);
+                if (!string.IsNullOrEmpty(stem)) expectedStems.Add(stem);
+            }
+
+            // Unknown custom UWP AUMID without known exe stem -> rely on GetSessions() lifecycle
+            if (expectedStems.Count == 0) return true;
+
+            HashSet<string> stems;
+            int now = Environment.TickCount;
+            lock (_procAliveLock)
+            {
+                if (_runningProcStems.Count == 0 || unchecked(now - _runningProcStemsTick) >= 1500)
+                {
+                    var fresh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Process[] procs = null;
+                    try
+                    {
+                        procs = Process.GetProcesses();
+                        for (int i = 0; i < procs.Length; i++)
+                        {
+                            try
+                            {
+                                string pn = procs[i].ProcessName;
+                                if (!string.IsNullOrEmpty(pn)) fresh.Add(pn);
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                    finally { DisposeProcessArray(procs); }
+                    if (fresh.Count > 0)
+                    {
+                        _runningProcStems = fresh;
+                        _runningProcStemsTick = now;
+                    }
+                }
+                stems = _runningProcStems;
+            }
+            if (stems.Count == 0) return true;
+            for (int i = 0; i < expectedStems.Count; i++)
+                if (stems.Contains(expectedStems[i])) return true;
+            return false;
+        }
 
         public static bool IsBrowserAppId(string appIdOrName)
         {
             if (string.IsNullOrEmpty(appIdOrName)) return false;
-            string low = appIdOrName.ToLowerInvariant();
+            string resolved = ResolveHexAumid(appIdOrName, "");
+            string eff = !string.IsNullOrEmpty(resolved) ? resolved : appIdOrName;
+            string low = eff.ToLowerInvariant();
             if (low.Contains("yandexmusic") || low.Contains("yandex.music") || low.Contains("music.yandex") ||
                 low.Contains("яндекс музык") || low.Contains("ru.yandex.desktop.music"))
                 return false;
@@ -2503,16 +2907,28 @@ namespace DynamicIslandWin
         {
             if (string.IsNullOrEmpty(appIdOrName)) return false;
             if (IsBrowserAppId(appIdOrName)) return false;
-            string low = appIdOrName.ToLowerInvariant();
+            string resolved = ResolveHexAumid(appIdOrName, "");
+            string low = (!string.IsNullOrEmpty(resolved) ? resolved : appIdOrName).ToLowerInvariant();
             foreach (string m in PureMusicOnlyKeywords)
                 if (low.Contains(m)) return true;
+            return false;
+        }
+
+        public static bool IsStrictVideoOnlyApp(string appIdOrName)
+        {
+            if (string.IsNullOrEmpty(appIdOrName)) return false;
+            string resolved = ResolveHexAumid(appIdOrName, "");
+            string low = (!string.IsNullOrEmpty(resolved) ? resolved : appIdOrName).ToLowerInvariant();
+            foreach (string v in StrictVideoOnlyKeywords)
+                if (low.Contains(v)) return true;
             return false;
         }
 
         public static bool IsDedicatedVideoApp(string appIdOrName)
         {
             if (string.IsNullOrEmpty(appIdOrName)) return false;
-            string low = appIdOrName.ToLowerInvariant();
+            string resolved = ResolveHexAumid(appIdOrName, "");
+            string low = (!string.IsNullOrEmpty(resolved) ? resolved : appIdOrName).ToLowerInvariant();
             foreach (string v in DedicatedVideoAppKeywords)
                 if (low.Contains(v)) return true;
             return false;
@@ -2635,7 +3051,14 @@ namespace DynamicIslandWin
         public static bool IsDedicatedMusicApp(string appIdOrName)
         {
             if (string.IsNullOrEmpty(appIdOrName)) return false;
+            if (IsHexAumid(appIdOrName))
+            {
+                string resolved = ResolveHexAumid(appIdOrName, "");
+                if (string.IsNullOrEmpty(resolved)) return false;
+                appIdOrName = resolved;
+            }
             if (IsBrowserAppId(appIdOrName)) return false;
+            if (IsDedicatedVideoApp(appIdOrName)) return false;
             string lower = appIdOrName.ToLowerInvariant();
             foreach (string kw in DedicatedPlayerKeywords)
                 if (lower.Contains(kw)) return true;
@@ -2644,21 +3067,42 @@ namespace DynamicIslandWin
 
         public static string FormatFriendlyAppName(string rawAppId)
         {
-            if (string.IsNullOrWhiteSpace(rawAppId)) return "System Media";
+            if (string.IsNullOrWhiteSpace(rawAppId)) return "Плеер";
             string clean = rawAppId.Trim();
             if (clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 clean = clean.Substring(0, clean.Length - 4);
+            if (IsHexAumid(clean))
+            {
+                string resolved = ResolveHexAumid(clean, "");
+                if (!string.IsNullOrEmpty(resolved))
+                    clean = resolved;
+                else
+                    return "Плеер";
+            }
             string lower = clean.ToLowerInvariant();
-            if (lower.Contains("яндекс") || lower.Contains("yandex")) return "Яндекс Музыка";
+            if (lower.Contains("яндекс") || lower.Contains("yandex")) return lower.Contains("browser") ? "Яндекс Браузер" : "Яндекс Музыка";
             if (lower.Contains("spotify")) return "Spotify";
             if (lower.Contains("aimp")) return "AIMP";
             if (lower.Contains("foobar")) return "foobar2000";
             if (lower.Contains("vlc")) return "VLC";
+            if (lower.Contains("mpc-hc")) return "MPC-HC";
+            if (lower.Contains("mpc-be")) return "MPC-BE";
+            if (lower.Contains("potplayer")) return "PotPlayer";
+            if (lower.Contains("mpv")) return "mpv";
             if (lower.Contains("chrome")) return "Chrome";
             if (lower.Contains("msedge") || lower.Contains("edge")) return "Edge";
-            if (lower.Contains("firefox")) return "Firefox";
+            if (lower.Contains("firefox")) return clean.IndexOf("Nightly", StringComparison.OrdinalIgnoreCase) >= 0 ? "Firefox Nightly" : "Firefox";
+            if (lower.Contains("librewolf")) return "LibreWolf";
+            if (lower.Contains("waterfox")) return "Waterfox";
+            if (lower.Contains("brave")) return "Brave";
+            if (lower.Contains("vivaldi")) return "Vivaldi";
             if (lower.Contains("opera")) return "Opera";
-            if (lower.Contains("zunemusic") || lower.Contains("music.ui")) return "Media Player";
+            if (lower == "zen" || lower.Contains("zen browser")) return "Zen";
+            if (lower == "arc") return "Arc";
+            if (lower.Contains("zunevideo") || lower.Contains("video.ui")) return "Кино и ТВ";
+            if (lower.Contains("microsoft.windows.photos") || lower.Contains("photos")) return "Фотографии";
+            if (lower.Contains("wmplayer") || lower.Contains("windowsmediaplayer")) return "Windows Media Player";
+            if (lower.Contains("zunemusic") || lower.Contains("music.ui") || lower.Contains("microsoft.media.player")) return "Media Player";
             if (lower.Contains("applemusic") || lower.Contains("itunes")) return "Apple Music";
             if (lower.Contains("telegram")) return "Telegram";
             if (clean.Contains("!"))
@@ -2666,7 +3110,7 @@ namespace DynamicIslandWin
                 string[] parts = clean.Split('!');
                 clean = parts[parts.Length - 1];
             }
-            return clean;
+            return IsHexAumid(clean) ? "Плеер" : clean;
         }
 
         private static GlobalSystemMediaTransportControlsSessionManager EnsureSmtcManager()
@@ -2787,23 +3231,36 @@ namespace DynamicIslandWin
                                 allRawSessions.Add(s);
                         }
                     }
-                    try
+                    // Never resurrect a closed/dropped session from GetCurrentSession() when GetSessions() already returned sessions;
+                    // only fall back to GetCurrentSession() if GetSessions() was empty AND it is actively Playing (4).
+                    if (allRawSessions.Count == 0)
                     {
-                        var curSes = mgr.GetCurrentSession();
-                        if (curSes != null && seenAppIds.Add(curSes.SourceAppUserModelId ?? ""))
-                            allRawSessions.Add(curSes);
+                        try
+                        {
+                            var curSes = mgr.GetCurrentSession();
+                            if (curSes != null)
+                            {
+                                var curPb = curSes.GetPlaybackInfo();
+                                int curSt = curPb != null ? (int)curPb.PlaybackStatus : 0;
+                                if (curSt == 4 && seenAppIds.Add(curSes.SourceAppUserModelId ?? ""))
+                                    allRawSessions.Add(curSes);
+                            }
+                        }
+                        catch { }
                     }
-                    catch { }
 
                     _sessionsListDirty = false;
                     _lastSessionListRebuildTick = nowTick;
 
-                    // Prune closed sessions from cache and browser preview tracker
+                    // Immediately prune closed/vanished sessions from cache, browser preview tracker, and dismissed list
                     if (!sideEffectFreeProbe)
+                    {
                         BrowserMediaFilter.PruneStaleSessions(seenAppIds);
+                        PruneDismissedSessions(seenAppIds);
+                    }
                     lock (_smtcLock)
                     {
-                        if (_sessionCache.Count > seenAppIds.Count + 2)
+                        if (_sessionCache.Count > 0)
                         {
                             var deadKeys = new List<string>();
                             foreach (var kv in _sessionCache)
@@ -2817,7 +3274,6 @@ namespace DynamicIslandWin
                         var s = allRawSessions[sIdx];
                         if (s == null) continue;
                         string appId = s.SourceAppUserModelId ?? "SystemPlayer";
-                        bool isBrowserSession = IsBrowserAppId(appId);
 
                         CachedSmtcSession entry;
                         lock (_smtcLock)
@@ -2834,8 +3290,11 @@ namespace DynamicIslandWin
                         int pbStatus = pb != null ? (int)pb.PlaybackStatus : 0; // 0=Closed, 1=Opened, 2=Changing, 3=Stopped, 4=Playing, 5=Paused
                         bool isPlaying = (pbStatus == 4);
 
-                        // Drop dead/closed sessions immediately and clear stale cached metadata
-                        if (pbStatus == 0 || (isBrowserSession && pbStatus != 4 && pbStatus != 5))
+                        string resolvedHexPre = ResolveHexAumid(appId, entry.Title);
+                        bool isBrowserSession = IsBrowserAppId(!string.IsNullOrEmpty(resolvedHexPre) ? resolvedHexPre : appId);
+
+                        // Drop Closed (0), Opened (1), Stopped (3), and non-active browser states immediately & clear stale cache
+                        if (ShouldDropSessionStatus(isBrowserSession, pbStatus, !string.IsNullOrEmpty(entry.Title)))
                         {
                             if (!sideEffectFreeProbe)
                             {
@@ -2845,12 +3304,27 @@ namespace DynamicIslandWin
                                 entry.SmtcTypeVideo = false;
                                 entry.SmtcTypeMusic = false;
                                 entry.PropsDirty = true;
+                                if (pbStatus == 0 || pbStatus == 1 || pbStatus == 3)
+                                    ClearDismissedSession(appId);
                                 if (isBrowserSession)
                                 {
                                     bool dummyHide;
                                     BrowserMediaFilter.EvaluateBrowserSession(appId, "", pbStatus, false, audioBridge != null, true, ignoreBrowserVideo, nowTick, out dummyHide);
                                 }
                             }
+                            continue;
+                        }
+
+                        // If a local player is Paused (5) and its backing process has already exited, drop stale zombie session
+                        if (!isBrowserSession && !isPlaying && !sideEffectFreeProbe && !IsKnownPlayerProcessAlive(appId))
+                        {
+                            entry.Title = "";
+                            entry.Artist = "";
+                            entry.ThumbnailRef = null;
+                            entry.SmtcTypeVideo = false;
+                            entry.SmtcTypeMusic = false;
+                            entry.PropsDirty = true;
+                            ClearDismissedSession(appId);
                             continue;
                         }
 
@@ -2907,8 +3381,19 @@ namespace DynamicIslandWin
                         string title = entry.Title;
                         string artist = entry.Artist;
 
+                        // Re-evaluate hex-AUMID with fetched title hint so unknown browser/player hex IDs resolve cleanly
+                        if (IsHexAumid(appId))
+                        {
+                            string resolvedPost = ResolveHexAumid(appId, title);
+                            if (!string.IsNullOrEmpty(resolvedPost))
+                                isBrowserSession = IsBrowserAppId(resolvedPost);
+                        }
+
+                        // Drop local Changing(2) session if after fetch it still has no metadata
+                        if (ShouldDropSessionStatus(isBrowserSession, pbStatus, hasRealMeta))
+                            continue;
+
                         bool isPureMusic = IsPureMusicOnlyApp(appId);
-                        bool isDedVideo = IsDedicatedVideoApp(appId);
                         bool smtcTypeVideo = entry.SmtcTypeVideo;
                         bool smtcTypeMusic = entry.SmtcTypeMusic;
                         try
@@ -2942,10 +3427,7 @@ namespace DynamicIslandWin
                             title = FormatFriendlyAppName(appId);
                             artist = isPlaying ? "Воспроизведение" : "На паузе";
                         }
-                        else if (string.IsNullOrEmpty(artist))
-                        {
-                            artist = FormatFriendlyAppName(appId);
-                        }
+                        // Never copy raw AppId or DisplayAppName into Artist when SMTC Artist is empty!
 
                         double posSec = 0.0, durSec = 0.0;
                         try
@@ -2965,22 +3447,14 @@ namespace DynamicIslandWin
                         }
                         catch { }
 
-                        bool titleLooksVideoExt = false;
-                        if (!smtcTypeMusic && !isPureMusic && !string.IsNullOrEmpty(title))
-                        {
-                            string tlLow = title.ToLowerInvariant();
-                            if (tlLow.EndsWith(".mp4") || tlLow.EndsWith(".mkv") || tlLow.EndsWith(".avi") ||
-                                tlLow.EndsWith(".webm") || tlLow.EndsWith(".mov") || tlLow.EndsWith(".wmv") || tlLow.EndsWith(".m4v"))
-                                titleLooksVideoExt = true;
-                        }
-
                         bool winTitleMatched = false;
                         string browserWinHint = isBrowserSession ? SystemSensors.GetBrowserWindowTitleHint(appId, entry.Title, out winTitleMatched) : "";
                         string trackKey = (entry.Title ?? "") + "::" + (entry.Artist ?? "");
                         bool isBrowserVideo = isBrowserSession && (sideEffectFreeProbe
                             ? BrowserMediaFilter.IsBrowserVideoSessionMatched(true, smtcTypeVideo, smtcTypeMusic, entry.Title, entry.Artist, browserWinHint, winTitleMatched)
                             : BrowserMediaFilter.ResolveAndLatchBrowserVideoClass(appId, trackKey, smtcTypeVideo, smtcTypeMusic, entry.Title, entry.Artist, browserWinHint, winTitleMatched));
-                        bool isVideoSession = !isPureMusic && (smtcTypeVideo || isDedVideo || titleLooksVideoExt || isBrowserVideo);
+                        bool isLocalVideo = !isBrowserSession && BrowserMediaFilter.IsLocalVideoSession(appId, smtcTypeVideo, smtcTypeMusic, title);
+                        bool isVideoSession = !isPureMusic && (isBrowserSession ? isBrowserVideo : isLocalVideo);
 
                         if (isBrowserSession && !sideEffectFreeProbe)
                         {
@@ -3007,9 +3481,16 @@ namespace DynamicIslandWin
                         }
                         else if (!isBrowserSession && !sideEffectFreeProbe)
                         {
+                            // Keep hide_on_video_playback accurate even when local video is ignored in Island UI
                             if (isPlaying && isVideoSession)
                                 foundSmtcVideoPlaying = true;
+
+                            if (ignoreBrowserVideo && isVideoSession)
+                                continue;
                         }
+
+                        if (!sideEffectFreeProbe && ShouldSuppressDismissedSession(appId, trackKey, isPlaying))
+                            continue;
 
                         var snap = new MediaSessionSnapshot
                         {
@@ -3026,7 +3507,8 @@ namespace DynamicIslandWin
                             DurationSec = durSec,
                             SampledAtUtc = DateTime.UtcNow,
                             NativeSession = s,
-                            HasRealMetadata = hasRealMeta
+                            HasRealMetadata = hasRealMeta,
+                            RawTrackKey = trackKey
                         };
                         string cachedExe;
                         lock (_exeCacheLock)
@@ -3703,8 +4185,10 @@ namespace DynamicIslandWin
             if (snap == null) return;
 
             string rawAppId = (snap.AppId ?? "").Trim();
-            string appLow = (rawAppId + " " + (snap.DisplayAppName ?? "")).ToLowerInvariant();
-            string stem = rawAppId;
+            string resolvedHex = ResolveHexAumid(rawAppId, snap.Title);
+            string effAppId = !string.IsNullOrEmpty(resolvedHex) ? resolvedHex : rawAppId;
+            string appLow = (effAppId + " " + (snap.DisplayAppName ?? "")).ToLowerInvariant();
+            string stem = effAppId;
             if (stem.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 stem = stem.Substring(0, stem.Length - 4);
             string bangTail = "";
@@ -11070,7 +11554,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.7.4";
+        public const string CurrentVersionStr = "3.7.5";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -12804,6 +13288,7 @@ namespace DynamicIslandWin
         private readonly Font _fLabel = new Font("Segoe UI Semibold", 11.7f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _fSub = new Font("Segoe UI", 10.4f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _fChip = new Font("Segoe UI Semibold", 10.6f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private readonly Font _fChipCompact = new Font("Segoe UI Semibold", 9.0f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _fMonoBig = new Font("Consolas", 14.6f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _fMonoVal = new Font("Consolas", 12.2f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _fMonoTiny = new Font("Consolas", 10.1f, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -12909,7 +13394,7 @@ namespace DynamicIslandWin
             {
                 _activeTab = 1; _inspectorSubMode = 2;
             }
-            else if (lq.Contains("плеер") || lq.Contains("муз") || lq.Contains("облож") || lq.Contains("лайк") || lq.Contains("брауз") || lq.Contains("игнор") || lq.Contains("ютуб") || lq.Contains("youtube") || lq.Contains("видео") || lq.Contains("twitch") || lq.Contains("rutube"))
+            else if (lq.Contains("плеер") || lq.Contains("муз") || lq.Contains("облож") || lq.Contains("лайк") || lq.Contains("брауз") || lq.Contains("игнор") || lq.Contains("ютуб") || lq.Contains("youtube") || lq.Contains("видео") || lq.Contains("twitch") || lq.Contains("rutube") || lq.Contains("файл") || lq.Contains("mp4") || lq.Contains("mkv") || lq.Contains("локальн"))
             {
                 _activeTab = 1; _inspectorSubMode = 1;
             }
@@ -13488,8 +13973,12 @@ namespace DynamicIslandWin
                 g.DrawPath(rPen, rp);
             }
 
+            var labelRc = new RectangleF(rowRc.X + 8f, rowRc.Y, rowRc.Width - 94f, rowRc.Height);
+            Font lblFont = _fChip;
+            if (g.MeasureString(label, _fChip, 1000, _sfLeft).Width > labelRc.Width)
+                lblFont = _fChipCompact;
             using (var lb = new SolidBrush(value ? ColTextMain : ColTextMuted))
-                g.DrawString(label, _fChip, lb, new RectangleF(rowRc.X + 9f, rowRc.Y, rowRc.Width - 98f, rowRc.Height), _sfLeft);
+                g.DrawString(label, lblFont, lb, labelRc, _sfLeft);
 
             // Rigid Segmented Switch: [ OFF | ● ON ]
             float segW = 78f;
@@ -14649,7 +15138,7 @@ namespace DynamicIslandWin
                     "ПРИОРИТЕТ ЯНДЕКС / SPOTIFY", _cfg.prefer_music_players, v => _cfg.prefer_music_players = v);
                 iy += 33f;
                 DrawSegmentedToggle(g, new RectangleF(sx, iy, iw, 28f),
-                    "ИГНОРИРОВАТЬ ВИДЕО ИЗ БРАУЗЕРА", _cfg.ignore_browser_video, v => _cfg.ignore_browser_video = v);
+                    "ИГНОРИРОВАТЬ ВИДЕО (БРАУЗЕР И ФАЙЛЫ)", _cfg.ignore_browser_video, v => _cfg.ignore_browser_video = v);
                 iy += 33f;
                 DrawSegmentedToggle(g, new RectangleF(sx, iy, iw, 28f),
                     "СКРЫВАТЬ ОСТРОВ ПРИ ПРОСМОТРЕ ВИДЕО", _cfg.hide_on_video_playback, v => _cfg.hide_on_video_playback = v);
@@ -15321,7 +15810,7 @@ namespace DynamicIslandWin
             try { _stageVsync.Dispose(); } catch { }
             try { _stageTimer.Stop(); _stageTimer.Dispose(); } catch { }
             try { _stageBgPreview.Dispose(); } catch { }
-            try { _fConsoleBrand.Dispose(); _fBentoHeader.Dispose(); _fLabel.Dispose(); _fSub.Dispose(); _fChip.Dispose(); _fMonoBig.Dispose(); _fMonoVal.Dispose(); _fMonoTiny.Dispose(); } catch { }
+            try { _fConsoleBrand.Dispose(); _fBentoHeader.Dispose(); _fLabel.Dispose(); _fSub.Dispose(); _fChip.Dispose(); _fChipCompact.Dispose(); _fMonoBig.Dispose(); _fMonoVal.Dispose(); _fMonoTiny.Dispose(); } catch { }
             try { _sfLeft.Dispose(); _sfCenter.Dispose(); _sfRight.Dispose(); } catch { }
             try { if (_inlineBox != null && _inlineBox.Font != null) _inlineBox.Font.Dispose(); } catch { }
             try { if (Icon != null) { Icon oldIco = Icon; Icon = null; oldIco.Dispose(); } } catch { }
@@ -17783,7 +18272,9 @@ namespace DynamicIslandWin
                             activeSnap.IsPlaying &&
                             _mode != IslandMode.Expanded)
                         {
-                            _pendingLiveActivityBanner = activeSnap.Title + " — " + activeSnap.Artist;
+                            _pendingLiveActivityBanner = string.IsNullOrEmpty(activeSnap.Artist)
+                                ? activeSnap.Title
+                                : (activeSnap.Title + " — " + activeSnap.Artist);
                         }
                         _lastTrackSignature = sig;
 
@@ -18246,7 +18737,10 @@ namespace DynamicIslandWin
                 }
                 else if (e.Button == MouseButtons.Right)
                 {
-                    OpenSettingsDialog();
+                    if (HasActiveMediaSession())
+                        ShowCompactContextMenu(PointToScreen(e.Location));
+                    else
+                        OpenSettingsDialog();
                 }
                 else if (e.Button == MouseButtons.Middle)
                 {
@@ -19219,6 +19713,105 @@ namespace DynamicIslandWin
             ShowTrackedContextMenu(menu, screenPt);
         }
 
+        public bool HasActiveMediaSession()
+        {
+            lock (_stateLock)
+            {
+                return _currentMedia != null && _currentMedia.NativeSession != null;
+            }
+        }
+
+        public void ClearCurrentMediaSession()
+        {
+            string dismissedAppId = "";
+            string dismissedTrackKey = "";
+            bool dismissedWasPlaying = false;
+
+            lock (_stateLock)
+            {
+                if (_currentMedia != null && _currentMedia.NativeSession != null)
+                {
+                    dismissedAppId = _currentMedia.AppId ?? "";
+                    dismissedTrackKey = !string.IsNullOrEmpty(_currentMedia.RawTrackKey)
+                        ? _currentMedia.RawTrackKey
+                        : ((_currentMedia.Title ?? "") + "::" + (_currentMedia.Artist ?? ""));
+                    dismissedWasPlaying = _currentMedia.IsPlaying;
+                }
+
+                if (!string.IsNullOrEmpty(dismissedAppId))
+                {
+                    var remaining = new List<MediaSessionSnapshot>();
+                    if (_allPlayers != null)
+                    {
+                        for (int i = 0; i < _allPlayers.Count; i++)
+                        {
+                            var p = _allPlayers[i];
+                            if (p != null && !string.Equals(p.AppId, dismissedAppId, StringComparison.OrdinalIgnoreCase))
+                                remaining.Add(p);
+                        }
+                    }
+                    _allPlayers = remaining;
+                    if (remaining.Count > 0)
+                    {
+                        int bestIdx = 0;
+                        int bestScore = int.MinValue;
+                        for (int i = 0; i < remaining.Count; i++)
+                        {
+                            int sc = (remaining[i].IsPlaying ? 1000 : 0) + (_config.prefer_music_players && remaining[i].IsDedicatedPlayer ? 450 : 0);
+                            if (sc > bestScore) { bestScore = sc; bestIdx = i; }
+                        }
+                        _currentMedia = remaining[bestIdx];
+                        _currentPlayerIdx = bestIdx;
+                    }
+                    else
+                    {
+                        _currentMedia = new MediaSessionSnapshot();
+                        _currentPlayerIdx = 0;
+                    }
+                }
+                else
+                {
+                    _allPlayers = new List<MediaSessionSnapshot>();
+                    _currentMedia = new MediaSessionSnapshot();
+                    _currentPlayerIdx = 0;
+                }
+
+                _lastTrackSignature = "";
+                _lastLikeSyncSig = "";
+            }
+
+            if (!string.IsNullOrEmpty(dismissedAppId))
+                MultiPlayerMediaController.DismissSession(dismissedAppId, dismissedTrackKey, dismissedWasPlaying);
+
+            _optimisticPlayStateUntilTick = 0;
+            _forceImmediatePoll = true;
+            _bgStateDirty = true;
+            _bgWakeEvent.Set();
+            WakeRenderLoop();
+            RenderLayeredFrame();
+        }
+
+        private void ShowCompactContextMenu(Point screenPt)
+        {
+            MediaSessionSnapshot cur;
+            lock (_stateLock) { cur = _currentMedia; }
+            if (cur == null || cur.NativeSession == null)
+            {
+                OpenSettingsDialog();
+                return;
+            }
+            var menu = new IslandContextMenuForm();
+            menu.AddItem("Очистить текущую сессию", () => ClearCurrentMediaSession(), true, "trash");
+            menu.AddItem("Открыть окно плеера (" + cur.DisplayAppName + ")", () =>
+            {
+                MultiPlayerMediaController.ActivatePlayerWindowAsync(cur);
+            }, false, "open");
+            menu.AddItem("Выбрать / запустить плеер...", () => ShowPlayerSelectionMenu(screenPt), false, "note");
+            menu.AddSeparator();
+            menu.AddItem("Пульт настроек...", () => OpenSettingsDialog(), false, "gear");
+            ShowTrackedContextMenu(menu, screenPt);
+        }
+
         private void ShowPlayerSelectionMenu(Point screenPt)
         {
             if (_allPlayers == null || _allPlayers.Count == 0 || _currentMedia == null || _currentMedia.NativeSession == null)
@@ -19232,6 +19825,7 @@ namespace DynamicIslandWin
             {
                 MultiPlayerMediaController.ActivatePlayerWindowAsync(_currentMedia);
             }, false, "open");
+            menu.AddItem("Очистить текущую сессию", () => ClearCurrentMediaSession(), true, "trash");
             menu.AddSeparator();
             menu.AddHeader("Активные плееры");
 
@@ -19889,7 +20483,7 @@ namespace DynamicIslandWin
                                     for (int pi = 0; pi < _allPlayers.Count; pi++)
                                     {
                                         var p = _allPlayers[pi];
-                                        if (p != null && !p.IsBrowserVideo)
+                                        if (p != null && !p.IsBrowserVideo && !p.IsVideoPlayback)
                                             remaining.Add(p);
                                     }
                                     if (remaining.Count != _allPlayers.Count)
@@ -19902,7 +20496,7 @@ namespace DynamicIslandWin
                                             _lastTrackSignature = "";
                                             _lastLikeSyncSig = "";
                                         }
-                                        else if (_currentMedia == null || _currentMedia.IsBrowserVideo)
+                                        else if (_currentMedia == null || _currentMedia.IsBrowserVideo || _currentMedia.IsVideoPlayback)
                                         {
                                             _currentMedia = remaining[0];
                                             _currentPlayerIdx = 0;
@@ -19924,7 +20518,7 @@ namespace DynamicIslandWin
                                         }
                                     }
                                 }
-                                else if (_currentMedia != null && _currentMedia.IsBrowserVideo)
+                                else if (_currentMedia != null && (_currentMedia.IsBrowserVideo || _currentMedia.IsVideoPlayback))
                                 {
                                     _currentMedia = new MediaSessionSnapshot();
                                     _currentPlayerIdx = 0;
@@ -21154,10 +21748,18 @@ namespace DynamicIslandWin
                     if (txtW >= 28f)
                     {
                         float midY = pill.Top + pill.Height / 2f;
-                        var titleRc = new RectangleF(txtX, midY - 12.5f, txtW, 13.5f);
-                        var artistRc = new RectangleF(txtX, midY - 0.5f, txtW, 12.5f);
-                        DrawContrastText(g, string.IsNullOrEmpty(songTitle) ? "Музыка" : songTitle, _fontSmall, Color.FromArgb(alpha, 252, 252, 255), titleRc, _sfLeft);
-                        DrawContrastText(g, string.IsNullOrEmpty(songArtist) ? media.DisplayAppName : songArtist, _fontSmall, Color.FromArgb((int)(alpha * 0.96f), 226, 230, 243), artistRc, _sfLeft);
+                        if (string.IsNullOrEmpty(songArtist))
+                        {
+                            var singleRc = new RectangleF(txtX, midY - 7f, txtW, 14f);
+                            DrawContrastText(g, string.IsNullOrEmpty(songTitle) ? "Музыка" : songTitle, _fontSmall, Color.FromArgb(alpha, 252, 252, 255), singleRc, _sfLeft);
+                        }
+                        else
+                        {
+                            var titleRc = new RectangleF(txtX, midY - 12.5f, txtW, 13.5f);
+                            var artistRc = new RectangleF(txtX, midY - 0.5f, txtW, 12.5f);
+                            DrawContrastText(g, string.IsNullOrEmpty(songTitle) ? "Музыка" : songTitle, _fontSmall, Color.FromArgb(alpha, 252, 252, 255), titleRc, _sfLeft);
+                            DrawContrastText(g, songArtist, _fontSmall, Color.FromArgb((int)(alpha * 0.96f), 226, 230, 243), artistRc, _sfLeft);
+                        }
                     }
                 }
             }
@@ -21840,7 +22442,7 @@ namespace DynamicIslandWin
                 DrawContrastText(g, expMedia != null ? expMedia.Title : "", _fontTitle, colWhite, titleRc, _sfLeft);
                 DrawContrastText(g, expMedia != null ? expMedia.Artist : "", _fontSub, colMuted, artistRc, _sfLeft);
 
-                _rcSongClickZone = new RectangleF(inX, titleRc.Y, (_rcLikeBtn.Left - 6f) - inX, line2H + line3H);
+                _rcSongClickZone = new RectangleF(inX, inY, (_rcLikeBtn.Left - 6f) - inX, covSz);
 
                 bool likedNow = IsCurrentTrackLiked();
                 g.FillEllipse(brControl, _rcLikeBtn);
@@ -22574,6 +23176,8 @@ namespace DynamicIslandWin
                     try { if (_trayMenu != null && !_trayMenu.IsDisposed) _trayMenu.RequestClose(); } catch { }
                     var tm = new IslandContextMenuForm();
                     tm.AddItem("Раскрыть островок", () => mainForm.ExpandIsland(), false, "open");
+                    if (mainForm.HasActiveMediaSession())
+                        tm.AddItem("Очистить текущую сессию", () => mainForm.ClearCurrentMediaSession(), true, "trash");
                     tm.AddItem("Пульт настроек (Kinetic Stage & Deck)...", () => mainForm.OpenSettingsDialog(), false, "gear");
                     tm.AddItem("Горячие клавиши и жесты...", () => mainForm.ShowHotkeysDialog(null), false, "keyboard");
                     tm.AddItem("Обновить программу (проверить обновления)...", () => mainForm.ShowUpdateDialog(true, null), false, "refresh");

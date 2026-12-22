@@ -22,9 +22,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Dynamic Island for Windows")]
 [assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
 [assembly: AssemblyTrademark("Dynamic Island for Windows")]
-[assembly: AssemblyVersion("3.7.4.0")]
-[assembly: AssemblyFileVersion("3.7.4.0")]
-[assembly: AssemblyInformationalVersion("3.7.4")]
+[assembly: AssemblyVersion("3.7.5.0")]
+[assembly: AssemblyFileVersion("3.7.5.0")]
+[assembly: AssemblyInformationalVersion("3.7.5")]
 
 namespace DynamicIslandSetup
 {

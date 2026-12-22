@@ -1,24 +1,30 @@
-# PLAN.md — План реализации v3.7.4
+# PLAN.md — План реализации v3.7.5
 
-1. **Протокол и память проекта:** зафиксировать `AGENTS.md`, `SPEC.md`, `PLAN.md`, `PROGRESS.md`, синхронизировать `.cursorrules`, `CLAUDE.md`, `GEMINI.md` и стейджинг в `tools/publish_release.py`.
-2. **TDD (красные автотесты):** создать `tests/DynamicIslandTests.cs` и `tools/run_tests.py`, покрывающие:
-   - отброс `Stopped`/`Closed`/`Opened`/`Changing` и неподтверждённых `Paused` браузерных сессий;
-   - блокировку тихого YouTube hover-preview (`Playing` без WASAPI-звука — даже дольше 5 сек);
-   - задержку подтверждения кратковременных (< 1200 мс) браузерных сессий со звуком и подтверждение после ≥ 1200 мс;
-   - сохранение подтверждённой браузерной сессии на `Paused` и мгновенную автоочистку при `Stopped`/`Closed` или смене трека;
-   - возврат к активному музыкальному плееру (Яндекс Музыка / Spotify) после остановки/игнорирования браузерного видео;
-   - работу `ignore_browser_video = true` (фильтрация YouTube/Twitch/Rutube/VK Видео и `MediaPlaybackType.Video`, пропуск YouTube Music / VK Музыки / SoundCloud / Яндекс Музыки / Spotify);
-   - работу `ignore_browser_video = false` (полноценное видео со звуком проходит, hover-preview всё равно отсеивается);
-   - сохранность конфига (`ignore_browser_video`, `game_metrics_opacity_pct`, `game_metrics_custom_pos`).
-   Запустить тесты на текущем коде (`v3.7.3`) и убедиться, что новые проверки падают.
+1. **Память проекта:** обновить `SPEC.md`, `PLAN.md`, `PROGRESS.md` под требования `v3.7.5`.
+2. **TDD (красные автотесты):** расширить `tests/DynamicIslandTests.cs` новыми тестами и обновить ожидание `ignore_browser_video = true` по новой спецификации:
+   - `IslandConfigData.ignore_browser_video` по умолчанию `true` + наличие `ignore_video_v375_applied` + JSON roundtrip;
+   - `MultiPlayerMediaController.IsHexAumid` и `ResolveHexAumid` (`308046B0AF4A39CB` → `Firefox`, браузер определяется корректно, нераспознанный hex не считается выделенной музыкой, `FormatFriendlyAppName` никогда не возвращает сырой hex);
+   - `BrowserMediaFilter.IsLocalVideoSession`: `MediaPlaybackType.Video`, `.mp4`/`.mkv`/`.mov`/`.avi`/`.webm` в `Microsoft.ZuneMusic` (Windows 11 Media Player), `Microsoft.ZuneVideo`, `Microsoft.Windows.Photos`, `VLC`, `MPC-HC`, `PotPlayer`, `wmplayer` → `true`; аудио в `Microsoft.ZuneMusic` / `Spotify` / `Яндекс Музыка` → `false`;
+   - `MultiPlayerMediaController.ShouldDropSessionStatus`: `Closed (0)`, `Stopped (3)`, `Opened (1)`, `Changing (2)` отбрасываются корректно;
+   - `MultiPlayerMediaController.DismissSession` / `ShouldSuppressDismissedSession`: скрытая сессия не возвращается на опросах, сбрасывается при смене трека или новом `Playing`.
+   Запустить `py -3 tools/run_tests.py` на текущем `v3.7.4` и подтвердить красные падения.
 3. **Реализация в `NativeDynamicIsland.cs`:**
-   - добавить `ignore_browser_video` в `IslandConfigData`;
-   - добавить `CoreAudioBridge.HasAudibleBrowserAudio(string browserAppId)` (проверка `AudioSessionStateActive`, `!Mute`, `Volume > 0.001`, `IAudioMeterInformation.GetPeakValue > 0.0005`);
-   - добавить детектор заголовков окон браузера `SystemSensors.GetBrowserWindowTitleHint(string browserAppId)`;
-   - реализовать `BrowserMediaFilter` (классификатор + state machine фильтрации превью) и подключить в `MultiPlayerMediaController.QueryAllPlayers` (с сохранением `SmtcVideoPlayingNow`/`SmtcBrowserPlayingNow` для `hide_on_video_playback`);
-   - очистить `PaintCompactHud` от «призрачной» карточки и замершей линии эквалайзера при `NativeSession == null`;
-   - добавить тумблер **«ИГНОРИРОВАТЬ ВИДЕО ИЗ БРАУЗЕРА»** в `SettingsForm` (вкладка 1 «МОДУЛИ ОСТРОВА» → «ПЛЕЕР») с мгновенным применением в `OpenSettingsDialog` -> `SettingsSaved`.
-4. **Проверка зелёных тестов (TDD):** собрать `v3.7.4` (`--no-push`) и прогнать `py -3 tools/run_tests.py` без изменения тестов — добиться 100% pass.
-5. **Независимое ревью:** запустить отдельного субагента-ревьюера без истории рассуждений для сверки `git diff` со `SPEC.md`. Исправить все найденные замечания.
-6. **Визуальная проверка UI и Windows Defender:** отрендерить реальные скриншоты `SettingsForm` (Tab 1 → «ПЛЕЕР») и компактного острова (пустой / с треком), проверить отсутствие перекрытий/обрезаний, прогнать `MpCmdRun.exe` по всем 4 артефактам.
-7. **Релиз `v3.7.4`:** обновить `README.md`, `PROGRESS.md`, `release/`, запушить в `main`, опубликовать тег `v3.7.4` + **GitHub Releases** с 6 ассетами и обновить локальное приложение без затирания `config.json`.
+   - `IslandConfigData` + `ConfigManager.Load`: `ignore_browser_video = true` по умолчанию + однократная миграция `ignore_video_v375_applied`.
+   - `MultiPlayerMediaController`:
+     - убрать `"zunemusic"` и `"music.ui"` из `PureMusicOnlyKeywords`, расширить `DedicatedVideoAppKeywords`;
+     - добавить `IsHexAumid`, `ResolveHexAumid` (карта + кэш реестра + окна/процессы) и подключить к `IsBrowserAppId`, `IsDedicatedVideoApp`, `IsDedicatedMusicApp`, `FormatFriendlyAppName`, `CoreAudioBridge.MatchesBrowserFamily`, `CollectCandidatePidsAndExe`;
+     - добавить `BrowserMediaFilter.IsLocalVideoSession` и `MultiPlayerMediaController.ShouldDropSessionStatus`;
+     - в `QueryAllPlayers`: не воскрешать удалённые сессии из `GetCurrentSession()`, сбрасывать `Closed`/`Stopped`/`Opened`/`Changing` и завершённые процессы на паузе, сразу чистить `_sessionCache`, не копировать `AppId`/`DisplayAppName` в пустой `Artist`, фильтровать локальные видео при `ignoreBrowserVideo == true` после обновления `foundSmtcVideoPlaying`, подавлять отклонённые пользователем сессии;
+     - добавить `DismissSession` / `ShouldSuppressDismissedSession` / `ResetDismissedSessions`.
+   - `DynamicIslandOverlayForm` и `Program.Main`:
+     - добавить `HasActiveMediaSession()` и `ClearCurrentMediaSession()`;
+     - добавить «Очистить текущую сессию» (`trash`, `isDestructive: true`) в `ShowPlayerSelectionMenu` (расширив ПКМ-зону на обложку), компактное ПКМ-меню при активной сессии и меню трея;
+     - чистый рендер компактного HUD при пустом `Artist` (вертикальное центрирование `Title` без дублирования/hex);
+     - в `OpenSettingsDialog -> SettingsSaved` мгновенно удалять `IsVideoPlayback || IsBrowserVideo`.
+   - `SettingsForm`: переименовать тумблер в «ИГНОРИРОВАТЬ ВИДЕО (БРАУЗЕР И ФАЙЛЫ)» и добавить ключевые слова в `RouteFilterQuery`.
+4. **Сборка и зелёные TDD-тесты:** собрать `v3.7.5` (`--no-push --update-local`), прогнать `py -3 tools/run_tests.py` до 100% pass без ослабления тестов.
+5. **Независимое ревью, визуальный рендер UI и Windows Defender:**
+   - субагент-ревьюер по `SPEC.md` → исправить все замечания;
+   - реальный рендер `SettingsForm` (Tab 1 → «ПЛЕЕР») и проверка влезания новой подписи;
+   - `MpCmdRun.exe -Scan -ScanType 3` по всем 4 артефактам (`0` угроз).
+6. **Релиз `v3.7.5`:** обновить `PROGRESS.md` и `README.md` (без упоминания и коммита локальных `assets/promo_*.mp4`), запушить в `main`, опубликовать тег `v3.7.5` в **GitHub Releases** и обновить локальное приложение без затирания `config.json`.
