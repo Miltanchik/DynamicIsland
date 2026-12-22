@@ -66,7 +66,17 @@
 
 <div align="center">
 
-https://github.com/user-attachments/assets/53f2b2b7-8033-47a6-a0eb-30f060b7d3dc
+<a href="https://github.com/Miltanchik/DynamicIsland/blob/main/assets/promo_github.mp4">
+  <img src="./assets/promo_preview.png" alt="Смотреть промо-ролик Dynamic Island for Windows (Full HD 60 FPS)" width="88%" />
+</a>
+
+<br />
+
+<sub>
+  <a href="https://github.com/Miltanchik/DynamicIsland/blob/main/assets/promo_github.mp4">▶ Смотреть промо-ролик (Full HD 60 FPS · 0:28)</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/Miltanchik/DynamicIsland/raw/main/assets/promo_github.mp4">Скачать .mp4 (8.74 МБ)</a>
+</sub>
 
 </div>
 

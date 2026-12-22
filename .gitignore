@@ -26,3 +26,4 @@ dist/
 # Ignore intermediate binaries in root and test outputs; keep ready-to-share installer & app in release/
 /*.exe
 tests/bin/
+assets/promo_tiktok.mp4
