@@ -27,3 +27,4 @@ dist/
 /*.exe
 tests/bin/
 assets/promo_tiktok.mp4
+assets/promo_github*.mp4
