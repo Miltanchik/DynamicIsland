@@ -1,30 +1,27 @@
-# PLAN.md — План реализации v3.7.5
+# PLAN.md — План реализации v4.0.0
 
-1. **Память проекта:** обновить `SPEC.md`, `PLAN.md`, `PROGRESS.md` под требования `v3.7.5`.
-2. **TDD (красные автотесты):** расширить `tests/DynamicIslandTests.cs` новыми тестами и обновить ожидание `ignore_browser_video = true` по новой спецификации:
-   - `IslandConfigData.ignore_browser_video` по умолчанию `true` + наличие `ignore_video_v375_applied` + JSON roundtrip;
-   - `MultiPlayerMediaController.IsHexAumid` и `ResolveHexAumid` (`308046B0AF4A39CB` → `Firefox`, браузер определяется корректно, нераспознанный hex не считается выделенной музыкой, `FormatFriendlyAppName` никогда не возвращает сырой hex);
-   - `BrowserMediaFilter.IsLocalVideoSession`: `MediaPlaybackType.Video`, `.mp4`/`.mkv`/`.mov`/`.avi`/`.webm` в `Microsoft.ZuneMusic` (Windows 11 Media Player), `Microsoft.ZuneVideo`, `Microsoft.Windows.Photos`, `VLC`, `MPC-HC`, `PotPlayer`, `wmplayer` → `true`; аудио в `Microsoft.ZuneMusic` / `Spotify` / `Яндекс Музыка` → `false`;
-   - `MultiPlayerMediaController.ShouldDropSessionStatus`: `Closed (0)`, `Stopped (3)`, `Opened (1)`, `Changing (2)` отбрасываются корректно;
-   - `MultiPlayerMediaController.DismissSession` / `ShouldSuppressDismissedSession`: скрытая сессия не возвращается на опросах, сбрасывается при смене трека или новом `Playing`.
-   Запустить `py -3 tools/run_tests.py` на текущем `v3.7.4` и подтвердить красные падения.
-3. **Реализация в `NativeDynamicIsland.cs`:**
-   - `IslandConfigData` + `ConfigManager.Load`: `ignore_browser_video = true` по умолчанию + однократная миграция `ignore_video_v375_applied`.
-   - `MultiPlayerMediaController`:
-     - убрать `"zunemusic"` и `"music.ui"` из `PureMusicOnlyKeywords`, расширить `DedicatedVideoAppKeywords`;
-     - добавить `IsHexAumid`, `ResolveHexAumid` (карта + кэш реестра + окна/процессы) и подключить к `IsBrowserAppId`, `IsDedicatedVideoApp`, `IsDedicatedMusicApp`, `FormatFriendlyAppName`, `CoreAudioBridge.MatchesBrowserFamily`, `CollectCandidatePidsAndExe`;
-     - добавить `BrowserMediaFilter.IsLocalVideoSession` и `MultiPlayerMediaController.ShouldDropSessionStatus`;
-     - в `QueryAllPlayers`: не воскрешать удалённые сессии из `GetCurrentSession()`, сбрасывать `Closed`/`Stopped`/`Opened`/`Changing` и завершённые процессы на паузе, сразу чистить `_sessionCache`, не копировать `AppId`/`DisplayAppName` в пустой `Artist`, фильтровать локальные видео при `ignoreBrowserVideo == true` после обновления `foundSmtcVideoPlaying`, подавлять отклонённые пользователем сессии;
-     - добавить `DismissSession` / `ShouldSuppressDismissedSession` / `ResetDismissedSessions`.
-   - `DynamicIslandOverlayForm` и `Program.Main`:
-     - добавить `HasActiveMediaSession()` и `ClearCurrentMediaSession()`;
-     - добавить «Очистить текущую сессию» (`trash`, `isDestructive: true`) в `ShowPlayerSelectionMenu` (расширив ПКМ-зону на обложку), компактное ПКМ-меню при активной сессии и меню трея;
-     - чистый рендер компактного HUD при пустом `Artist` (вертикальное центрирование `Title` без дублирования/hex);
-     - в `OpenSettingsDialog -> SettingsSaved` мгновенно удалять `IsVideoPlayback || IsBrowserVideo`.
-   - `SettingsForm`: переименовать тумблер в «ИГНОРИРОВАТЬ ВИДЕО (БРАУЗЕР И ФАЙЛЫ)» и добавить ключевые слова в `RouteFilterQuery`.
-4. **Сборка и зелёные TDD-тесты:** собрать `v3.7.5` (`--no-push --update-local`), прогнать `py -3 tools/run_tests.py` до 100% pass без ослабления тестов.
-5. **Независимое ревью, визуальный рендер UI и Windows Defender:**
-   - субагент-ревьюер по `SPEC.md` → исправить все замечания;
-   - реальный рендер `SettingsForm` (Tab 1 → «ПЛЕЕР») и проверка влезания новой подписи;
-   - `MpCmdRun.exe -Scan -ScanType 3` по всем 4 артефактам (`0` угроз).
-6. **Релиз `v3.7.5`:** обновить `PROGRESS.md` и `README.md` (без упоминания и коммита локальных `assets/promo_*.mp4`), запушить в `main`, опубликовать тег `v3.7.5` в **GitHub Releases** и обновить локальное приложение без затирания `config.json`.
+1. **Память проекта и TDD (красные автотесты):** обновить `SPEC.md`, `PLAN.md`, `PROGRESS.md` и добавить автотесты в `tests/DynamicIslandTests.cs` для всех 6 новых модулей:
+   - конфиг (`enable_clipboard_shelf`, `enable_quick_notes`, `enable_smart_downloads`, `enable_ambient_glow` default `true`, `enable_sys_lang_caps_pills`, `enable_sys_bluetooth_pills`, `sys_pills_hide_fullscreen` default `true`, `game_profiles`, JSON roundtrip);
+   - `ClipboardShelfManager`: хранение макс. 5 элементов, дедупликация, очистка, фильтрация секретных форматов (`IsSensitiveFormatName`), самоподавление эха;
+   - `QuickNotesStore`: добавление до 6 заметок, переключение `done`, удаление, JSON сериализация/десериализация в отдельный файл;
+   - `SmartDownloadsWatcher`: распознавание `.crdownload`/`.part`/`.tmp`/`.opdownload`, расчёт скорости, завершение и формирование аргументов `explorer.exe /select,"<path>"`;
+   - `AmbientGlowController`: `NormalizeGlowColor` (защита от тёмных, белых и грязно-серых цветов, плавный lerp);
+   - `SystemEventsMonitor`: форматирование пилюль раскладки/Caps Lock и Bluetooth-устройств (+ батарея %);
+   - `GameOverlayProfileManager` + `MicroTelemetryService`: автоопределение популярных игр (CS2 → Шутер, Cyberpunk → Сингл), ручное переопределение `.exe` (вкл. `Отключить оверлей`), сохранение позиции/прозрачности по `RAlt` в активный профиль, форматирование строки метрик по профилю и безопасный статус ETW FPS без прав админа.
+2. **Реализация 6 модулей в `NativeDynamicIsland.cs`:**
+   - добавить модели конфига (`GameProfileRule`, поля в `IslandConfigData`);
+   - реализовать `ClipboardShelfManager`, `QuickNotesStore`, `SmartDownloadsWatcher`, `AmbientGlowController`, `SystemEventsMonitor`, `GameOverlayProfileManager` и `EtwFpsCounter`;
+   - расширить `MicroTelemetryService` поддержкой `RamUsagePct`, `FpsValue`, `HasLiveFps` и `FormatNeonTelemetryLine(GameProfileRule)`;
+   - улучшить `SystemSensors.IsForegroundFullscreenGame` (возврат `exe`/`pid`, приоритет пользовательских `game_profiles`, учёт смены разрешения и удержание `HWND_TOPMOST`).
+3. **Интеграция UI в `DynamicIslandOverlayForm` и `SettingsForm`:**
+   - 2-я страница раскрытого острова: мини-вкладки `Скрины` / `Буфер` / `Заметки`, клики (ЛКМ копировать, `↵`/Shift+ЛКМ вставить), inline `_noteInputBox` по `Enter`, чекбоксы и удаление заметок;
+   - компактный HUD: Ambient Glow (обводка + мягкий радиальный отблеск), индикатор загрузок + 5-сек пилюля «Загрузка завершена» с кнопкой «Открыть папку», системные клик-сквозные пилюли раскладки/Caps/Bluetooth;
+   - `RCtrl` игровая панель: переключение пресета активной игры + кнопка «Профили...»;
+   - `RAlt` drag/wheel: запись координат/прозрачности в профиль активной игры;
+   - `SettingsForm` (вкладки 1, 2, 3) + диалог `GameProfilesDialogForm` (выбор из процессов / обзор `.exe`, выбор пресета и метрик, заметка про античиты и Borderless).
+4. **Локальная сборка `v4.0.0`, зелёные тесты, ревью, визуальный UI-рендер и Defender (БЕЗ ПУША!):**
+   - собрать `v4.0.0` (`--no-push --skip-readme --update-local`), добиться 100% pass всех автотестов;
+   - провести независимое ревью субагентом по `SPEC.md` и исправить все замечания;
+   - отрендерить реальные PNG-скриншоты всех изменённых вкладок `SettingsForm`, диалога `GameProfilesDialogForm` и 2-й страницы острова (`Скрины`/`Буфер`/`Заметки`) для визуальной проверки отсутствия наложений;
+   - просканировать артефакты Windows Defender (`0` угроз) и обновить локальное приложение для тестирования пользователем.
+5. **Публикация в GitHub (ТОЛЬКО после явного одобрения пользователя).**

@@ -223,10 +223,30 @@ namespace DynamicIslandTests
                         "ShouldDisplayCompactMedia returns false for default empty placeholder without cover");
                     AssertTrue((bool)mCompactMedia.Invoke(null, new object[] { true, "Дым", true }),
                         "ShouldDisplayCompactMedia returns true for real active session");
+
+                    // --- 3C. Strict default-deny browser allowlist (v3.7.6) ---
+                    // Background/unclassified browser tabs with Unknown or Music SMTC type MUST be blocked unless whitelisted web music!
+                    AssertTrue((bool)mIsBrowserVideo.Invoke(null, new object[] { true, false, false, "Random Video Title", "Some Channel", "" }),
+                        "Unclassified browser tab (Unknown, empty window title) is default-denied as non-music");
+                    AssertTrue((bool)mIsBrowserVideo.Invoke(null, new object[] { true, false, true, "YouTube Video in BG Tab", "Blogger", "" }),
+                        "Browser tab reporting SMTC Music without whitelisted music service hint is default-denied");
+                    AssertTrue((bool)mIsBrowserVideo.Invoke(null, new object[] { true, true, false, "Почему я ушёл со Spotify", "Блогер", "Почему я ушёл со Spotify - YouTube - Opera" }),
+                        "Video mentioning 'Spotify' in title with SMTC Video is STILL blocked as video");
+                    AssertTrue((bool)mIsBrowserVideo.Invoke(null, new object[] { true, false, true, "Топ треков Spotify 2026", "YouTube", "" }),
+                        "YouTube video mentioning 'Spotify' with SMTC Music is STILL blocked as video");
+                    AssertFalse((bool)mIsBrowserVideo.Invoke(null, new object[] { true, false, true, "Track", "Artist", "Яндекс Музыка - Opera" }),
+                        "Yandex Music Web in browser is allowed");
+                    AssertFalse((bool)mIsBrowserVideo.Invoke(null, new object[] { true, false, true, "Track", "Artist", "Spotify – Web Player - Chrome" }),
+                        "Spotify Web Player in browser is allowed");
+                    AssertFalse((bool)mIsBrowserVideo.Invoke(null, new object[] { true, false, true, "Track", "Artist", "Deezer - Edge" }),
+                        "Deezer Web in browser is allowed");
+
+                    MethodInfo mClearLatch = filterType.GetMethod("ClearLatchedClasses", BindingFlags.Public | BindingFlags.Static);
+                    AssertTrue(mClearLatch != null, "BrowserMediaFilter.ClearLatchedClasses() exists");
                 }
 
                 // -----------------------------------------------------------------
-                // 4. Local Video Filtering (v3.7.5: browser AND local files/players)
+                // 4. Local Video Filtering (v3.7.5 + v3.7.6)
                 // -----------------------------------------------------------------
                 MethodInfo mIsLocalVideo = filterType.GetMethod("IsLocalVideoSession", BindingFlags.Public | BindingFlags.Static);
                 AssertTrue(mIsLocalVideo != null, "BrowserMediaFilter.IsLocalVideoSession exists");
@@ -243,6 +263,10 @@ namespace DynamicIslandTests
                         "Windows Photos playing media is local video");
                     AssertTrue((bool)mIsLocalVideo.Invoke(null, new object[] { "vlc.exe", false, false, "Movie_1080p" }),
                         "VLC with Unknown SMTC type is local video");
+                    AssertTrue((bool)mIsLocalVideo.Invoke(null, new object[] { "vlc.exe", false, true, "trailer.mp4 - VLC media player" }),
+                        "VLC with .mp4 before suffix is local video even if SMTC says Music");
+                    AssertTrue((bool)mIsLocalVideo.Invoke(null, new object[] { "vlc.exe", false, true, "Dune Part Two" }),
+                        "Dedicated video player (VLC) with non-audio title is local video even if SMTC says Music");
                     AssertTrue((bool)mIsLocalVideo.Invoke(null, new object[] { "PotPlayerMini64.exe", false, false, "Episode 01.mkv" }),
                         "PotPlayer playing .mkv is local video");
                     AssertTrue((bool)mIsLocalVideo.Invoke(null, new object[] { "mpc-hc64.exe", true, false, "Trailer.mov" }),
@@ -265,7 +289,7 @@ namespace DynamicIslandTests
             }
 
             // -----------------------------------------------------------------
-            // 5. Hex-AUMID resolution, zero raw-hex UI leak, session lifecycle & DismissSession (v3.7.5)
+            // 5. Hex-AUMID resolution, zero raw-hex UI leak, session lifecycle, DismissSession & Cover Art safety (v3.7.5 + v3.7.6)
             // -----------------------------------------------------------------
             Type ctrlType = asm.GetType("DynamicIslandWin.MultiPlayerMediaController");
             AssertTrue(ctrlType != null, "MultiPlayerMediaController type exists");
@@ -280,6 +304,9 @@ namespace DynamicIslandTests
                 MethodInfo mDismiss = ctrlType.GetMethod("DismissSession", BindingFlags.Public | BindingFlags.Static);
                 MethodInfo mShouldSuppress = ctrlType.GetMethod("ShouldSuppressDismissedSession", BindingFlags.Public | BindingFlags.Static);
                 MethodInfo mResetDismiss = ctrlType.GetMethod("ResetDismissedSessions", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mAcceptCover = ctrlType.GetMethod("ShouldAcceptAsyncCoverResult", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mCoverKey = ctrlType.GetMethod("BuildCoverCacheKeyForValues", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mInvalidateCover = ctrlType.GetMethod("InvalidateActiveCoverLoads", BindingFlags.Public | BindingFlags.Static);
 
                 AssertTrue(mIsHex != null && mResolveHex != null, "Hex-AUMID helper methods exist");
                 if (mIsHex != null && mResolveHex != null && mFriendly != null && mIsBrowser != null && mIsDedMusic != null)
@@ -294,10 +321,13 @@ namespace DynamicIslandTests
                         "Known Firefox hex-AUMID 308046B0AF4A39CB resolves to Firefox", "got=" + resolvedFf);
                     AssertTrue((bool)mIsBrowser.Invoke(null, new object[] { "308046B0AF4A39CB" }),
                         "Known Firefox hex-AUMID is recognized as browser");
+                    AssertTrue((bool)mIsBrowser.Invoke(null, new object[] { "chromium.exe" }),
+                        "Chromium is recognized as browser");
                     AssertEq("Firefox", (string)mFriendly.Invoke(null, new object[] { "308046B0AF4A39CB" }),
                         "FormatFriendlyAppName maps 308046B0AF4A39CB to Firefox");
 
-                    // Unresolved arbitrary hex-AUMID MUST NEVER leak raw hex to UI and MUST NOT get dedicated music priority
+                    // Unresolved arbitrary hex-AUMID MUST NEVER leak raw hex to UI, MUST NOT get dedicated music priority,
+                    // and MUST be treated as browser-like so it cannot bypass ignore_browser_video!
                     string unknownHex = "A1B2C3D4E5F60718";
                     string friendlyUnknown = (string)mFriendly.Invoke(null, new object[] { unknownHex });
                     AssertFalse(string.Equals(friendlyUnknown, unknownHex, StringComparison.OrdinalIgnoreCase),
@@ -306,6 +336,38 @@ namespace DynamicIslandTests
                         "FormatFriendlyAppName output for unknown hex is human-friendly, not hex", "got=" + friendlyUnknown);
                     AssertFalse((bool)mIsDedMusic.Invoke(null, new object[] { unknownHex }),
                         "Unresolved hex-AUMID is NOT treated as dedicated music player");
+                    AssertTrue((bool)mIsBrowser.Invoke(null, new object[] { unknownHex }),
+                        "Unresolved hex-AUMID is routed through browser allowlist filter (cannot bypass ignore_browser_video)");
+                }
+
+                // Cover Art race-condition & cache-key tests (v3.7.6)
+                AssertTrue(mAcceptCover != null && mCoverKey != null && mInvalidateCover != null,
+                    "Cover art safety APIs exist (ShouldAcceptAsyncCoverResult, BuildCoverCacheKeyForValues, InvalidateActiveCoverLoads)");
+                if (mAcceptCover != null && mCoverKey != null)
+                {
+                    // ShouldAcceptAsyncCoverResult(int requestGen, int currentGen, string expectedKey, string liveKey, bool isStalePrevHash, bool isBrowserOrVideo, bool isFinalAttempt)
+                    AssertFalse((bool)mAcceptCover.Invoke(null, new object[] { 10, 11, "opera::ch::vidA", "opera::ch::vidA", false, true, true }),
+                        "Stale async cover requestGen != currentGen is rejected");
+                    AssertFalse((bool)mAcceptCover.Invoke(null, new object[] { 10, 10, "opera::ch::vidA", "opera::ch::vidB", false, true, true }),
+                        "Async cover whose live SMTC track shifted (vidA -> vidB) is rejected");
+                    AssertFalse((bool)mAcceptCover.Invoke(null, new object[] { 10, 10, "opera::ch::vidB", "opera::ch::vidB", true, true, false }),
+                        "Stale duplicate hash from previous track is NEVER accepted on intermediate retry");
+                    AssertFalse((bool)mAcceptCover.Invoke(null, new object[] { 10, 10, "opera::ch::vidB", "opera::ch::vidB", true, true, true }),
+                        "Stale duplicate hash from previous video in browser is rejected even on final attempt");
+                    AssertTrue((bool)mAcceptCover.Invoke(null, new object[] { 10, 10, "spotify::m83::song2", "spotify::m83::song2", true, false, true }),
+                        "Same-album duplicate cover in dedicated music app is accepted on final attempt");
+                    AssertTrue((bool)mAcceptCover.Invoke(null, new object[] { 10, 10, "opera::ch::vidB", "opera::ch::vidB", false, true, false }),
+                        "Fresh non-stale cover matching requestGen and liveKey is accepted");
+
+                    // BuildCoverCacheKeyForValues(string appId, string artist, string title)
+                    string k1 = (string)mCoverKey.Invoke(null, new object[] { "Opera.exe", "Channel A", "Video One" });
+                    string k2 = (string)mCoverKey.Invoke(null, new object[] { "Opera.exe", "Channel B", "Video Two" });
+                    AssertTrue(!string.IsNullOrEmpty(k1) && !string.IsNullOrEmpty(k2) && !string.Equals(k1, k2, StringComparison.Ordinal),
+                        "Cover cache key uniquely distinguishes different videos in the same browser");
+                    AssertEq("", (string)mCoverKey.Invoke(null, new object[] { "Opera.exe", "", "YouTube" }),
+                        "Generic placeholder title 'YouTube' without artist is NOT cached to prevent cross-video pollution");
+                    AssertEq("", (string)mCoverKey.Invoke(null, new object[] { "Opera.exe", "", "" }),
+                        "Empty title and artist NEVER produces an AppId-only cover cache key");
                 }
 
                 AssertTrue(mShouldDrop != null, "MultiPlayerMediaController.ShouldDropSessionStatus exists");
@@ -368,6 +430,190 @@ namespace DynamicIslandTests
                     "DynamicIslandOverlayForm.HasActiveMediaSession() exists");
                 AssertTrue(formType.GetMethod("ClearCurrentMediaSession", BindingFlags.Public | BindingFlags.Instance) != null,
                     "DynamicIslandOverlayForm.ClearCurrentMediaSession() exists");
+            }
+
+            // -----------------------------------------------------------------
+            // 7. v4.0.0 New Modules Specification Tests (6 modules + Config)
+            // -----------------------------------------------------------------
+            if (cfgType != null)
+            {
+                object cfg4 = Activator.CreateInstance(cfgType);
+                string[] boolProps = new string[]
+                {
+                    "enable_clipboard_shelf", "enable_quick_notes", "enable_smart_downloads",
+                    "enable_ambient_glow", "enable_sys_lang_caps_pills", "enable_sys_bluetooth_pills",
+                    "sys_pills_hide_fullscreen"
+                };
+                foreach (string pn in boolProps)
+                    AssertTrue(cfgType.GetProperty(pn) != null, "Config v4.0.0 has " + pn);
+
+                PropertyInfo pAmbient = cfgType.GetProperty("enable_ambient_glow");
+                if (pAmbient != null)
+                    AssertEq(true, (bool)pAmbient.GetValue(cfg4, null), "enable_ambient_glow defaults to true");
+
+                PropertyInfo pHideFs = cfgType.GetProperty("sys_pills_hide_fullscreen");
+                if (pHideFs != null)
+                    AssertEq(true, (bool)pHideFs.GetValue(cfg4, null), "sys_pills_hide_fullscreen defaults to true");
+
+                AssertTrue(cfgType.GetProperty("game_profiles") != null, "Config v4.0.0 has game_profiles list");
+                AssertTrue(cfgType.GetProperty("game_default_preset") != null, "Config v4.0.0 has game_default_preset");
+            }
+
+            // 7A. ClipboardShelfManager (max 5 items, dedup, confidential format filter)
+            Type clipType = asm.GetType("DynamicIslandWin.ClipboardShelfManager");
+            AssertTrue(clipType != null, "ClipboardShelfManager type exists");
+            if (clipType != null)
+            {
+                MethodInfo mSens = clipType.GetMethod("IsSensitiveFormatName", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mSens != null, "ClipboardShelfManager.IsSensitiveFormatName exists");
+                if (mSens != null)
+                {
+                    AssertTrue((bool)mSens.Invoke(null, new object[] { "ExcludeClipboardContentFromMonitorProcessing" }),
+                        "ExcludeClipboardContentFromMonitorProcessing is filtered as sensitive");
+                    AssertTrue((bool)mSens.Invoke(null, new object[] { "Clipboard Viewer Ignore" }),
+                        "Clipboard Viewer Ignore (KeePass/Bitwarden) is filtered as sensitive");
+                    AssertFalse((bool)mSens.Invoke(null, new object[] { "UnicodeText" }),
+                        "UnicodeText is allowed in clipboard shelf");
+                }
+                object mgr = Activator.CreateInstance(clipType);
+                MethodInfo mAddText = clipType.GetMethod("AddTextEntry", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mCount = clipType.GetMethod("GetCount", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mClear = clipType.GetMethod("ClearAll", BindingFlags.Public | BindingFlags.Instance);
+                AssertTrue(mAddText != null && mCount != null && mClear != null, "ClipboardShelfManager exposes AddTextEntry/GetCount/ClearAll");
+                if (mAddText != null && mCount != null && mClear != null)
+                {
+                    for (int i = 1; i <= 7; i++) mAddText.Invoke(mgr, new object[] { "Note entry #" + i });
+                    AssertEq(5, (int)mCount.Invoke(mgr, null), "ClipboardShelfManager caps history at 5 items");
+                    mAddText.Invoke(mgr, new object[] { "Note entry #7" });
+                    AssertEq(5, (int)mCount.Invoke(mgr, null), "ClipboardShelfManager deduplicates identical text");
+                    mClear.Invoke(mgr, null);
+                    AssertEq(0, (int)mCount.Invoke(mgr, null), "ClipboardShelfManager ClearAll empties history");
+                }
+            }
+
+            // 7B. QuickNotesStore (max 6 items, toggle done, remove, JSON persistence)
+            Type notesType = asm.GetType("DynamicIslandWin.QuickNotesStore");
+            AssertTrue(notesType != null, "QuickNotesStore type exists");
+            if (notesType != null)
+            {
+                string tmpNotes = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "di_test_notes_" + Guid.NewGuid().ToString("N") + ".json");
+                try
+                {
+                    object store = Activator.CreateInstance(notesType, new object[] { tmpNotes });
+                    MethodInfo mAdd = notesType.GetMethod("AddNote", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mToggle = notesType.GetMethod("ToggleDone", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mRemove = notesType.GetMethod("RemoveAt", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mSave = notesType.GetMethod("SaveSync", BindingFlags.Public | BindingFlags.Instance);
+                    PropertyInfo pCnt = notesType.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
+                    AssertTrue(mAdd != null && mToggle != null && mRemove != null && mSave != null && pCnt != null,
+                        "QuickNotesStore exposes AddNote/ToggleDone/RemoveAt/SaveSync/Count");
+                    if (mAdd != null && mToggle != null && mRemove != null && mSave != null && pCnt != null)
+                    {
+                        for (int i = 1; i <= 8; i++) mAdd.Invoke(store, new object[] { "Task " + i });
+                        AssertEq(6, (int)pCnt.GetValue(store, null), "QuickNotesStore caps checklist at 6 items");
+                        mToggle.Invoke(store, new object[] { 0 });
+                        mSave.Invoke(store, null);
+                        object store2 = Activator.CreateInstance(notesType, new object[] { tmpNotes });
+                        AssertEq(6, (int)pCnt.GetValue(store2, null), "QuickNotesStore persists and reloads from separate JSON file");
+                        mRemove.Invoke(store2, new object[] { 0 });
+                        AssertEq(5, (int)pCnt.GetValue(store2, null), "QuickNotesStore RemoveAt removes item");
+                    }
+                }
+                finally { try { if (System.IO.File.Exists(tmpNotes)) System.IO.File.Delete(tmpNotes); } catch { } }
+            }
+
+            // 7C. SmartDownloadsWatcher (temp extensions, speed formatting, explorer /select)
+            Type dlType = asm.GetType("DynamicIslandWin.SmartDownloadsWatcher");
+            AssertTrue(dlType != null, "SmartDownloadsWatcher type exists");
+            if (dlType != null)
+            {
+                MethodInfo mTemp = dlType.GetMethod("IsTempDownloadFile", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mExpl = dlType.GetMethod("BuildExplorerSelectArgs", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mTemp != null && mExpl != null, "SmartDownloadsWatcher exposes IsTempDownloadFile & BuildExplorerSelectArgs");
+                if (mTemp != null && mExpl != null)
+                {
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "installer.exe.crdownload" }), ".crdownload recognized as temp download");
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "archive.zip.part" }), ".part recognized as temp download");
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "video.mp4.opdownload" }), ".opdownload recognized as temp download");
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "file.tmp" }), ".tmp recognized as temp download");
+                    AssertFalse((bool)mTemp.Invoke(null, new object[] { "setup.exe" }), "Final .exe is not temp download");
+                    AssertEq("/select,\"C:\\Downloads\\file.zip\"", (string)mExpl.Invoke(null, new object[] { @"C:\Downloads\file.zip" }),
+                        "BuildExplorerSelectArgs formats explorer /select argument cleanly");
+                }
+            }
+
+            // 7D. AmbientGlowController (color normalization against dark/muddy/white)
+            Type glowType = asm.GetType("DynamicIslandWin.AmbientGlowController");
+            AssertTrue(glowType != null, "AmbientGlowController type exists");
+            if (glowType != null)
+            {
+                MethodInfo mNorm = glowType.GetMethod("NormalizeGlowColor", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mNorm != null, "AmbientGlowController.NormalizeGlowColor exists");
+                if (mNorm != null)
+                {
+                    System.Drawing.Color nearBlack = (System.Drawing.Color)mNorm.Invoke(null, new object[] { System.Drawing.Color.FromArgb(255, 8, 10, 12) });
+                    AssertTrue(nearBlack.GetBrightness() >= 0.38f, "NormalizeGlowColor lifts near-black cover color to visible glow", "L=" + nearBlack.GetBrightness());
+                    System.Drawing.Color pureWhite = (System.Drawing.Color)mNorm.Invoke(null, new object[] { System.Drawing.Color.FromArgb(255, 255, 255, 255) });
+                    AssertTrue(pureWhite.GetBrightness() <= 0.78f, "NormalizeGlowColor clamps washed-out pure white", "L=" + pureWhite.GetBrightness());
+                    System.Drawing.Color vividCyan = (System.Drawing.Color)mNorm.Invoke(null, new object[] { System.Drawing.Color.FromArgb(255, 34, 211, 238) });
+                    AssertTrue(vividCyan.GetSaturation() >= 0.45f, "NormalizeGlowColor preserves vibrant accent saturation", "S=" + vividCyan.GetSaturation());
+                }
+            }
+
+            // 7E. SystemEventsMonitor (language/CapsLock & Bluetooth battery formatting)
+            Type sysEvType = asm.GetType("DynamicIslandWin.SystemEventsMonitor");
+            AssertTrue(sysEvType != null, "SystemEventsMonitor type exists");
+            if (sysEvType != null)
+            {
+                MethodInfo mLang = sysEvType.GetMethod("FormatLayoutPill", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mCaps = sysEvType.GetMethod("FormatCapsLockPill", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mBt = sysEvType.GetMethod("FormatBluetoothPill", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mLang != null && mCaps != null && mBt != null, "SystemEventsMonitor exposes pill formatting helpers");
+                if (mLang != null && mCaps != null && mBt != null)
+                {
+                    string sLang = (string)mLang.Invoke(null, new object[] { "RU" });
+                    AssertTrue(sLang.Contains("RU"), "FormatLayoutPill contains layout code", sLang);
+                    string sCaps = (string)mCaps.Invoke(null, new object[] { true });
+                    AssertTrue(sCaps.Contains("Caps Lock") && sCaps.Contains("ВКЛ"), "FormatCapsLockPill formats Caps Lock ON", sCaps);
+                    string sBt = (string)mBt.Invoke(null, new object[] { "AirPods Pro", true, 85 });
+                    AssertTrue(sBt.Contains("AirPods Pro") && sBt.Contains("85%"), "FormatBluetoothPill includes device name and battery %", sBt);
+                }
+            }
+
+            // 7F. GameOverlayProfileManager (auto-detection, manual override, disable, ETW admin gate)
+            Type gpType = asm.GetType("DynamicIslandWin.GameOverlayProfileManager");
+            AssertTrue(gpType != null, "GameOverlayProfileManager type exists");
+            if (gpType != null && cfgType != null)
+            {
+                MethodInfo mAuto = gpType.GetMethod("GuessPresetForExe", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mResolve = gpType.GetMethod("ResolveEffectiveProfile", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mUpsert = gpType.GetMethod("UpsertProfileTransform", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mAuto != null && mResolve != null && mUpsert != null,
+                    "GameOverlayProfileManager exposes GuessPresetForExe/ResolveEffectiveProfile/UpsertProfileTransform");
+                if (mAuto != null && mResolve != null && mUpsert != null)
+                {
+                    AssertEq("Шутер / Онлайн", (string)mAuto.Invoke(null, new object[] { "cs2.exe" }), "cs2.exe auto-detects as Шутер / Онлайн");
+                    AssertEq("Сингл / Сюжет", (string)mAuto.Invoke(null, new object[] { "Cyberpunk2077.exe" }), "Cyberpunk2077.exe auto-detects as Сингл / Сюжет");
+
+                    object cfgG = Activator.CreateInstance(cfgType);
+                    mUpsert.Invoke(null, new object[] { cfgG, "cs2.exe", true, 40, 12, 75 });
+                    object prof = mResolve.Invoke(null, new object[] { "cs2.exe", cfgG });
+                    AssertTrue(prof != null, "ResolveEffectiveProfile returns valid profile for cs2.exe");
+                    if (prof != null)
+                    {
+                        AssertEq(75, (int)prof.GetType().GetProperty("opacity_pct").GetValue(prof, null),
+                            "Per-game RAlt opacity saves and resolves specifically for cs2.exe");
+                        AssertEq(40, (int)prof.GetType().GetProperty("pos_x").GetValue(prof, null),
+                            "Per-game RAlt pos_x saves and resolves specifically for cs2.exe");
+                    }
+                    // Different game keeps default opacity (100), not cs2.exe's 75!
+                    object profOther = mResolve.Invoke(null, new object[] { "Cyberpunk2077.exe", cfgG });
+                    if (profOther != null)
+                    {
+                        AssertEq(100, (int)profOther.GetType().GetProperty("opacity_pct").GetValue(profOther, null),
+                            "Per-game profile for cs2.exe does not leak to Cyberpunk2077.exe");
+                    }
+                }
             }
 
             Console.WriteLine(string.Format("=== Result: {0} passed, {1} failed ===", _passed, _failed));
