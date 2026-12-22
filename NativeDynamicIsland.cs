@@ -36,9 +36,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island for Windows")]
 [assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
 [assembly: AssemblyTrademark("Dynamic Island for Windows")]
-[assembly: AssemblyVersion("3.7.3.0")]
-[assembly: AssemblyFileVersion("3.7.3.0")]
-[assembly: AssemblyInformationalVersion("3.7.3")]
+[assembly: AssemblyVersion("3.7.4.0")]
+[assembly: AssemblyFileVersion("3.7.4.0")]
+[assembly: AssemblyInformationalVersion("3.7.4")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -250,6 +250,7 @@ namespace DynamicIslandWin
         public bool enable_lctrl_resize { get; set; }
         public bool hide_in_fullscreen { get; set; }
         public bool hide_on_video_playback { get; set; }
+        public bool ignore_browser_video { get; set; }
         public bool video_autohide_v36_applied { get; set; }
         public bool prefer_music_players { get; set; }
         public string default_music_player_id { get; set; }
@@ -336,6 +337,7 @@ namespace DynamicIslandWin
             enable_lctrl_resize = true;
             hide_in_fullscreen = false;
             hide_on_video_playback = true;
+            ignore_browser_video = false;
             video_autohide_v36_applied = false;
             prefer_music_players = true;
             default_music_player_id = "";
@@ -1765,6 +1767,122 @@ namespace DynamicIslandWin
             _audioWake.Set();
         }
 
+        internal static bool MatchesBrowserFamily(string procStem, string browserAppId)
+        {
+            if (string.IsNullOrEmpty(procStem)) return false;
+            string p = procStem.ToLowerInvariant();
+            if (p.EndsWith(".exe", StringComparison.Ordinal)) p = p.Substring(0, p.Length - 4);
+            if (!BrowserProcessStems.Contains(p)) return false;
+            if (string.IsNullOrEmpty(browserAppId)) return true;
+            string a = browserAppId.ToLowerInvariant();
+            string aStem = a.EndsWith(".exe", StringComparison.Ordinal) ? a.Substring(0, a.Length - 4) : a;
+            if (a.Contains("opera")) return p == "opera" || p == "opera_gx";
+            if (a.Contains("msedge") || a.Contains("microsoftedge") || aStem == "edge") return p == "msedge";
+            if (a.Contains("firefox") || a.Contains("308046b0af4a39cb")) return p == "firefox";
+            if (a.Contains("brave")) return p == "brave";
+            if (a.Contains("vivaldi")) return p == "vivaldi";
+            if (a.Contains("waterfox")) return p == "waterfox";
+            if (a.Contains("thorium")) return p == "thorium";
+            if (a.Contains("librewolf")) return p == "librewolf";
+            if (a.Contains("floorp")) return p == "floorp";
+            if (a.Contains("whale")) return p == "whale";
+            if (a.Contains("arc")) return p == "arc";
+            if (a.Contains("zen")) return p == "zen";
+            if (a.Contains("chrome")) return p == "chrome";
+            if (a.Contains("yandex") || aStem == "browser" || a.Contains("yandexbrowser")) return p == "browser" || p == "yandex";
+            return p == aStem;
+        }
+
+        private static bool IsSessionAudibleNow(object rawSession)
+        {
+            try
+            {
+                var vol = rawSession as ISimpleAudioVolume;
+                if (vol != null)
+                {
+                    bool muted;
+                    if (vol.GetMute(out muted) == 0 && muted) return false;
+                    float level;
+                    if (vol.GetMasterVolume(out level) == 0 && level <= 0.001f) return false;
+                }
+                var meter = rawSession as IAudioMeterInformation;
+                if (meter != null)
+                {
+                    float peak;
+                    if (meter.GetPeakValue(out peak) == 0)
+                        return peak > 0.0005f;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool HasAudibleBrowserAudio(string browserAppId)
+        {
+            bool wasapiOk;
+            return HasAudibleBrowserAudioWithStatus(browserAppId, out wasapiOk);
+        }
+
+        internal bool HasAudibleBrowserAudioWithStatus(string browserAppId, out bool wasapiAvailable)
+        {
+            wasapiAvailable = false;
+            lock (_comLock)
+            {
+                if (_sessionMgr == null) InitializeEndpointOnMta();
+                if (_sessionMgr == null) return false;
+                IAudioSessionEnumerator sesEnum = null;
+                try
+                {
+                    if (_sessionMgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) return false;
+                    int count;
+                    if (sesEnum.GetCount(out count) != 0) return false;
+                    wasapiAvailable = true;
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        object raw = null;
+                        try
+                        {
+                            if (sesEnum.GetSession(i, out raw) != 0 || raw == null) continue;
+                            var ctrl2 = raw as IAudioSessionControl2;
+                            if (ctrl2 == null) continue;
+
+                            int state;
+                            if (ctrl2.GetState(out state) != 0 || state != 1) continue; // 1 == AudioSessionStateActive
+
+                            uint pid;
+                            ctrl2.GetProcessId(out pid);
+                            if (pid == 0) continue;
+
+                            string pName = ResolvePidStemCached(pid);
+                            if (!MatchesBrowserFamily(pName, browserAppId)) continue;
+
+                            if (IsSessionAudibleNow(raw))
+                                return true;
+                        }
+                        finally
+                        {
+                            SafeReleaseCom(raw);
+                        }
+                    }
+                }
+                catch
+                {
+                    wasapiAvailable = false;
+                    SafeReleaseCom(_sessionMgr);
+                    _sessionMgr = null;
+                }
+                finally
+                {
+                    SafeReleaseCom(sesEnum);
+                }
+            }
+            return false;
+        }
+
         public void CheckActiveVideoAndBrowserAudio(out bool localVideoAudioActive, out bool browserAudioActive, out HashSet<uint> activeAudioPids)
         {
             localVideoAudioActive = false;
@@ -1796,15 +1914,31 @@ namespace DynamicIslandWin
                             uint pid;
                             ctrl2.GetProcessId(out pid);
                             if (pid == 0) continue;
-                            activeAudioPids.Add(pid);
 
                             string pName = ResolvePidStemCached(pid);
-                            if (string.IsNullOrEmpty(pName)) continue;
+                            if (string.IsNullOrEmpty(pName))
+                            {
+                                activeAudioPids.Add(pid);
+                                continue;
+                            }
 
                             if (VideoPlayerProcessStems.Contains(pName))
+                            {
+                                activeAudioPids.Add(pid);
                                 localVideoAudioActive = true;
+                            }
                             else if (BrowserProcessStems.Contains(pName))
-                                browserAudioActive = true;
+                            {
+                                if (IsSessionAudibleNow(raw))
+                                {
+                                    activeAudioPids.Add(pid);
+                                    browserAudioActive = true;
+                                }
+                            }
+                            else
+                            {
+                                activeAudioPids.Add(pid);
+                            }
                         }
                         finally
                         {
@@ -1895,6 +2029,8 @@ namespace DynamicIslandWin
         public bool IsPlaying = false;
         public bool IsDedicatedPlayer = false;
         public bool IsVideoPlayback = false;
+        public bool IsBrowserSession = false;
+        public bool IsBrowserVideo = false;
         public double PositionSec = 0.0;
         public double DurationSec = 0.0;
         public DateTime SampledAtUtc = DateTime.UtcNow;
@@ -1914,7 +2050,398 @@ namespace DynamicIslandWin
             double dt = Math.Max(0.0, (DateTime.UtcNow - SampledAtUtc).TotalSeconds);
             return Math.Max(0.0, Math.Min(DurationSec, PositionSec + dt));
         }
-    }    public static class MultiPlayerMediaController
+    }
+
+    public static class BrowserMediaFilter
+    {
+        // SMTC PlaybackStatus integer values: 0=Closed, 1=Opened, 2=Changing, 3=Stopped, 4=Playing, 5=Paused
+        private const int StatusPlaying = 4;
+        private const int StatusPaused = 5;
+        private const int ConfirmAudibleMs = 1200;
+        private const int ConfirmNoWasapiMs = 1500;
+        private const int AudibleGraceWindowMs = 2200;
+        private const int InitialBufferingWakeMs = 2500;
+
+        private sealed class BrowserTrackState
+        {
+            public string TrackKey = "";
+            public bool PlayingTimerActive = false;
+            public int FirstPlayingTick = 0;
+            public bool SeenPlayingActive = false;
+            public int FirstSeenPlayingTick = 0;
+            public bool EverAudibleForTrack = false;
+            public int LastAudibleTick = 0;
+            public bool Confirmed = false;
+            public string ConfirmedTrackKey = "";
+            public bool LatchedClassKnown = false;
+            public bool LatchedIsBrowserVideo = false;
+        }
+
+        private static readonly object _lock = new object();
+        private static readonly Dictionary<string, BrowserTrackState> _states =
+            new Dictionary<string, BrowserTrackState>(StringComparer.OrdinalIgnoreCase);
+
+        public static volatile bool HasPendingBrowserConfirmation = false;
+
+        private static readonly string[] WebMusicHints = new string[]
+        {
+            "youtube music", "music.youtube", "яндекс музыка", "yandex music", "music.yandex",
+            "vk музыка", "vk music", "вк музыка", "soundcloud", "spotify", "apple music",
+            "music.apple", "deezer", "tidal", "bandcamp", "сберзвук", "hi-fi стриминг звук",
+            "zvuk.com", "— звук", "| звук", "мтс музыка", "mts music", "mixcloud", "last.fm",
+            "zaycev.net", "радио онлайн", "internet radio"
+        };
+
+        private static readonly string[] WebVideoHostHints = new string[]
+        {
+            "youtube", "youtu.be", "twitch", "rutube", "vk видео", "vk video", "вк видео",
+            "vk.com/video", "vkvideo", "видео — вконтакте", "vimeo", "tiktok", "kick.com",
+            "| kick", "- kick", "bilibili", "кинопоиск", "kinopoisk", "netflix",
+            "дзен видео", "| дзен", "— дзен", "ok.ru/video", "dailymotion", "trovo",
+            "goodgame", "hdrezka", "coub", "смотреть онлайн", "онлайн-кинотеатр"
+        };
+
+        private static readonly string[] StrongWindowVideoHostSuffixes = new string[]
+        {
+            "- youtube", "— youtube", "- twitch", "— twitch", "rutube", "vk видео", "vk video",
+            "вк видео", "vkvideo", "видео — вконтакте", "| kick", "- kick", "кинопоиск", "kinopoisk",
+            "netflix", "vimeo", "tiktok", "bilibili", "hdrezka", "дзен видео", "| дзен", "— дзен"
+        };
+
+        public static void ResetAll()
+        {
+            lock (_lock)
+            {
+                _states.Clear();
+                HasPendingBrowserConfirmation = false;
+            }
+        }
+
+        public static void PruneStaleSessions(HashSet<string> activeAppIds)
+        {
+            lock (_lock)
+            {
+                if (_states.Count == 0) return;
+                if (activeAppIds == null || activeAppIds.Count == 0)
+                {
+                    _states.Clear();
+                    HasPendingBrowserConfirmation = false;
+                    return;
+                }
+                List<string> dead = null;
+                foreach (var kv in _states)
+                {
+                    if (!activeAppIds.Contains(kv.Key))
+                    {
+                        if (dead == null) dead = new List<string>();
+                        dead.Add(kv.Key);
+                    }
+                }
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                        _states.Remove(dead[i]);
+                }
+            }
+        }
+
+        private static bool ContainsAnyHint(string textLower, string[] hints)
+        {
+            if (string.IsNullOrWhiteSpace(textLower)) return false;
+            for (int i = 0; i < hints.Length; i++)
+            {
+                if (textLower.Contains(hints[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsMusicTextOnly(string text)
+        {
+            string low = (text ?? "").ToLowerInvariant();
+            return ContainsAnyHint(low, WebMusicHints);
+        }
+
+        private static bool WindowTitleExplicitlyVideoHost(string browserWindowTitle)
+        {
+            string wLow = (browserWindowTitle ?? "").ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(wLow)) return false;
+            if (wLow.Contains("youtube music") || wLow.Contains("music.youtube")) return false;
+            return ContainsAnyHint(wLow, StrongWindowVideoHostSuffixes);
+        }
+
+        public static bool IsBrowserMusicService(string title, string artist, string browserWindowTitle)
+        {
+            // If window title explicitly identifies a video host (e.g. "Почему я ушёл со Spotify - YouTube"), it is NOT a music service
+            if (WindowTitleExplicitlyVideoHost(browserWindowTitle))
+                return false;
+            string combined = ((title ?? "") + " " + (artist ?? "") + " " + (browserWindowTitle ?? "")).ToLowerInvariant();
+            return ContainsAnyHint(combined, WebMusicHints);
+        }
+
+        public static bool IsBrowserVideoHostHint(string title, string artist, string browserWindowTitle)
+        {
+            if (WindowTitleExplicitlyVideoHost(browserWindowTitle))
+                return true;
+            string combined = ((title ?? "") + " " + (artist ?? "") + " " + (browserWindowTitle ?? "")).ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(combined)) return false;
+            // YouTube Music contains "youtube", so exclude explicit music hints first
+            if (ContainsAnyHint(combined, WebMusicHints))
+                return false;
+            if (ContainsAnyHint(combined, WebVideoHostHints))
+                return true;
+            string tLow = (title ?? "").Trim().ToLowerInvariant();
+            if (tLow.EndsWith(".mp4", StringComparison.Ordinal) || tLow.EndsWith(".mkv", StringComparison.Ordinal) ||
+                tLow.EndsWith(".avi", StringComparison.Ordinal) || tLow.EndsWith(".webm", StringComparison.Ordinal) ||
+                tLow.EndsWith(".mov", StringComparison.Ordinal) || tLow.EndsWith(".wmv", StringComparison.Ordinal) ||
+                tLow.EndsWith(".m4v", StringComparison.Ordinal))
+                return true;
+            return false;
+        }
+
+        public static bool IsBrowserVideoSession(bool isBrowser, bool smtcTypeVideo, bool smtcTypeMusic, string title, string artist, string browserWindowTitle)
+        {
+            return IsBrowserVideoSessionMatched(isBrowser, smtcTypeVideo, smtcTypeMusic, title, artist, browserWindowTitle, true);
+        }
+
+        internal static bool IsBrowserVideoSessionMatched(bool isBrowser, bool smtcTypeVideo, bool smtcTypeMusic, string title, string artist, string browserWindowTitle, bool windowTitleMatchedByTrack)
+        {
+            if (!isBrowser) return false;
+            string safeWinTitle = windowTitleMatchedByTrack ? (browserWindowTitle ?? "") : "";
+            string metaText = (title ?? "") + " " + (artist ?? "");
+
+            // 1) Explicit music service in SMTC metadata or title-matched window (e.g. YouTube Music, VK Музыка, SoundCloud, Apple Music)
+            if (WindowTitleExplicitlyVideoHost(safeWinTitle))
+                return true;
+            if (IsMusicTextOnly(safeWinTitle) || IsMusicTextOnly(metaText))
+                return false;
+
+            // 2) SMTC explicitly declared Video
+            if (smtcTypeVideo)
+                return true;
+
+            // 3) SMTC explicitly declared Music -> never let an unrelated active tab override it
+            if (smtcTypeMusic && !windowTitleMatchedByTrack)
+                return false;
+
+            // 4) Video host hint in SMTC metadata or title-matched window
+            if (IsBrowserVideoHostHint(title, artist, safeWinTitle))
+                return true;
+
+            // 5) Unmatched single browser window fallback only when SMTC PlaybackType is Unknown (neither Music nor Video)
+            if (!windowTitleMatchedByTrack && !smtcTypeMusic && !string.IsNullOrEmpty(browserWindowTitle))
+            {
+                if (IsMusicTextOnly(browserWindowTitle)) return false;
+                if (WindowTitleExplicitlyVideoHost(browserWindowTitle)) return true;
+            }
+            return false;
+        }
+
+        internal static bool ResolveAndLatchBrowserVideoClass(string appId, string trackKey, bool smtcTypeVideo, bool smtcTypeMusic, string title, string artist, string browserWindowTitle, bool windowTitleMatchedByTrack)
+        {
+            bool computed = IsBrowserVideoSessionMatched(true, smtcTypeVideo, smtcTypeMusic, title, artist, browserWindowTitle, windowTitleMatchedByTrack);
+            bool strongSignal = smtcTypeVideo || smtcTypeMusic || windowTitleMatchedByTrack ||
+                                IsMusicTextOnly((title ?? "") + " " + (artist ?? "")) ||
+                                IsBrowserVideoHostHint(title, artist, "");
+            string key = string.IsNullOrEmpty(appId) ? "browser" : appId;
+            string normTrack = trackKey ?? "";
+            lock (_lock)
+            {
+                BrowserTrackState st;
+                if (!_states.TryGetValue(key, out st))
+                {
+                    st = new BrowserTrackState { TrackKey = normTrack };
+                    _states[key] = st;
+                }
+                if (!string.Equals(st.TrackKey, normTrack, StringComparison.Ordinal))
+                {
+                    st.LatchedClassKnown = false;
+                }
+                if (strongSignal || !st.LatchedClassKnown)
+                {
+                    st.LatchedIsBrowserVideo = computed;
+                    if (strongSignal || computed)
+                        st.LatchedClassKnown = true;
+                }
+                return st.LatchedIsBrowserVideo;
+            }
+        }
+
+        public static bool EvaluateBrowserSession(
+            string appId,
+            string trackKey,
+            int playbackStatus,
+            bool hasAudibleAudio,
+            bool wasapiAvailable,
+            bool isBrowserVideo,
+            bool ignoreBrowserVideo,
+            int nowTick,
+            out bool isConfirmedAudibleForVideoHide)
+        {
+            isConfirmedAudibleForVideoHide = false;
+            string key = string.IsNullOrEmpty(appId) ? "browser" : appId;
+            string normTrack = trackKey ?? "";
+
+            lock (_lock)
+            {
+                BrowserTrackState st;
+                if (!_states.TryGetValue(key, out st))
+                {
+                    st = new BrowserTrackState();
+                    _states[key] = st;
+                }
+
+                // Stopped (3), Closed (0), Opened (1), Changing (2), or unknown -> immediately clear and reject
+                if (playbackStatus != StatusPlaying && playbackStatus != StatusPaused)
+                {
+                    st.TrackKey = "";
+                    st.PlayingTimerActive = false;
+                    st.FirstPlayingTick = 0;
+                    st.SeenPlayingActive = false;
+                    st.FirstSeenPlayingTick = 0;
+                    st.EverAudibleForTrack = false;
+                    st.LastAudibleTick = 0;
+                    st.Confirmed = false;
+                    st.ConfirmedTrackKey = "";
+                    st.LatchedClassKnown = false;
+                    st.LatchedIsBrowserVideo = false;
+                    return false;
+                }
+
+                // Track switch: reset confirmation so a new hover-preview cannot inherit confirmation from a previous video
+                bool trackChanged = !string.Equals(st.TrackKey, normTrack, StringComparison.Ordinal);
+                if (trackChanged)
+                {
+                    st.TrackKey = normTrack;
+                    st.PlayingTimerActive = false;
+                    st.FirstPlayingTick = 0;
+                    st.SeenPlayingActive = false;
+                    st.FirstSeenPlayingTick = 0;
+                    st.EverAudibleForTrack = false;
+                    st.LastAudibleTick = 0;
+                    if (!string.Equals(st.ConfirmedTrackKey, normTrack, StringComparison.Ordinal))
+                    {
+                        st.Confirmed = false;
+                        st.ConfirmedTrackKey = "";
+                        st.LatchedClassKnown = false;
+                        st.LatchedIsBrowserVideo = isBrowserVideo;
+                    }
+                }
+
+                if (playbackStatus == StatusPaused)
+                {
+                    st.PlayingTimerActive = false;
+                    st.FirstPlayingTick = 0;
+                    st.SeenPlayingActive = false;
+                    // Never pin an unconfirmed session that went straight to Paused (hover-preview release)
+                    if (!st.Confirmed || !string.Equals(st.ConfirmedTrackKey, normTrack, StringComparison.Ordinal))
+                        return false;
+                    if (ignoreBrowserVideo && isBrowserVideo)
+                        return false;
+                    return true;
+                }
+
+                // Status == Playing (4)
+                if (!st.SeenPlayingActive)
+                {
+                    st.SeenPlayingActive = true;
+                    st.FirstSeenPlayingTick = nowTick;
+                }
+
+                if (wasapiAvailable)
+                {
+                    if (hasAudibleAudio)
+                    {
+                        if (!st.EverAudibleForTrack)
+                        {
+                            st.EverAudibleForTrack = true;
+                            st.FirstPlayingTick = nowTick;
+                            st.PlayingTimerActive = true;
+                        }
+                        else if (!st.PlayingTimerActive)
+                        {
+                            st.PlayingTimerActive = true;
+                            st.FirstPlayingTick = nowTick;
+                        }
+                        st.LastAudibleTick = nowTick;
+                    }
+                    else
+                    {
+                        // Silent playback (muted YouTube hover-preview): never confirm without real WASAPI audio
+                        if (!st.EverAudibleForTrack)
+                        {
+                            st.PlayingTimerActive = false;
+                            st.FirstPlayingTick = 0;
+                            // Poll briskly during initial buffering window so real videos starting with brief silence confirm fast
+                            int seenDelta = unchecked(nowTick - st.FirstSeenPlayingTick);
+                            if (seenDelta >= 0 && seenDelta < InitialBufferingWakeMs)
+                                HasPendingBrowserConfirmation = true;
+                            return false;
+                        }
+                        // Allow short silence gaps (e.g. pause between spoken words) if audio was heard recently
+                        int silentMs = unchecked(nowTick - st.LastAudibleTick);
+                        if ((silentMs < 0 || silentMs > AudibleGraceWindowMs) && !st.Confirmed)
+                        {
+                            st.EverAudibleForTrack = false;
+                            st.PlayingTimerActive = false;
+                            st.FirstPlayingTick = 0;
+                            return false;
+                        }
+                    }
+
+                    int elapsedMs = st.PlayingTimerActive ? unchecked(nowTick - st.FirstPlayingTick) : 0;
+                    if (st.Confirmed || (elapsedMs >= ConfirmAudibleMs))
+                    {
+                        st.Confirmed = true;
+                        st.ConfirmedTrackKey = normTrack;
+                    }
+                    else
+                    {
+                        HasPendingBrowserConfirmation = true;
+                        return false;
+                    }
+                }
+                else
+                {
+                    // Fallback when WASAPI endpoint is unavailable: require sustained Playing >= 1500 ms
+                    if (!st.PlayingTimerActive)
+                    {
+                        st.PlayingTimerActive = true;
+                        st.FirstPlayingTick = nowTick;
+                    }
+                    int elapsedMs = unchecked(nowTick - st.FirstPlayingTick);
+                    if (st.Confirmed || elapsedMs >= ConfirmNoWasapiMs)
+                    {
+                        st.Confirmed = true;
+                        st.ConfirmedTrackKey = normTrack;
+                    }
+                    else
+                    {
+                        HasPendingBrowserConfirmation = true;
+                        return false;
+                    }
+                }
+
+                // Confirmed real playback! Once confirmed & Playing, keep video auto-hide stable through quiet movie scenes
+                isConfirmedAudibleForVideoHide = isBrowserVideo;
+
+                if (ignoreBrowserVideo && isBrowserVideo)
+                    return false;
+
+                return true;
+            }
+        }
+
+        public static bool ShouldDisplayCompactMedia(bool hasNativeSession, string title, bool hasCover)
+        {
+            if (!hasNativeSession) return false;
+            string t = (title ?? "").Trim();
+            bool hasTrack = !string.IsNullOrEmpty(t) && !string.Equals(t, "Не воспроизводится", StringComparison.Ordinal);
+            return hasTrack || hasCover;
+        }
+    }
+
+    public static class MultiPlayerMediaController
     {
         private sealed class CachedCoverEntry
         {
@@ -1961,7 +2488,7 @@ namespace DynamicIslandWin
             if (low.Contains("yandexmusic") || low.Contains("yandex.music") || low.Contains("music.yandex") ||
                 low.Contains("яндекс музык") || low.Contains("ru.yandex.desktop.music"))
                 return false;
-            if (low.Contains("chrome") || low.Contains("msedge") || low.Contains("firefox") || low.Contains("308046b0af4a39cb") ||
+            if (low.Contains("chrome") || low.Contains("msedge") || low.Contains("microsoftedge") || low.Contains("firefox") || low.Contains("308046b0af4a39cb") ||
                 low.Contains("opera") || low.Contains("brave") || low.Contains("vivaldi") || low.Contains("browser") ||
                 low.Contains("waterfox") || low.Contains("thorium") || low.Contains("librewolf") || low.Contains("floorp") || low.Contains("whale"))
                 return true;
@@ -2011,6 +2538,7 @@ namespace DynamicIslandWin
         public static event Action OnAsyncCoverArtReady;
 
         private static readonly object _smtcLock = new object();
+        private static readonly object _queryLock = new object();
         private static GlobalSystemMediaTransportControlsSessionManager _cachedMgr = null;
         private static bool _mgrEventsWired = false;
         private static int _lastSessionListRebuildTick = 0;
@@ -2230,11 +2758,15 @@ namespace DynamicIslandWin
             }
         }
 
-        public static List<MediaSessionSnapshot> QueryAllPlayers(bool preferDedicatedPlayers, out MediaSessionSnapshot activeSession, out int activeIndex)
+        public static List<MediaSessionSnapshot> QueryAllPlayers(bool preferDedicatedPlayers, out MediaSessionSnapshot activeSession, out int activeIndex, bool ignoreBrowserVideo = false, CoreAudioBridge audioBridge = null, bool sideEffectFreeProbe = false)
         {
+            lock (_queryLock)
+            {
             var list = new List<MediaSessionSnapshot>();
             bool foundSmtcVideoPlaying = false;
             bool foundBrowserSmtcPlaying = false;
+            if (!sideEffectFreeProbe)
+                BrowserMediaFilter.HasPendingBrowserConfirmation = false;
             int nowTick = Environment.TickCount;
 
             try
@@ -2266,7 +2798,9 @@ namespace DynamicIslandWin
                     _sessionsListDirty = false;
                     _lastSessionListRebuildTick = nowTick;
 
-                    // Prune closed sessions from cache
+                    // Prune closed sessions from cache and browser preview tracker
+                    if (!sideEffectFreeProbe)
+                        BrowserMediaFilter.PruneStaleSessions(seenAppIds);
                     lock (_smtcLock)
                     {
                         if (_sessionCache.Count > seenAppIds.Count + 2)
@@ -2283,6 +2817,7 @@ namespace DynamicIslandWin
                         var s = allRawSessions[sIdx];
                         if (s == null) continue;
                         string appId = s.SourceAppUserModelId ?? "SystemPlayer";
+                        bool isBrowserSession = IsBrowserAppId(appId);
 
                         CachedSmtcSession entry;
                         lock (_smtcLock)
@@ -2296,7 +2831,28 @@ namespace DynamicIslandWin
                         }
 
                         var pb = s.GetPlaybackInfo();
-                        bool isPlaying = pb != null && pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                        int pbStatus = pb != null ? (int)pb.PlaybackStatus : 0; // 0=Closed, 1=Opened, 2=Changing, 3=Stopped, 4=Playing, 5=Paused
+                        bool isPlaying = (pbStatus == 4);
+
+                        // Drop dead/closed sessions immediately and clear stale cached metadata
+                        if (pbStatus == 0 || (isBrowserSession && pbStatus != 4 && pbStatus != 5))
+                        {
+                            if (!sideEffectFreeProbe)
+                            {
+                                entry.Title = "";
+                                entry.Artist = "";
+                                entry.ThumbnailRef = null;
+                                entry.SmtcTypeVideo = false;
+                                entry.SmtcTypeMusic = false;
+                                entry.PropsDirty = true;
+                                if (isBrowserSession)
+                                {
+                                    bool dummyHide;
+                                    BrowserMediaFilter.EvaluateBrowserSession(appId, "", pbStatus, false, audioBridge != null, true, ignoreBrowserVideo, nowTick, out dummyHide);
+                                }
+                            }
+                            continue;
+                        }
 
                         // Fetch cross-process MediaProperties when event flagged dirty, empty title, missing delayed thumbnail, or reconciliation
                         int sinceFetchMs = unchecked(nowTick - entry.LastPropsFetchTick);
@@ -2350,6 +2906,37 @@ namespace DynamicIslandWin
                         bool hasRealMeta = !string.IsNullOrEmpty(entry.Title);
                         string title = entry.Title;
                         string artist = entry.Artist;
+
+                        bool isPureMusic = IsPureMusicOnlyApp(appId);
+                        bool isDedVideo = IsDedicatedVideoApp(appId);
+                        bool smtcTypeVideo = entry.SmtcTypeVideo;
+                        bool smtcTypeMusic = entry.SmtcTypeMusic;
+                        try
+                        {
+                            if (pb != null && pb.PlaybackType.HasValue)
+                            {
+                                if (pb.PlaybackType.Value == MediaPlaybackType.Video) smtcTypeVideo = true;
+                                else if (pb.PlaybackType.Value == MediaPlaybackType.Music) smtcTypeMusic = true;
+                            }
+                        }
+                        catch { }
+
+                        if (isBrowserSession && !hasRealMeta && string.IsNullOrEmpty(artist))
+                        {
+                            if (!sideEffectFreeProbe)
+                            {
+                                bool wasapiOkEmpty = false;
+                                bool hasAudioEmpty = (isPlaying && audioBridge != null) && audioBridge.HasAudibleBrowserAudioWithStatus(appId, out wasapiOkEmpty);
+                                if (isPlaying && smtcTypeVideo && (!wasapiOkEmpty || hasAudioEmpty))
+                                    foundSmtcVideoPlaying = true;
+                                if (!isPlaying)
+                                {
+                                    bool dummyHide;
+                                    BrowserMediaFilter.EvaluateBrowserSession(appId, "", 3, false, wasapiOkEmpty, true, ignoreBrowserVideo, nowTick, out dummyHide);
+                                }
+                            }
+                            continue;
+                        }
                         if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(artist))
                         {
                             title = FormatFriendlyAppName(appId);
@@ -2378,22 +2965,6 @@ namespace DynamicIslandWin
                         }
                         catch { }
 
-                        bool isPureMusic = IsPureMusicOnlyApp(appId);
-                        bool isDedVideo = IsDedicatedVideoApp(appId);
-                        bool smtcTypeVideo = entry.SmtcTypeVideo;
-                        bool smtcTypeMusic = entry.SmtcTypeMusic;
-                        try
-                        {
-                            if (pb != null && pb.PlaybackType.HasValue)
-                            {
-                                if (pb.PlaybackType.Value == MediaPlaybackType.Video) smtcTypeVideo = true;
-                                else if (pb.PlaybackType.Value == MediaPlaybackType.Music) smtcTypeMusic = true;
-                            }
-                        }
-                        catch { }
-
-                        bool isBrowserSession = IsBrowserAppId(appId);
-
                         bool titleLooksVideoExt = false;
                         if (!smtcTypeMusic && !isPureMusic && !string.IsNullOrEmpty(title))
                         {
@@ -2403,11 +2974,42 @@ namespace DynamicIslandWin
                                 titleLooksVideoExt = true;
                         }
 
-                        bool isVideoSession = !isPureMusic && (smtcTypeVideo || isDedVideo || titleLooksVideoExt);
-                        if (isPlaying && isVideoSession)
-                            foundSmtcVideoPlaying = true;
-                        if (isPlaying && isBrowserSession && !smtcTypeMusic)
-                            foundBrowserSmtcPlaying = true;
+                        bool winTitleMatched = false;
+                        string browserWinHint = isBrowserSession ? SystemSensors.GetBrowserWindowTitleHint(appId, entry.Title, out winTitleMatched) : "";
+                        string trackKey = (entry.Title ?? "") + "::" + (entry.Artist ?? "");
+                        bool isBrowserVideo = isBrowserSession && (sideEffectFreeProbe
+                            ? BrowserMediaFilter.IsBrowserVideoSessionMatched(true, smtcTypeVideo, smtcTypeMusic, entry.Title, entry.Artist, browserWinHint, winTitleMatched)
+                            : BrowserMediaFilter.ResolveAndLatchBrowserVideoClass(appId, trackKey, smtcTypeVideo, smtcTypeMusic, entry.Title, entry.Artist, browserWinHint, winTitleMatched));
+                        bool isVideoSession = !isPureMusic && (smtcTypeVideo || isDedVideo || titleLooksVideoExt || isBrowserVideo);
+
+                        if (isBrowserSession && !sideEffectFreeProbe)
+                        {
+                            bool wasapiAvailable = false;
+                            bool hasAudibleAudio = (isPlaying && audioBridge != null) && audioBridge.HasAudibleBrowserAudioWithStatus(appId, out wasapiAvailable);
+                            bool confirmedForVideoHide;
+                            bool allowBrowserInUi = BrowserMediaFilter.EvaluateBrowserSession(
+                                appId, trackKey, pbStatus, hasAudibleAudio, wasapiAvailable,
+                                isBrowserVideo, ignoreBrowserVideo, nowTick, out confirmedForVideoHide);
+
+                            // Keep fullscreen/video auto-hide accurate without false triggers on silent hover previews
+                            if (confirmedForVideoHide)
+                            {
+                                foundSmtcVideoPlaying = true;
+                                foundBrowserSmtcPlaying = true;
+                            }
+                            else if (allowBrowserInUi && isPlaying && !smtcTypeMusic && !BrowserMediaFilter.IsBrowserMusicService(entry.Title, entry.Artist, winTitleMatched ? browserWinHint : ""))
+                            {
+                                foundBrowserSmtcPlaying = true;
+                            }
+
+                            if (!allowBrowserInUi)
+                                continue;
+                        }
+                        else if (!isBrowserSession && !sideEffectFreeProbe)
+                        {
+                            if (isPlaying && isVideoSession)
+                                foundSmtcVideoPlaying = true;
+                        }
 
                         var snap = new MediaSessionSnapshot
                         {
@@ -2418,6 +3020,8 @@ namespace DynamicIslandWin
                             IsPlaying = isPlaying,
                             IsDedicatedPlayer = IsDedicatedMusicApp(appId),
                             IsVideoPlayback = isVideoSession,
+                            IsBrowserSession = isBrowserSession,
+                            IsBrowserVideo = isBrowserVideo,
                             PositionSec = posSec,
                             DurationSec = durSec,
                             SampledAtUtc = DateTime.UtcNow,
@@ -2446,14 +3050,31 @@ namespace DynamicIslandWin
                 }
             }
 
-            SmtcVideoPlayingNow = foundSmtcVideoPlaying;
-            SmtcBrowserPlayingNow = foundBrowserSmtcPlaying;
+            if (!sideEffectFreeProbe)
+            {
+                SmtcVideoPlayingNow = foundSmtcVideoPlaying;
+                SmtcBrowserPlayingNow = foundBrowserSmtcPlaying;
+            }
 
             if (list.Count == 0)
             {
-                lock (_smtcLock) { _prevPlayingAppIds.Clear(); }
+                if (!sideEffectFreeProbe)
+                {
+                    lock (_smtcLock)
+                    {
+                        _prevPlayingAppIds.Clear();
+                        _manualSelectedAppId = "";
+                    }
+                }
                 activeSession = new MediaSessionSnapshot();
                 activeIndex = 0;
+                return list;
+            }
+
+            if (sideEffectFreeProbe)
+            {
+                activeIndex = 0;
+                activeSession = list[0];
                 return list;
             }
 
@@ -2533,6 +3154,7 @@ namespace DynamicIslandWin
 
             AttachOrQueueCoverArtAsync(activeSession, false);
             return list;
+            }
         }
 
         public static string CycleNextPlayer(List<MediaSessionSnapshot> players, string currentAppId = null)
@@ -4305,7 +4927,7 @@ namespace DynamicIslandWin
             totalSessionsCount = 0;
             MediaSessionSnapshot activeSnap;
             int activeIdx;
-            var sessions = MultiPlayerMediaController.QueryAllPlayers(true, out activeSnap, out activeIdx);
+            var sessions = MultiPlayerMediaController.QueryAllPlayers(true, out activeSnap, out activeIdx, false, null, true);
             totalSessionsCount = sessions.Count;
             if (sessions.Count == 0) return false;
 
@@ -8413,14 +9035,109 @@ namespace DynamicIslandWin
             return cnt;
         }
 
+        private static readonly object _browserTitleCacheLock = new object();
+        private static int _browserTitleCacheTick = 0;
+        private static bool _browserTitleCacheInitialized = false;
+        private static List<KeyValuePair<string, string>> _cachedBrowserWindowTitles = new List<KeyValuePair<string, string>>();
+
+        private static string StripLeadingNotificationCount(string winTitle)
+        {
+            if (string.IsNullOrEmpty(winTitle)) return "";
+            string s = winTitle.TrimStart();
+            if (s.Length >= 4 && s[0] == '(')
+            {
+                int close = s.IndexOf(')');
+                if (close > 1 && close <= 6)
+                {
+                    bool allDigits = true;
+                    for (int i = 1; i < close; i++)
+                    {
+                        if (!char.IsDigit(s[i])) { allDigits = false; break; }
+                    }
+                    if (allDigits)
+                        return s.Substring(close + 1).TrimStart();
+                }
+            }
+            return s;
+        }
+
+        public static string GetBrowserWindowTitleHint(string browserAppId, string smtcTitle, out bool matchedByTitle)
+        {
+            matchedByTitle = false;
+            try
+            {
+                List<KeyValuePair<string, string>> snapshot;
+                int now = Environment.TickCount;
+                lock (_browserTitleCacheLock)
+                {
+                    if (!_browserTitleCacheInitialized || unchecked(now - _browserTitleCacheTick) >= 450)
+                    {
+                        var fresh = new List<KeyValuePair<string, string>>();
+                        var pidToStem = new Dictionary<uint, string>();
+                        var sb = new StringBuilder(256);
+                        NativeWin32.EnumWindows((hWnd, lParam) =>
+                        {
+                            if (!NativeWin32.IsWindowVisible(hWnd)) return true;
+                            sb.Length = 0;
+                            if (NativeWin32.GetWindowText(hWnd, sb, 256) <= 0) return true;
+                            string titleTxt = sb.ToString().Trim();
+                            if (string.IsNullOrEmpty(titleTxt)) return true;
+                            uint pid;
+                            NativeWin32.GetWindowThreadProcessId(hWnd, out pid);
+                            if (pid == 0) return true;
+                            string stem;
+                            if (!pidToStem.TryGetValue(pid, out stem))
+                            {
+                                string sOut;
+                                TryQueryProcessPathFast(pid, out sOut);
+                                stem = (sOut ?? "").ToLowerInvariant();
+                                pidToStem[pid] = stem;
+                            }
+                            if (!string.IsNullOrEmpty(stem) && CoreAudioBridge.BrowserProcessStems.Contains(stem))
+                                fresh.Add(new KeyValuePair<string, string>(stem, titleTxt));
+                            return true;
+                        }, IntPtr.Zero);
+                        _cachedBrowserWindowTitles = fresh;
+                        _browserTitleCacheTick = now;
+                        _browserTitleCacheInitialized = true;
+                    }
+                    snapshot = _cachedBrowserWindowTitles;
+                }
+
+                string normTitle = (smtcTitle ?? "").Trim().ToLowerInvariant();
+                string titlePrefix = normTitle.Length > 18 ? normTitle.Substring(0, 18) : normTitle;
+                string singleMatch = "";
+                int matchCount = 0;
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    if (!CoreAudioBridge.MatchesBrowserFamily(snapshot[i].Key, browserAppId)) continue;
+                    string winT = snapshot[i].Value;
+                    string cleanWinLow = StripLeadingNotificationCount(winT).ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(titlePrefix) && cleanWinLow.Contains(titlePrefix))
+                    {
+                        matchedByTitle = true;
+                        return winT;
+                    }
+                    singleMatch = winT;
+                    matchCount++;
+                }
+                return matchCount == 1 ? singleMatch : "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private static bool WindowTitleIndicatesVideo(IntPtr hwnd)
         {
             var sb = new StringBuilder(256);
             NativeWin32.GetWindowText(hwnd, sb, 256);
             string t = sb.ToString().Trim().ToLowerInvariant();
             if (string.IsNullOrEmpty(t)) return false;
-            return t.Contains("youtube") || t.Contains("twitch") || t.Contains("кинопоиск") || t.Contains("kinopoisk") ||
-                   t.Contains("rutube") || t.Contains("vk видео") || t.Contains("vk video") || t.Contains("netflix") ||
+            bool isYtMusic = t.Contains("youtube music") || t.Contains("music.youtube");
+            return (!isYtMusic && t.Contains("youtube")) || t.Contains("twitch") || t.Contains("кинопоиск") || t.Contains("kinopoisk") ||
+                   t.Contains("rutube") || t.Contains("vk видео") || t.Contains("vk video") || t.Contains("vkvideo") || t.Contains("netflix") ||
                    t.Contains("plex") || t.Contains("jellyfin") || t.Contains("media viewer") || t.Contains("просмотр медиа") ||
                    t.Contains("медиаплеер") || t.Contains("кино и тв") || t.Contains("movies & tv") ||
                    t.EndsWith(".mp4", StringComparison.Ordinal) || t.EndsWith(".mkv", StringComparison.Ordinal) ||
@@ -10353,7 +11070,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "3.7.3";
+        public const string CurrentVersionStr = "3.7.4";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -12192,7 +12909,7 @@ namespace DynamicIslandWin
             {
                 _activeTab = 1; _inspectorSubMode = 2;
             }
-            else if (lq.Contains("плеер") || lq.Contains("муз") || lq.Contains("облож") || lq.Contains("лайк"))
+            else if (lq.Contains("плеер") || lq.Contains("муз") || lq.Contains("облож") || lq.Contains("лайк") || lq.Contains("брауз") || lq.Contains("игнор") || lq.Contains("ютуб") || lq.Contains("youtube") || lq.Contains("видео") || lq.Contains("twitch") || lq.Contains("rutube"))
             {
                 _activeTab = 1; _inspectorSubMode = 1;
             }
@@ -12200,7 +12917,7 @@ namespace DynamicIslandWin
             {
                 _activeTab = 1; _inspectorSubMode = 2;
             }
-            else if (lq.Contains("видео") || lq.Contains("кино") || lq.Contains("youtube") || lq.Contains("vlc") || lq.Contains("монит") || lq.Contains("экран") || lq.Contains("игр") || lq.Contains("призр") || lq.Contains("микр") || lq.Contains("отступ") || lq.Contains("сдвиг") || lq.Contains("прозрач") || lq.Contains("метрик") || lq.Contains("ralt") || lq.Contains("хотке"))
+            else if (lq.Contains("кино") || lq.Contains("vlc") || lq.Contains("монит") || lq.Contains("экран") || lq.Contains("игр") || lq.Contains("призр") || lq.Contains("микр") || lq.Contains("отступ") || lq.Contains("сдвиг") || lq.Contains("прозрач") || lq.Contains("метрик") || lq.Contains("ralt") || lq.Contains("хотке"))
             {
                 _activeTab = 2;
             }
@@ -13930,6 +14647,9 @@ namespace DynamicIslandWin
                 iy += 33f;
                 DrawSegmentedToggle(g, new RectangleF(sx, iy, iw, 28f),
                     "ПРИОРИТЕТ ЯНДЕКС / SPOTIFY", _cfg.prefer_music_players, v => _cfg.prefer_music_players = v);
+                iy += 33f;
+                DrawSegmentedToggle(g, new RectangleF(sx, iy, iw, 28f),
+                    "ИГНОРИРОВАТЬ ВИДЕО ИЗ БРАУЗЕРА", _cfg.ignore_browser_video, v => _cfg.ignore_browser_video = v);
                 iy += 33f;
                 DrawSegmentedToggle(g, new RectangleF(sx, iy, iw, 28f),
                     "СКРЫВАТЬ ОСТРОВ ПРИ ПРОСМОТРЕ ВИДЕО", _cfg.hide_on_video_playback, v => _cfg.hide_on_video_playback = v);
@@ -16345,7 +17065,7 @@ namespace DynamicIslandWin
                     {
                         MediaSessionSnapshot active;
                         int activeIdx;
-                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx);
+                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx, _config.ignore_browser_video, _audio);
                         if (active != null && active.NativeSession != null)
                         {
                             MultiPlayerMediaController.AttachOrQueueCoverArtAsync(active, true, i == 0);
@@ -16363,6 +17083,17 @@ namespace DynamicIslandWin
                             _forceImmediatePoll = true;
                             _bgStateDirty = true;
                             _bgWakeEvent.Set();
+                            WakeRenderLoop();
+                        }
+                        else if (players != null && players.Count == 0)
+                        {
+                            lock (_stateLock)
+                            {
+                                _allPlayers = players;
+                                _currentMedia = active ?? new MediaSessionSnapshot();
+                                _currentPlayerIdx = 0;
+                            }
+                            _bgStateDirty = true;
                             WakeRenderLoop();
                         }
                     }
@@ -16722,7 +17453,7 @@ namespace DynamicIslandWin
                 float rawM = (float)Math.Pow(Math.Max(0f, masterPeak), 0.48);
 
                 bool audioActive = (masterPeak > 0.0025f) && !_audio.LastMuted;
-                if (!audioActive && _currentMedia.IsPlaying && !_audio.LastMuted)
+                if (!audioActive && _currentMedia != null && _currentMedia.NativeSession != null && _currentMedia.IsPlaying && !_audio.LastMuted)
                 {
                     rawM = 0.46f; rawL = 0.43f; rawR = 0.43f;
                     audioActive = true;
@@ -17044,7 +17775,7 @@ namespace DynamicIslandWin
                     {
                         MediaSessionSnapshot activeSnap;
                         int activeIdx;
-                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out activeSnap, out activeIdx);
+                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out activeSnap, out activeIdx, _config.ignore_browser_video, _audio);
 
                         string sig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist;
                         if (!string.IsNullOrEmpty(_lastTrackSignature) &&
@@ -17260,6 +17991,8 @@ namespace DynamicIslandWin
                 catch { }
 
                 int waitMs = (_hiddenByFullscreen) ? 1200 : (IsNeonTelemetryGameModeActive() ? 1000 : ((_isFullscreenAppActive && _mode == IslandMode.Idle) ? 2000 : ((_mode == IslandMode.Expanded) ? 800 : ((_mode == IslandMode.Idle && !_watchdog.IsWatchdogArmed && !_currentMedia.IsPlaying) ? 2400 : 1200))));
+                if (BrowserMediaFilter.HasPendingBrowserConfirmation && waitMs > 350)
+                    waitMs = 350;
                 _bgWakeEvent.WaitOne(waitMs);
             }
             if (cpuCounter != null) { try { cpuCounter.Dispose(); } catch { } }
@@ -18138,7 +18871,7 @@ namespace DynamicIslandWin
                     {
                         MediaSessionSnapshot active;
                         int activeIdx;
-                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx);
+                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out active, out activeIdx, _config.ignore_browser_video, _audio);
                         if (players != null && players.Count > 0 && active != null && active.NativeSession != null)
                         {
                             lock (_stateLock)
@@ -18154,6 +18887,28 @@ namespace DynamicIslandWin
                                 try { BeginInvoke((MethodInvoker)delegate { WakeRenderLoop(); RenderLayeredFrame(); }); } catch { }
                             }
                             if (active.IsPlaying) break;
+                        }
+                        else if (players != null && players.Count == 0)
+                        {
+                            bool clearedStale = false;
+                            lock (_stateLock)
+                            {
+                                if (_currentMedia != null && _currentMedia.NativeSession != null)
+                                {
+                                    _allPlayers = players;
+                                    _currentMedia = active ?? new MediaSessionSnapshot();
+                                    _currentPlayerIdx = 0;
+                                    clearedStale = true;
+                                }
+                            }
+                            if (clearedStale)
+                            {
+                                _bgStateDirty = true;
+                                if (IsHandleCreated && !_disposing)
+                                {
+                                    try { BeginInvoke((MethodInvoker)delegate { WakeRenderLoop(); RenderLayeredFrame(); }); } catch { }
+                                }
+                            }
                         }
                     }
                     catch { }
@@ -19124,6 +19879,63 @@ namespace DynamicIslandWin
                         _targetW = _curW;
                         _targetH = _curH;
                         PositionOnMonitor(_config.monitor_index);
+                        if (_config.ignore_browser_video)
+                        {
+                            lock (_stateLock)
+                            {
+                                if (_allPlayers != null && _allPlayers.Count > 0)
+                                {
+                                    var remaining = new List<MediaSessionSnapshot>(_allPlayers.Count);
+                                    for (int pi = 0; pi < _allPlayers.Count; pi++)
+                                    {
+                                        var p = _allPlayers[pi];
+                                        if (p != null && !p.IsBrowserVideo)
+                                            remaining.Add(p);
+                                    }
+                                    if (remaining.Count != _allPlayers.Count)
+                                    {
+                                        _allPlayers = remaining;
+                                        if (remaining.Count == 0)
+                                        {
+                                            _currentMedia = new MediaSessionSnapshot();
+                                            _currentPlayerIdx = 0;
+                                            _lastTrackSignature = "";
+                                            _lastLikeSyncSig = "";
+                                        }
+                                        else if (_currentMedia == null || _currentMedia.IsBrowserVideo)
+                                        {
+                                            _currentMedia = remaining[0];
+                                            _currentPlayerIdx = 0;
+                                            _lastTrackSignature = "";
+                                            _lastLikeSyncSig = "";
+                                        }
+                                        else
+                                        {
+                                            int newIdx = 0;
+                                            for (int ri = 0; ri < remaining.Count; ri++)
+                                            {
+                                                if (string.Equals(remaining[ri].AppId, _currentMedia.AppId, StringComparison.OrdinalIgnoreCase))
+                                                {
+                                                    newIdx = ri;
+                                                    break;
+                                                }
+                                            }
+                                            _currentPlayerIdx = newIdx;
+                                        }
+                                    }
+                                }
+                                else if (_currentMedia != null && _currentMedia.IsBrowserVideo)
+                                {
+                                    _currentMedia = new MediaSessionSnapshot();
+                                    _currentPlayerIdx = 0;
+                                    _lastTrackSignature = "";
+                                    _lastLikeSyncSig = "";
+                                }
+                            }
+                        }
+                        _optimisticPlayStateUntilTick = 0;
+                        _forceImmediatePoll = true;
+                        _bgStateDirty = true;
                         _bgWakeEvent.Set();
                         WakeRenderLoop();
                         RenderLayeredFrame();
@@ -20195,9 +21007,11 @@ namespace DynamicIslandWin
             }
 
             // 2) Far Right: Custom Multi-Style Equalizer (Столбики / Точки / Волна / Зеркальный)
+            // Hide frozen equalizer bars when no real media session is active (prevents ghost flat-line after preview closes)
+            bool hasActiveMediaSession = (media != null && media.NativeSession != null);
             float eqTotalW = 0f;
             string eqStyleNow = _config.eq_style ?? "Столбики";
-            if (eqStyleNow != "Выкл" && eqStyleNow != "Off")
+            if (hasActiveMediaSession && eqStyleNow != "Выкл" && eqStyleNow != "Off")
             {
                 Color eq1, eq2;
                 GetEqualizerColors(alpha, out eq1, out eq2);
@@ -20306,9 +21120,8 @@ namespace DynamicIslandWin
                 float covSz = Math.Min(22f, pill.Height - 10f);
                 string songTitle = (media.Title ?? "").Trim();
                 string songArtist = (media.Artist ?? "").Trim();
-                bool hasTrack = !string.IsNullOrEmpty(songTitle) && songTitle != "Не воспроизводится";
 
-                if (hasTrack || media.CoverBitmap != null)
+                if (BrowserMediaFilter.ShouldDisplayCompactMedia(media.NativeSession != null, songTitle, media.CoverBitmap != null))
                 {
                     float blockW = Math.Min(availCenterW, 186f);
                     float blockX = centerLeft + Math.Max(0f, (availCenterW - blockW) / 2f);

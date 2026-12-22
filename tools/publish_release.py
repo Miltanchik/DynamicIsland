@@ -528,7 +528,7 @@ def git_commit_and_push(repo_root: Path, version_str: str, create_tag: bool) -> 
 
     st = run_g(["status", "--porcelain"])
     if st.stdout.strip():
-        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "app.manifest", "README.md", ".cursorrules", "CLAUDE.md", "GEMINI.md", ".github/workflows/release.yml", "tools/publish_release.py", "release/"], check=False)
+        run_g(["add", "NativeDynamicIsland.cs", "NativeInstaller.cs", "app.manifest", "README.md", "AGENTS.md", "SPEC.md", "PLAN.md", "PROGRESS.md", ".cursorrules", "CLAUDE.md", "GEMINI.md", ".github/workflows/release.yml", "tools/publish_release.py", "tools/run_tests.py", "tests/DynamicIslandTests.cs", "release/"], check=False)
         run_g(["add", "-u"], check=False)
         staged = run_g(["diff", "--cached", "--name-only"])
         if staged.stdout.strip():

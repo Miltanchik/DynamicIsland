@@ -1,4 +1,6 @@
-## Правило автоматической публикации обновлений Dynamic Island (`Miltanchik/DynamicIsland`)
+## Правило работы и автоматической публикации Dynamic Island (`Miltanchik/DynamicIsland`)
+
+Следуй рабочему протоколу в `AGENTS.md` (память в `SPEC.md`/`PLAN.md`/`PROGRESS.md`, TDD — сначала красные автотесты в `tests/DynamicIslandTests.cs` без их ослабления после написания кода, независимое ревью субагентом, визуальная проверка UI и проверка Windows Defender).
 
 Git-репозиторий (`https://github.com/Miltanchik/DynamicIsland.git`) содержит исходники, установщик и папку `release/`.
 После каждого завершённого изменения в приложении необходимо выполнять полный релизный пайплайн (через `py -3 tools/publish_release.py patch --changelog-file <utf8_notes> --update-local`), не ломая систему автообновления:

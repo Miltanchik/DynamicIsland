@@ -23,5 +23,6 @@ dist/
 *.log
 .autosync/
 
-# Ignore intermediate binaries in root; keep ready-to-share installer & app in release/
+# Ignore intermediate binaries in root and test outputs; keep ready-to-share installer & app in release/
 /*.exe
+tests/bin/
