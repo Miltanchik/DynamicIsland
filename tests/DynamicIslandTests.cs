@@ -616,6 +616,216 @@ namespace DynamicIslandTests
                 }
             }
 
+            // =========================================================================
+            // 8. v4.0.1 SPEC TESTS (Background Likes Fix + 5 New Modules)
+            // =========================================================================
+            if (cfgType != null)
+            {
+                object cfg401 = Activator.CreateInstance(cfgType);
+                AssertTrue(cfgType.GetProperty("enable_notif_interceptor") != null, "Config v4.0.1 has enable_notif_interceptor");
+                AssertTrue(cfgType.GetProperty("notif_hide_fullscreen") != null, "Config v4.0.1 has notif_hide_fullscreen");
+                AssertTrue(cfgType.GetProperty("notif_hold_ms") != null, "Config v4.0.1 has notif_hold_ms");
+                AssertTrue(cfgType.GetProperty("notif_whitelist") != null, "Config v4.0.1 has notif_whitelist");
+                AssertTrue(cfgType.GetProperty("enable_quick_calc") != null, "Config v4.0.1 has enable_quick_calc");
+                AssertTrue(cfgType.GetProperty("pomodoro_break_minutes") != null, "Config v4.0.1 has pomodoro_break_minutes");
+                AssertTrue(cfgType.GetProperty("enable_pomodoro_outline") != null, "Config v4.0.1 has enable_pomodoro_outline");
+                AssertTrue(cfgType.GetProperty("pomodoro_auto_cycle") != null, "Config v4.0.1 has pomodoro_auto_cycle");
+                AssertTrue(cfgType.GetProperty("enable_shutdown_timer") != null, "Config v4.0.1 has enable_shutdown_timer");
+                AssertTrue(cfgType.GetProperty("center_idle_clock") != null, "Config v4.0.1 has center_idle_clock");
+                if (cfgType.GetProperty("pomodoro_break_minutes") != null)
+                    AssertEq(5, (int)cfgType.GetProperty("pomodoro_break_minutes").GetValue(cfg401, null), "pomodoro_break_minutes defaults to 5");
+                if (cfgType.GetProperty("center_idle_clock") != null)
+                    AssertTrue((bool)cfgType.GetProperty("center_idle_clock").GetValue(cfg401, null), "center_idle_clock defaults to true");
+                if (cfgType.GetProperty("enable_pomodoro_outline") != null)
+                    AssertTrue((bool)cfgType.GetProperty("enable_pomodoro_outline").GetValue(cfg401, null), "enable_pomodoro_outline defaults to true");
+            }
+
+            // 8A. Background Like-Sync helpers (multi-artist token extraction + DEFERRED_DOM backoff)
+            Type favType = asm.GetType("DynamicIslandWin.PlayerFavoriteEngine");
+            AssertTrue(favType != null, "PlayerFavoriteEngine type exists");
+            if (favType != null)
+            {
+                MethodInfo mArt = favType.GetMethod("ExtractArtistTokens", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mBack = favType.GetMethod("ShouldBackoffDeferredDom", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mArt != null && mBack != null, "PlayerFavoriteEngine exposes ExtractArtistTokens & ShouldBackoffDeferredDom");
+                if (mArt != null)
+                {
+                    string[] toks = (string[])mArt.Invoke(null, new object[] { "LIZER, Highself feat. COLD CARTI" });
+                    AssertTrue(toks != null && toks.Length >= 3, "ExtractArtistTokens splits multi-artist SMTC string into individual tokens");
+                }
+                if (mBack != null)
+                {
+                    AssertFalse((bool)mBack.Invoke(null, new object[] { 1 }), "1st DEFERRED_DOM does not back off");
+                    AssertFalse((bool)mBack.Invoke(null, new object[] { 2 }), "2nd DEFERRED_DOM does not back off");
+                    AssertTrue((bool)mBack.Invoke(null, new object[] { 3 }), "3rd+ consecutive DEFERRED_DOM triggers backoff");
+                }
+                MethodInfo mStale = favType.GetMethod("IsDomStaleForTrack", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mAntiOcc = favType.GetMethod("HasAntiOcclusionFlags", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mNorm = favType.GetMethod("NormalizeProbeTextPublic", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mStale != null && mAntiOcc != null && mNorm != null,
+                    "PlayerFavoriteEngine exposes IsDomStaleForTrack, HasAntiOcclusionFlags & NormalizeProbeTextPublic");
+                if (mStale != null)
+                {
+                    AssertTrue((bool)mStale.Invoke(null, new object[] { true, "индикатор", false, false }),
+                        "Chromium player with unmatched titleProbe is ALWAYS stale (prevents foreground false READ)");
+                    AssertFalse((bool)mStale.Invoke(null, new object[] { true, "индикатор", true, false }),
+                        "Chromium player with matched titleProbe is live");
+                    AssertFalse((bool)mStale.Invoke(null, new object[] { false, "track", false, false }),
+                        "Non-Chromium player does not use Chromium DOM staleness guard");
+                }
+                if (mAntiOcc != null)
+                {
+                    AssertFalse((bool)mAntiOcc.Invoke(null, new object[] { "\"C:\\YandexMusic\\Яндекс Музыка.exe\"" }),
+                        "Default Yandex Music command line detected as missing anti-occlusion flags");
+                    AssertTrue((bool)mAntiOcc.Invoke(null, new object[] { "\"C:\\YandexMusic\\Яндекс Музыка.exe\" --disable-features=CalculateNativeWinOcclusion" }),
+                        "CalculateNativeWinOcclusion flag detected properly");
+                    AssertTrue((bool)mAntiOcc.Invoke(null, new object[] { "spotify.exe --disable-backgrounding-occluded-windows" }),
+                        "disable-backgrounding-occluded-windows flag detected properly");
+                }
+                if (mNorm != null)
+                {
+                    AssertEq("еж", (string)mNorm.Invoke(null, new object[] { "«Ёж»" }),
+                        "NormalizeProbeTextPublic strips guillemets and folds ё->е");
+                }
+            }
+
+            // 8B. NotificationInterceptorService (whitelist matching, XML toast parsing, dedupe)
+            Type notifType = asm.GetType("DynamicIslandWin.NotificationInterceptorService");
+            AssertTrue(notifType != null, "NotificationInterceptorService type exists");
+            if (notifType != null)
+            {
+                MethodInfo mWl = notifType.GetMethod("MatchesWhitelist", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mXml = notifType.GetMethod("TryParseToastXml", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mWl != null && mXml != null, "NotificationInterceptorService exposes MatchesWhitelist & TryParseToastXml");
+                if (mWl != null)
+                {
+                    var wl = new System.Collections.Generic.List<string> { "telegram", "discord", "steam" };
+                    AssertTrue((bool)mWl.Invoke(null, new object[] { "Telegram.TelegramDesktop", wl }), "Telegram Desktop matches whitelist");
+                    AssertTrue((bool)mWl.Invoke(null, new object[] { "AyuGram.exe", wl }), "AyuGram alias matches telegram whitelist");
+                    AssertTrue((bool)mWl.Invoke(null, new object[] { "com.squirrel.Discord.Discord", wl }), "Discord matches whitelist");
+                    AssertTrue((bool)mWl.Invoke(null, new object[] { "Steam", wl }), "Steam matches whitelist");
+                    AssertFalse((bool)mWl.Invoke(null, new object[] { "Windows.Defender.Security", wl }), "Unlisted app rejected by whitelist");
+                }
+                if (mXml != null)
+                {
+                    object[] xmlArgs = new object[] { "<toast><visual><binding template=\"ToastGeneric\"><text>Иван &amp; Ко</text><text>Го в катку &lt;5 мин&gt;</text></binding></visual></toast>", null, null };
+                    bool parsed = (bool)mXml.Invoke(null, xmlArgs);
+                    AssertTrue(parsed, "TryParseToastXml parses valid Windows toast XML");
+                    AssertEq("Иван & Ко", (string)xmlArgs[1], "TryParseToastXml decodes XML entities in title");
+                    AssertEq("Го в катку <5 мин>", (string)xmlArgs[2], "TryParseToastXml decodes XML entities in preview text");
+                }
+            }
+
+            // 8C. QuickCalcEngine (math, Russian decimal comma, percentages, units, currency)
+            Type calcType = asm.GetType("DynamicIslandWin.QuickCalcEngine");
+            AssertTrue(calcType != null, "QuickCalcEngine type exists");
+            if (calcType != null)
+            {
+                MethodInfo mEval = calcType.GetMethod("TryEvaluate", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mEval != null, "QuickCalcEngine.TryEvaluate exists");
+                if (mEval != null)
+                {
+                    object[] a1 = new object[] { "1450 * 0.85", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a1) && ((string)a1[1]).Contains("1232.5"), "QuickCalc evaluates 1450 * 0.85 = 1232.5", (string)a1[1]);
+
+                    object[] a2 = new object[] { "(10 + 5) * 2^3", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a2) && (string)a2[1] == "120", "QuickCalc evaluates (10 + 5) * 2^3 = 120", (string)a2[1]);
+
+                    object[] a3 = new object[] { "1450 * 0,85", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a3) && ((string)a3[1]).Contains("1232.5"), "QuickCalc supports Russian decimal comma", (string)a3[1]);
+
+                    object[] a4 = new object[] { "200 + 15%", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a4) && (string)a4[1] == "230", "QuickCalc evaluates 200 + 15% = 230", (string)a4[1]);
+
+                    object[] a5 = new object[] { "100 см в дюймы", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a5) && ((string)a5[1]).Contains("39.37"), "QuickCalc converts 100 cm to ~39.37 in", (string)a5[1]);
+
+                    object[] a6 = new object[] { "2048 мб в гб", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a6) && ((string)a6[1]).StartsWith("2 "), "QuickCalc converts 2048 MB to 2 GB", (string)a6[1]);
+
+                    object[] a7 = new object[] { "50 usd", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a7) && ((string)a7[1]).Contains("RUB"), "QuickCalc converts '50 usd' to RUB", (string)a7[1]);
+
+                    object[] a8 = new object[] { "10 / 0", null, null };
+                    AssertFalse((bool)mEval.Invoke(null, a8), "QuickCalc safely rejects division by zero");
+
+                    object[] a9 = new object[] { "-2^2", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a9) && (string)a9[1] == "-4", "QuickCalc evaluates -2^2 = -4 (power binds tighter than unary minus)", (string)a9[1]);
+
+                    object[] a10 = new object[] { "(-2)^2", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a10) && (string)a10[1] == "4", "QuickCalc evaluates (-2)^2 = 4", (string)a10[1]);
+
+                    object[] a11 = new object[] { "200 + (10 + 5)%", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a11) && (string)a11[1] == "230", "QuickCalc evaluates 200 + (10 + 5)% = 230", (string)a11[1]);
+
+                    object[] a12 = new object[] { "50%", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a12) && (string)a12[1] == "0.5", "QuickCalc evaluates standalone 50% = 0.5", (string)a12[1]);
+
+                    object[] a13 = new object[] { "$50", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a13) && ((string)a13[1]).Contains("RUB"), "QuickCalc converts leading currency symbol $50 to RUB", (string)a13[1]);
+
+                    object[] a14 = new object[] { "100 eur->rub", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a14) && ((string)a14[1]).Contains("RUB"), "QuickCalc supports spaceless arrow '100 eur->rub'", (string)a14[1]);
+
+                    object[] a15 = new object[] { "10 % -3", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, a15) && (string)a15[1] == "1", "QuickCalc treats '10 % -3' as modulo = 1", (string)a15[1]);
+                }
+            }
+
+            // 8D. ShutdownTimerService (presets, 60s warning, cancel, after-downloads mode)
+            Type shutType = asm.GetType("DynamicIslandWin.ShutdownTimerService");
+            AssertTrue(shutType != null, "ShutdownTimerService type exists");
+            if (shutType != null)
+            {
+                object svc = Activator.CreateInstance(shutType);
+                MethodInfo mSched = shutType.GetMethod("ScheduleMinutes", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mSchedDl = shutType.GetMethod("ScheduleAfterDownloads", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mTick = shutType.GetMethod("TickOneSecond", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mCancel = shutType.GetMethod("Cancel", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo pAct = shutType.GetProperty("IsActive", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo pWarn = shutType.GetProperty("IsWarningPhase", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo pRem = shutType.GetProperty("RemainingSeconds", BindingFlags.Public | BindingFlags.Instance);
+                AssertTrue(mSched != null && mSchedDl != null && mTick != null && mCancel != null && pAct != null && pWarn != null && pRem != null,
+                    "ShutdownTimerService exposes ScheduleMinutes/ScheduleAfterDownloads/TickOneSecond/Cancel");
+                if (mSched != null && mTick != null && mCancel != null)
+                {
+                    mSched.Invoke(svc, new object[] { 1 });
+                    AssertTrue((bool)pAct.GetValue(svc, null), "ShutdownTimerService active after ScheduleMinutes(1)");
+                    AssertEq(60, (int)pRem.GetValue(svc, null), "ScheduleMinutes(1) sets 60 seconds");
+                    AssertTrue((bool)pWarn.GetValue(svc, null), "60 seconds enters 60s warning phase");
+                    bool execNow = (bool)mTick.Invoke(svc, new object[] { false });
+                    AssertFalse(execNow, "Tick at 60s->59s does not trigger shutdown yet");
+                    AssertEq(59, (int)pRem.GetValue(svc, null), "Tick decrements remaining seconds to 59");
+                    mCancel.Invoke(svc, null);
+                    AssertFalse((bool)pAct.GetValue(svc, null), "Cancel clears ShutdownTimerService");
+
+                    // After-downloads mode: waits while active, starts 60s warning once downloads finish
+                    mSchedDl.Invoke(svc, null);
+                    mTick.Invoke(svc, new object[] { true }); // saw active download
+                    AssertFalse((bool)pWarn.GetValue(svc, null), "After-downloads stays waiting while download is active");
+                    mTick.Invoke(svc, new object[] { false }); // download finished!
+                    AssertTrue((bool)pWarn.GetValue(svc, null), "After-downloads enters 60s warning countdown after download completes");
+                    mCancel.Invoke(svc, null);
+
+                    // Debounced after-downloads mode: requires quiet streak & aborts warning if download resumes!
+                    MethodInfo mTickDeb = shutType.GetMethod("TickOneSecondDebounced", BindingFlags.Public | BindingFlags.Instance);
+                    AssertTrue(mTickDeb != null, "ShutdownTimerService exposes TickOneSecondDebounced");
+                    if (mTickDeb != null)
+                    {
+                        mSchedDl.Invoke(svc, null);
+                        mTickDeb.Invoke(svc, new object[] { true, 3 });
+                        mTickDeb.Invoke(svc, new object[] { false, 3 });
+                        mTickDeb.Invoke(svc, new object[] { false, 3 });
+                        AssertFalse((bool)pWarn.GetValue(svc, null), "Debounced after-downloads does not trigger before quiet streak completes");
+                        mTickDeb.Invoke(svc, new object[] { false, 3 });
+                        AssertTrue((bool)pWarn.GetValue(svc, null), "Debounced after-downloads enters 60s warning after full quiet streak");
+                        mTickDeb.Invoke(svc, new object[] { true, 3 }); // download resumed during 60s warning!
+                        AssertFalse((bool)pWarn.GetValue(svc, null), "Download resume during 60s warning aborts warning back to waiting state");
+                        mCancel.Invoke(svc, null);
+                    }
+                }
+            }
+
             Console.WriteLine(string.Format("=== Result: {0} passed, {1} failed ===", _passed, _failed));
             if (_failed > 0)
             {
