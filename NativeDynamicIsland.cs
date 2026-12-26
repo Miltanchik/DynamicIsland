@@ -36,9 +36,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island for Windows")]
 [assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
 [assembly: AssemblyTrademark("Dynamic Island for Windows")]
-[assembly: AssemblyVersion("4.0.2.0")]
-[assembly: AssemblyFileVersion("4.0.2.0")]
-[assembly: AssemblyInformationalVersion("4.0.2")]
+[assembly: AssemblyVersion("4.0.3.0")]
+[assembly: AssemblyFileVersion("4.0.3.0")]
+[assembly: AssemblyInformationalVersion("4.0.3")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -2603,7 +2603,8 @@ namespace DynamicIslandWin
 
         private static readonly string[] PureMusicOnlyKeywords = new string[]
         {
-            "яндекс", "yandexmusic", "yandex.music", "spotify", "aimp", "foobar",
+            "яндекс", "yandexmusic", "yandex.music", "music.yandex", "ru.yandex.desktop.music",
+            "spotify", "aimp", "foobar",
             "itunes", "applemusic", "deezer", "tidal",
             "soundcloud", "vkmusic", "vk music", "winamp", "musicbee"
         };
@@ -3059,8 +3060,11 @@ namespace DynamicIslandWin
 
         private static readonly object _smtcLock = new object();
         private static readonly object _queryLock = new object();
+        private static readonly object _coverWinRtReadLock = new object();
         private static GlobalSystemMediaTransportControlsSessionManager _cachedMgr = null;
         private static bool _mgrEventsWired = false;
+        private static TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs> _mgrSessionsChangedHandler = null;
+        private static TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, CurrentSessionChangedEventArgs> _mgrCurrentSessionChangedHandler = null;
         private static int _lastSessionListRebuildTick = 0;
         private static volatile bool _sessionsListDirty = true;
 
@@ -3073,12 +3077,15 @@ namespace DynamicIslandWin
             public string ExtraHint = "";
             public bool SmtcTypeVideo = false;
             public bool SmtcTypeMusic = false;
+            public bool PlaybackTypeChecked = false;
             public IRandomAccessStreamReference ThumbnailRef = null;
             public int ThumbnailVersion = 0;
             public volatile bool PropsDirty = true;
             public int LastPropsFetchTick = 0;
             public int MissingThumbRetries = 0;
             public bool EventsWired = false;
+            public TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs> MediaPropsHandler = null;
+            public TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs> PlaybackInfoHandler = null;
         }
 
         private static int _globalThumbVersionSeq = 0;
@@ -3130,30 +3137,92 @@ namespace DynamicIslandWin
         internal static T WaitWinRt<T>(IAsyncOperation<T> op, int timeoutMs = 450)
         {
             if (op == null) return default(T);
+            IAsyncInfo info = op as IAsyncInfo;
             try
             {
-                IAsyncInfo info = (IAsyncInfo)op;
+                if (info == null) return default(T);
                 if (info.Status == AsyncStatus.Completed)
                     return op.GetResults();
 
-                using (var mres = new ManualResetEventSlim(false))
+                var mres = new ManualResetEventSlim(false);
+                var mresLock = new object();
+                bool mresDisposed = false;
+                try
                 {
                     op.Completed = (asyncOp, status) =>
                     {
-                        try { mres.Set(); } catch { }
+                        lock (mresLock)
+                        {
+                            if (!mresDisposed)
+                            {
+                                try { mres.Set(); } catch { }
+                            }
+                        }
                     };
                     if (info.Status != AsyncStatus.Started)
-                        mres.Set();
+                    {
+                        lock (mresLock)
+                        {
+                            if (!mresDisposed)
+                            {
+                                try { mres.Set(); } catch { }
+                            }
+                        }
+                    }
                     if (!mres.Wait(timeoutMs))
                     {
                         try { if (info.Status == AsyncStatus.Started) info.Cancel(); } catch { }
                     }
                 }
+                finally
+                {
+                    lock (mresLock)
+                    {
+                        mresDisposed = true;
+                        try { mres.Dispose(); } catch { }
+                    }
+                }
+
                 if (info.Status == AsyncStatus.Completed)
                     return op.GetResults();
             }
             catch { }
+            finally
+            {
+                if (info != null)
+                {
+                    try
+                    {
+                        if (info.Status != AsyncStatus.Started)
+                            info.Close();
+                    }
+                    catch { }
+                }
+            }
             return default(T);
+        }
+
+        public static bool ShouldRefreshSmtcSessionList(bool sessionsListDirty, int cachedSessionCount, int lastRebuildTick, int nowTick, bool sideEffectFreeProbe)
+        {
+            if (sessionsListDirty || cachedSessionCount <= 0 || sideEffectFreeProbe)
+                return true;
+            return unchecked(nowTick - lastRebuildTick) >= 10000;
+        }
+
+        public static void ApplyPlaybackTypeValue(MediaPlaybackType? playbackType, ref bool smtcTypeVideo, ref bool smtcTypeMusic)
+        {
+            if (!playbackType.HasValue) return;
+            MediaPlaybackType val = playbackType.Value;
+            if (val == MediaPlaybackType.Video)
+            {
+                smtcTypeVideo = true;
+                smtcTypeMusic = false;
+            }
+            else if (val == MediaPlaybackType.Music)
+            {
+                smtcTypeMusic = true;
+                smtcTypeVideo = false;
+            }
         }
 
         public static bool IsDedicatedMusicApp(string appIdOrName)
@@ -3236,8 +3305,10 @@ namespace DynamicIslandWin
                         _mgrEventsWired = true;
                         try
                         {
-                            mgr.SessionsChanged += (s, e) => { _sessionsListDirty = true; RaiseSmtcChanged(); };
-                            mgr.CurrentSessionChanged += (s, e) => { _sessionsListDirty = true; RaiseSmtcChanged(); };
+                            _mgrSessionsChangedHandler = (s, e) => { _sessionsListDirty = true; RaiseSmtcChanged(); };
+                            _mgrCurrentSessionChangedHandler = (s, e) => { _sessionsListDirty = true; RaiseSmtcChanged(); };
+                            mgr.SessionsChanged += _mgrSessionsChangedHandler;
+                            mgr.CurrentSessionChanged += _mgrCurrentSessionChangedHandler;
                         }
                         catch { }
                     }
@@ -3252,22 +3323,80 @@ namespace DynamicIslandWin
             entry.EventsWired = true;
             try
             {
-                entry.Session.MediaPropertiesChanged += (s, e) =>
+                TypedEventHandler<GlobalSystemMediaTransportControlsSession, MediaPropertiesChangedEventArgs> mediaHandler = (s, e) =>
                 {
                     entry.PropsDirty = true;
+                    entry.PlaybackTypeChecked = false;
                     Volatile.Write(ref entry.ThumbnailVersion, NextThumbVersion());
                     RaiseSmtcChanged();
                 };
-                entry.Session.PlaybackInfoChanged += (s, e) =>
+                TypedEventHandler<GlobalSystemMediaTransportControlsSession, PlaybackInfoChangedEventArgs> pbHandler = (s, e) =>
                 {
                     RaiseSmtcChanged();
                 };
-                entry.Session.TimelinePropertiesChanged += (s, e) =>
-                {
-                    // Timeline advances locally via GetLivePositionSec(); avoid waking full poll & UI on every player tick
-                };
+                entry.MediaPropsHandler = mediaHandler;
+                entry.PlaybackInfoHandler = pbHandler;
+                entry.Session.MediaPropertiesChanged += mediaHandler;
+                entry.Session.PlaybackInfoChanged += pbHandler;
             }
             catch { }
+        }
+
+        private static void UnwireSessionEvents(CachedSmtcSession entry)
+        {
+            if (entry == null) return;
+            GlobalSystemMediaTransportControlsSession ses = entry.Session;
+            var mediaHandler = entry.MediaPropsHandler;
+            var pbHandler = entry.PlaybackInfoHandler;
+            entry.MediaPropsHandler = null;
+            entry.PlaybackInfoHandler = null;
+            entry.EventsWired = false;
+            entry.ThumbnailRef = null;
+            if (ses != null)
+            {
+                if (mediaHandler != null)
+                {
+                    try { ses.MediaPropertiesChanged -= mediaHandler; } catch { }
+                }
+                if (pbHandler != null)
+                {
+                    try { ses.PlaybackInfoChanged -= pbHandler; } catch { }
+                }
+            }
+        }
+
+        public static void UnwireAllSmtcSessions()
+        {
+            List<CachedSmtcSession> snapshot = null;
+            GlobalSystemMediaTransportControlsSessionManager mgr = null;
+            TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs> scHandler = null;
+            TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, CurrentSessionChangedEventArgs> csHandler = null;
+            lock (_smtcLock)
+            {
+                if (_sessionCache.Count > 0)
+                {
+                    snapshot = new List<CachedSmtcSession>(_sessionCache.Values);
+                    _sessionCache.Clear();
+                }
+                mgr = _cachedMgr;
+                scHandler = _mgrSessionsChangedHandler;
+                csHandler = _mgrCurrentSessionChangedHandler;
+                _cachedMgr = null;
+                _mgrSessionsChangedHandler = null;
+                _mgrCurrentSessionChangedHandler = null;
+                _mgrEventsWired = false;
+                _sessionsListDirty = true;
+            }
+            if (snapshot != null)
+            {
+                for (int i = 0; i < snapshot.Count; i++)
+                    UnwireSessionEvents(snapshot[i]);
+            }
+            if (mgr != null)
+            {
+                if (scHandler != null) { try { mgr.SessionsChanged -= scHandler; } catch { } }
+                if (csHandler != null) { try { mgr.CurrentSessionChanged -= csHandler; } catch { } }
+            }
         }
 
         public static void InvalidateHwndCache()
@@ -3284,6 +3413,7 @@ namespace DynamicIslandWin
                 if (_sessionCache.TryGetValue(appId, out entry) && entry != null)
                 {
                     entry.PropsDirty = true;
+                    entry.PlaybackTypeChecked = false;
                     entry.ThumbnailRef = null;
                     entry.MissingThumbRetries = 0;
                     Volatile.Write(ref entry.ThumbnailVersion, NextThumbVersion());
@@ -3351,6 +3481,7 @@ namespace DynamicIslandWin
 
         public static void DisposeCoverCaches()
         {
+            UnwireAllSmtcSessions();
             lock (_coverLock)
             {
                 foreach (var kv in _coverCache)
@@ -3387,56 +3518,96 @@ namespace DynamicIslandWin
                 {
                     var allRawSessions = new List<GlobalSystemMediaTransportControlsSession>();
                     var seenAppIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    var sessions = mgr.GetSessions();
-                    if (sessions != null)
+
+                    int cachedCount;
+                    lock (_smtcLock) { cachedCount = _sessionCache.Count; }
+                    bool needRebuildList = ShouldRefreshSmtcSessionList(_sessionsListDirty, cachedCount, _lastSessionListRebuildTick, nowTick, sideEffectFreeProbe);
+
+                    if (needRebuildList)
                     {
-                        foreach (var s in sessions)
+                        var sessions = mgr.GetSessions();
+                        if (sessions != null)
                         {
-                            if (s == null) continue;
-                            string aid = s.SourceAppUserModelId ?? "";
-                            if (seenAppIds.Add(aid))
-                                allRawSessions.Add(s);
-                        }
-                    }
-                    // Never resurrect a closed/dropped session from GetCurrentSession() when GetSessions() already returned sessions;
-                    // only fall back to GetCurrentSession() if GetSessions() was empty AND it is actively Playing (4).
-                    if (allRawSessions.Count == 0)
-                    {
-                        try
-                        {
-                            var curSes = mgr.GetCurrentSession();
-                            if (curSes != null)
+                            foreach (var s in sessions)
                             {
-                                var curPb = curSes.GetPlaybackInfo();
-                                int curSt = curPb != null ? (int)curPb.PlaybackStatus : 0;
-                                if (curSt == 4 && seenAppIds.Add(curSes.SourceAppUserModelId ?? ""))
-                                    allRawSessions.Add(curSes);
+                                if (s == null) continue;
+                                string aid = s.SourceAppUserModelId ?? "";
+                                if (seenAppIds.Add(aid))
+                                    allRawSessions.Add(s);
                             }
                         }
-                        catch { }
-                    }
-
-                    _sessionsListDirty = false;
-                    _lastSessionListRebuildTick = nowTick;
-
-                    // Immediately prune closed/vanished sessions from cache, browser preview tracker, and dismissed list
-                    if (!sideEffectFreeProbe)
-                    {
-                        BrowserMediaFilter.PruneStaleSessions(seenAppIds);
-                        PruneDismissedSessions(seenAppIds);
-                    }
-                    lock (_smtcLock)
-                    {
-                        if (_sessionCache.Count > 0)
+                        // Never resurrect a closed/dropped session from GetCurrentSession() when GetSessions() already returned sessions;
+                        // only fall back to GetCurrentSession() if GetSessions() was empty AND it is actively Playing (4).
+                        if (allRawSessions.Count == 0)
                         {
-                            var deadKeys = new List<string>();
-                            foreach (var kv in _sessionCache)
-                                if (!seenAppIds.Contains(kv.Key)) deadKeys.Add(kv.Key);
-                            for (int d = 0; d < deadKeys.Count; d++)
+                            try
                             {
-                                _sessionCache.Remove(deadKeys[d]);
-                                if (!sideEffectFreeProbe)
-                                    InvalidateActiveCoverLoads(deadKeys[d], false);
+                                var curSes = mgr.GetCurrentSession();
+                                if (curSes != null)
+                                {
+                                    var curPb = curSes.GetPlaybackInfo();
+                                    int curSt = curPb != null ? (int)curPb.PlaybackStatus : 0;
+                                    if (curSt == 4 && seenAppIds.Add(curSes.SourceAppUserModelId ?? ""))
+                                        allRawSessions.Add(curSes);
+                                }
+                            }
+                            catch { }
+                        }
+
+                        _sessionsListDirty = false;
+                        _lastSessionListRebuildTick = nowTick;
+
+                        // Immediately prune closed/vanished sessions from cache, browser preview tracker, and dismissed list
+                        if (!sideEffectFreeProbe)
+                        {
+                            BrowserMediaFilter.PruneStaleSessions(seenAppIds);
+                            PruneDismissedSessions(seenAppIds);
+                        }
+                        List<CachedSmtcSession> deadToUnwire = null;
+                        List<string> deadKeysForCover = null;
+                        lock (_smtcLock)
+                        {
+                            if (_sessionCache.Count > 0)
+                            {
+                                var deadKeys = new List<string>();
+                                foreach (var kv in _sessionCache)
+                                    if (!seenAppIds.Contains(kv.Key)) deadKeys.Add(kv.Key);
+                                for (int d = 0; d < deadKeys.Count; d++)
+                                {
+                                    CachedSmtcSession deadEntry;
+                                    if (_sessionCache.TryGetValue(deadKeys[d], out deadEntry))
+                                    {
+                                        _sessionCache.Remove(deadKeys[d]);
+                                        if (deadToUnwire == null) deadToUnwire = new List<CachedSmtcSession>();
+                                        deadToUnwire.Add(deadEntry);
+                                    }
+                                    if (!sideEffectFreeProbe)
+                                    {
+                                        if (deadKeysForCover == null) deadKeysForCover = new List<string>();
+                                        deadKeysForCover.Add(deadKeys[d]);
+                                    }
+                                }
+                            }
+                        }
+                        if (deadToUnwire != null)
+                        {
+                            for (int d = 0; d < deadToUnwire.Count; d++)
+                                UnwireSessionEvents(deadToUnwire[d]);
+                        }
+                        if (deadKeysForCover != null)
+                        {
+                            for (int d = 0; d < deadKeysForCover.Count; d++)
+                                InvalidateActiveCoverLoads(deadKeysForCover[d], false);
+                        }
+                    }
+                    else
+                    {
+                        lock (_smtcLock)
+                        {
+                            foreach (var kv in _sessionCache)
+                            {
+                                if (kv.Value != null && kv.Value.Session != null && seenAppIds.Add(kv.Key))
+                                    allRawSessions.Add(kv.Value.Session);
                             }
                         }
                     }
@@ -3445,25 +3616,37 @@ namespace DynamicIslandWin
                     {
                         var s = allRawSessions[sIdx];
                         if (s == null) continue;
-                        string appId = s.SourceAppUserModelId ?? "SystemPlayer";
+                        string appId;
+                        try { appId = s.SourceAppUserModelId ?? "SystemPlayer"; }
+                        catch { _sessionsListDirty = true; continue; }
 
                         CachedSmtcSession entry;
+                        CachedSmtcSession replacedOld = null;
+                        bool needWireNew = false;
                         lock (_smtcLock)
                         {
-                            if (!_sessionCache.TryGetValue(appId, out entry) || !ReferenceEquals(entry.Session, s))
+                            if (!_sessionCache.TryGetValue(appId, out entry) || entry == null || !ReferenceEquals(entry.Session, s))
                             {
+                                replacedOld = entry;
                                 entry = new CachedSmtcSession { Session = s, AppId = appId, PropsDirty = true };
                                 _sessionCache[appId] = entry;
-                                WireSessionEventsOnce(entry);
+                                needWireNew = true;
                             }
                         }
+                        if (replacedOld != null)
+                            UnwireSessionEvents(replacedOld);
+                        if (needWireNew)
+                            WireSessionEventsOnce(entry);
 
-                        var pb = s.GetPlaybackInfo();
+                        GlobalSystemMediaTransportControlsSessionPlaybackInfo pb;
+                        try { pb = s.GetPlaybackInfo(); }
+                        catch { _sessionsListDirty = true; continue; }
                         int pbStatus = pb != null ? (int)pb.PlaybackStatus : 0; // 0=Closed, 1=Opened, 2=Changing, 3=Stopped, 4=Playing, 5=Paused
                         bool isPlaying = (pbStatus == 4);
 
                         string resolvedHexPre = ResolveHexAumid(appId, entry.Title);
                         bool isBrowserSession = IsBrowserAppId(!string.IsNullOrEmpty(resolvedHexPre) ? resolvedHexPre : appId);
+                        bool isPureMusic = IsPureMusicOnlyApp(appId);
 
                         // Drop Closed (0), Opened (1), Stopped (3), and non-active browser states immediately & clear stale cache
                         if (ShouldDropSessionStatus(isBrowserSession, pbStatus, !string.IsNullOrEmpty(entry.Title)))
@@ -3478,6 +3661,7 @@ namespace DynamicIslandWin
                                     entry.ThumbnailRef = null;
                                     entry.SmtcTypeVideo = false;
                                     entry.SmtcTypeMusic = false;
+                                    entry.PlaybackTypeChecked = false;
                                     entry.PropsDirty = true;
                                 }
                                 if (pbStatus == 0 || pbStatus == 1 || pbStatus == 3)
@@ -3505,6 +3689,7 @@ namespace DynamicIslandWin
                                 entry.ThumbnailRef = null;
                                 entry.SmtcTypeVideo = false;
                                 entry.SmtcTypeMusic = false;
+                                entry.PlaybackTypeChecked = false;
                                 entry.PropsDirty = true;
                             }
                             ClearDismissedSession(appId);
@@ -3538,6 +3723,22 @@ namespace DynamicIslandWin
                                 }
                                 catch { }
 
+                                // Avoid WinRT IReference<MediaPlaybackType> COM allocation completely for pure music apps,
+                                // and read props.PlaybackType at most ONCE (outside _smtcLock) for browsers/video players.
+                                bool propsTypeVideo = false;
+                                bool propsTypeMusic = isPureMusic;
+                                if (!isPureMusic)
+                                {
+                                    try
+                                    {
+                                        MediaPlaybackType? propsPt = props.PlaybackType;
+                                        ApplyPlaybackTypeValue(propsPt, ref propsTypeVideo, ref propsTypeMusic);
+                                    }
+                                    catch { }
+                                }
+                                IRandomAccessStreamReference propsThumb = null;
+                                try { propsThumb = props.Thumbnail; } catch { }
+
                                 bool trackSwitched;
                                 bool prevThumbWasNull;
                                 lock (_smtcLock)
@@ -3545,11 +3746,11 @@ namespace DynamicIslandWin
                                     trackSwitched = !string.Equals(entry.Title, newTitle, StringComparison.Ordinal) ||
                                                     !string.Equals(entry.Artist, newArtist, StringComparison.Ordinal);
                                     prevThumbWasNull = (entry.ThumbnailRef == null);
-                                    if (trackSwitched || props.Thumbnail != null)
+                                    if (trackSwitched || propsThumb != null)
                                     {
                                         entry.MissingThumbRetries = 0;
                                     }
-                                    else if (props.Thumbnail == null && missingDelayedThumb)
+                                    else if (propsThumb == null && missingDelayedThumb)
                                     {
                                         entry.MissingThumbRetries++;
                                     }
@@ -3559,21 +3760,13 @@ namespace DynamicIslandWin
                                     entry.Title = newTitle;
                                     entry.Artist = newArtist;
                                     entry.ExtraHint = extraMeta;
-                                    if (trackSwitched || props.Thumbnail != null || entry.MissingThumbRetries == 0)
-                                        entry.ThumbnailRef = props.Thumbnail;
-                                    if (trackSwitched || (prevThumbWasNull && props.Thumbnail != null))
+                                    if (trackSwitched || propsThumb != null || entry.MissingThumbRetries == 0)
+                                        entry.ThumbnailRef = propsThumb;
+                                    if (trackSwitched || (prevThumbWasNull && propsThumb != null))
                                         Volatile.Write(ref entry.ThumbnailVersion, NextThumbVersion());
-                                    entry.SmtcTypeVideo = false;
-                                    entry.SmtcTypeMusic = false;
-                                    try
-                                    {
-                                        if (props.PlaybackType.HasValue)
-                                        {
-                                            if (props.PlaybackType.Value == MediaPlaybackType.Video) entry.SmtcTypeVideo = true;
-                                            else if (props.PlaybackType.Value == MediaPlaybackType.Music) entry.SmtcTypeMusic = true;
-                                        }
-                                    }
-                                    catch { }
+                                    entry.SmtcTypeVideo = propsTypeVideo;
+                                    entry.SmtcTypeMusic = propsTypeMusic;
+                                    entry.PlaybackTypeChecked = isPureMusic || propsTypeVideo || propsTypeMusic;
                                 }
                                 if (trackSwitched && !sideEffectFreeProbe)
                                 {
@@ -3599,18 +3792,23 @@ namespace DynamicIslandWin
                         if (ShouldDropSessionStatus(isBrowserSession, pbStatus, hasRealMeta))
                             continue;
 
-                        bool isPureMusic = IsPureMusicOnlyApp(appId);
                         bool smtcTypeVideo = entry.SmtcTypeVideo;
                         bool smtcTypeMusic = entry.SmtcTypeMusic;
-                        try
+                        if (!isPureMusic && pb != null && !entry.PlaybackTypeChecked)
                         {
-                            if (pb != null && pb.PlaybackType.HasValue)
+                            try
                             {
-                                if (pb.PlaybackType.Value == MediaPlaybackType.Video) { smtcTypeVideo = true; smtcTypeMusic = false; }
-                                else if (pb.PlaybackType.Value == MediaPlaybackType.Music) { smtcTypeMusic = true; smtcTypeVideo = false; }
+                                MediaPlaybackType? pbPt = pb.PlaybackType;
+                                ApplyPlaybackTypeValue(pbPt, ref smtcTypeVideo, ref smtcTypeMusic);
+                            }
+                            catch { }
+                            lock (_smtcLock)
+                            {
+                                entry.SmtcTypeVideo = smtcTypeVideo;
+                                entry.SmtcTypeMusic = smtcTypeMusic;
+                                entry.PlaybackTypeChecked = true;
                             }
                         }
-                        catch { }
 
                         if (isBrowserSession && !hasRealMeta && string.IsNullOrEmpty(artist))
                         {
@@ -4174,22 +4372,33 @@ namespace DynamicIslandWin
 
                         anyThumbFound = true;
                         byte[] raw = null;
-                        using (var stream = WaitWinRt(tr.OpenReadAsync(), 1200))
+                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                        lock (_coverWinRtReadLock)
                         {
                             if (Volatile.Read(ref _coverLoadGen) != myGen) return;
-                            if (stream != null && stream.Size > 0 && stream.Size < 12000000)
+                            using (var stream = WaitWinRt(tr.OpenReadAsync(), 1200))
                             {
-                                try { stream.Seek(0); } catch { }
-                                uint size = (uint)stream.Size;
-                                using (var reader = new DataReader(stream))
+                                if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                                if (stream != null && stream.Size > 0 && stream.Size < 12000000)
                                 {
-                                    uint loadedBytes = WaitWinRt(reader.LoadAsync(size), 1200);
-                                    if (Volatile.Read(ref _coverLoadGen) != myGen) return;
-                                    if (loadedBytes > 0)
+                                    try { stream.Seek(0); } catch { }
+                                    uint size = (uint)stream.Size;
+                                    DataReader reader = new DataReader(stream);
+                                    try
                                     {
-                                        uint readLen = Math.Min(size, loadedBytes);
-                                        raw = new byte[readLen];
-                                        reader.ReadBytes(raw);
+                                        uint loadedBytes = WaitWinRt(reader.LoadAsync(size), 1200);
+                                        if (Volatile.Read(ref _coverLoadGen) != myGen) return;
+                                        if (loadedBytes > 0)
+                                        {
+                                            uint readLen = Math.Min(size, loadedBytes);
+                                            raw = new byte[readLen];
+                                            reader.ReadBytes(raw);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        try { reader.DetachStream(); } catch { }
+                                        try { reader.Dispose(); } catch { }
                                     }
                                 }
                             }
@@ -16316,7 +16525,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "4.0.2";
+        public const string CurrentVersionStr = "4.0.3";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }

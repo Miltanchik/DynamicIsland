@@ -1019,6 +1019,77 @@ namespace DynamicIslandTests
                 }
             }
 
+            // -----------------------------------------------------------------
+            // 18. WinRT SMTC Session Lifecycle, PlaybackType & Heap-Safety Guards (v4.0.3)
+            // -----------------------------------------------------------------
+            Type smtcCtrlType = asm.GetType("DynamicIslandWin.MultiPlayerMediaController");
+            AssertTrue(smtcCtrlType != null, "MultiPlayerMediaController type exists");
+            if (smtcCtrlType != null)
+            {
+                MethodInfo mRefresh = smtcCtrlType.GetMethod("ShouldRefreshSmtcSessionList", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mApplyPt = smtcCtrlType.GetMethod("ApplyPlaybackTypeValue", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mUnwireAll = smtcCtrlType.GetMethod("UnwireAllSmtcSessions", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mPureMusic = smtcCtrlType.GetMethod("IsPureMusicOnlyApp", BindingFlags.Public | BindingFlags.Static | BindingFlags.NonPublic);
+                AssertTrue(mRefresh != null, "MultiPlayerMediaController.ShouldRefreshSmtcSessionList exists");
+                AssertTrue(mApplyPt != null, "MultiPlayerMediaController.ApplyPlaybackTypeValue exists");
+                AssertTrue(mUnwireAll != null, "MultiPlayerMediaController.UnwireAllSmtcSessions exists");
+
+                if (mRefresh != null)
+                {
+                    AssertTrue((bool)mRefresh.Invoke(null, new object[] { true, 2, 1000, 1500, false }),
+                        "Dirty SMTC session list triggers immediate GetSessions rebuild");
+                    AssertTrue((bool)mRefresh.Invoke(null, new object[] { false, 0, 1000, 1500, false }),
+                        "Empty SMTC session cache triggers GetSessions rebuild");
+                    AssertTrue((bool)mRefresh.Invoke(null, new object[] { false, 2, 1000, 1500, true }),
+                        "Side-effect-free probe triggers fresh GetSessions rebuild");
+                    AssertTrue(!(bool)mRefresh.Invoke(null, new object[] { false, 2, 1000, 6000, false }),
+                        "Clean SMTC cache within 10s reuses existing RCWs without GetSessions churn");
+                    AssertTrue((bool)mRefresh.Invoke(null, new object[] { false, 2, 1000, 11000, false }),
+                        "Clean SMTC cache after 10s triggers periodic reconciliation");
+                    AssertTrue(!(bool)mRefresh.Invoke(null, new object[] { false, 1, int.MaxValue - 1000, unchecked(int.MaxValue + 2000), false }),
+                        "ShouldRefreshSmtcSessionList handles Environment.TickCount wraparound safely");
+                }
+
+                if (mApplyPt != null)
+                {
+                    Type nullablePtType = mApplyPt.GetParameters()[0].ParameterType;
+                    Type enumPtType = Nullable.GetUnderlyingType(nullablePtType);
+                    AssertTrue(enumPtType != null && enumPtType.IsEnum, "ApplyPlaybackTypeValue accepts Nullable<MediaPlaybackType>");
+                    if (enumPtType != null)
+                    {
+                        object[] argsNull = new object[] { null, false, true };
+                        mApplyPt.Invoke(null, argsNull);
+                        AssertTrue(!(bool)argsNull[1] && (bool)argsNull[2], "ApplyPlaybackTypeValue(null) preserves existing flags");
+
+                        object ptVideo = Enum.ToObject(enumPtType, 2); // MediaPlaybackType.Video
+                        object[] argsVid = new object[] { ptVideo, false, true };
+                        mApplyPt.Invoke(null, argsVid);
+                        AssertTrue((bool)argsVid[1] && !(bool)argsVid[2], "ApplyPlaybackTypeValue(Video) sets Video=true and Music=false");
+
+                        object ptMusic = Enum.ToObject(enumPtType, 1); // MediaPlaybackType.Music
+                        object[] argsMus = new object[] { ptMusic, true, false };
+                        mApplyPt.Invoke(null, argsMus);
+                        AssertTrue(!(bool)argsMus[1] && (bool)argsMus[2], "ApplyPlaybackTypeValue(Music) sets Music=true and Video=false");
+                    }
+                }
+
+                if (mUnwireAll != null)
+                {
+                    mUnwireAll.Invoke(null, null);
+                    AssertTrue(true, "UnwireAllSmtcSessions executes cleanly on empty/idle cache");
+                }
+
+                if (mPureMusic != null)
+                {
+                    AssertTrue((bool)mPureMusic.Invoke(null, new object[] { "ru.yandex.desktop.music.mod" }),
+                        "YandexMusicMod is classified as pure music app (bypasses PlaybackType WinRT IReference)");
+                    AssertTrue((bool)mPureMusic.Invoke(null, new object[] { "Spotify.exe" }),
+                        "Spotify is classified as pure music app (bypasses PlaybackType WinRT IReference)");
+                    AssertTrue(!(bool)mPureMusic.Invoke(null, new object[] { "opera.exe" }),
+                        "Opera browser is NOT pure music app (retains single-read PlaybackType video detection)");
+                }
+            }
+
             Console.WriteLine(string.Format("=== Result: {0} passed, {1} failed ===", _passed, _failed));
             if (_failed > 0)
             {

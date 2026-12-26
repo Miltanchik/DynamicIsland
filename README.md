@@ -22,7 +22,7 @@
   &nbsp;·&nbsp;
   <a href="https://github.com/Miltanchik/DynamicIsland/releases/latest/download/DynamicIslandWin.exe">Только .exe (x64)</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Miltanchik/DynamicIsland/releases/latest">Релиз v4.0.2</a>
+  <a href="https://github.com/Miltanchik/DynamicIsland/releases/latest">Релиз v4.0.3</a>
   &nbsp;·&nbsp;
   <a href="#latest-update">Что нового</a>
   &nbsp;·&nbsp;
@@ -33,7 +33,7 @@
 
 <p>
   <!-- VERSION_BADGE_START -->
-  <img src="https://img.shields.io/badge/Version-4.0.2-22D3EE?style=flat" alt="Version 4.0.2" />
+  <img src="https://img.shields.io/badge/Version-4.0.3-22D3EE?style=flat" alt="Version 4.0.3" />
   <!-- VERSION_BADGE_END -->
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat&logo=windows&logoColor=white" alt="Windows 10 / 11 x64" />
   <img src="https://img.shields.io/badge/Render-DWM%20VSync%20High--FPS-2ea44f?style=flat" alt="DWM VSync High-FPS" />
@@ -50,14 +50,14 @@
 <a id="latest-update"></a>
 
 <!-- LATEST_UPDATE_START -->
-## 🆕 Последнее обновление — v4.0.2
+## 🆕 Последнее обновление — v4.0.3
 
-- **Мгновенная синхронизация лайков новых треков даже в свёрнутом плеере (CDP-мост + `HWND_BOTTOM`):** добавлен прямой локальный мост `PlayerCdpBridge` (`127.0.0.1:19222`, чтение и переключение лайка за **0–2 мс** даже при `WinState=Minimized` без модификации `app.asar` и без перехвата фокуса); при фоновом запуске/перезапуске Chromium/Electron-плееров окно уводится на задний план (`HWND_BOTTOM | SWP_NOACTIVATE`) вместо усыпляющего сворачивания (`SW_SHOWMINNOACTIVE`).
-- **Автопатч ярлыков, поддержка `YandexMusicMod` и короткие названия:** ярлыки `Яндекс Музыка.lnk` (Рабочий стол и «Пуск») автоматически получают анти-окклюзионные флаги и локальный CDP-порт; при перезапуске определяется фактический `.exe` запущенного процесса (`YandexMusicMod` в приоритете); исправлена сверка коротких названий треков (`< 4` символов, например `Лёд`, `XS`, `Эхо`), а кнопка `⚡ Фон` в медиа-карточке появляется только при отсутствии фоновых флагов/CDP и автоматически скрывается после подключения.
-- **Однотонный дизайн калькулятора и живые курсы валют ЦБ РФ:** убраны резкие прямоугольные края и дефолтная синяя рамка фокуса в обоих режимах калькулятора (`QuickCalc` и вкладка **«Кальк»** на странице 2); подключены официальные курсы **ЦБ РФ** (`cbr-xml-daily.ru`, с учётом номинала `100 KZT` и др.) с резервным `open.er-api.com` и атомарным кэшем `fx_rates.json` (автообновление раз в 3 часа без блокировки UI).
-- **Интерактивная подсказка по калькулятору (`?` / `F1`):** в пустом состоянии отображаются кликабельные чипы-примеры (`200 + 15%`, `50 usd`, `10000 тг в руб`, `100 см в in`), а кнопка **`?`** раскрывает шпаргалку из 4 разделов (*Математика и `%`*, *Валюты ЦБ РФ*, *Единицы измерения*, *Управление*) с подстановкой любого примера по клику и поддержкой русских обозначений температуры (`ф`/`с`).
+- **Устранение самопроизвольного закрытия (`0xc0000374` / `STATUS_HEAP_CORRUPTION`) в WinRT SMTC:** по анализу дампа падения полностью переработан жизненный цикл COM/WinRT-обёрток `Windows.Media.Control` — добавлена явная отписка (`UnwireSessionEvents` / `UnwireAllSmtcSessions`) от `MediaPropertiesChanged`, `PlaybackInfoChanged`, `SessionsChanged` и `CurrentSessionChanged` вне `_smtcLock`, удалена пустая подписка `TimelinePropertiesChanged`, а кэш сессий переиспользуется до реального события смены сессий или сверки раз в 10 сек.
+- **Устранение утечки и повторного освобождения `ReferenceImpl<MediaPlaybackType>`:** в список pure-music плееров добавлены `ru.yandex.desktop.music` (`YandexMusicMod` / Яндекс Музыка) и `music.yandex` — для музыкальных приложений нативный `PlaybackType` больше вообще не дёргается, а для браузеров и видеоплееров читается ровно 1 раз на трек/видео (`ApplyPlaybackTypeValue`) и кэшируется.
+- **Стабилизация `WaitWinRt` и загрузчика обложек:** в `WaitWinRt<T>` синхронизировано освобождение `ManualResetEventSlim` и добавлен детерминированный `info.Close()` после завершения `IAsyncOperation`; чтение обложек через `OpenReadAsync()` сериализовано под `_coverWinRtReadLock` с мгновенным сбросом устаревших задач при быстром перелистывании треков (убирает накопление `SHCore`-потоков) и вызовом `reader.DetachStream()` перед `Dispose()`.
+- **Включено из `v4.0.2`:** мгновенная синхронизация лайков новых треков за `0–2 мс` через локальный CDP-мост (`127.0.0.1:19222`) даже при свёрнутом плеере, тихий фон `HWND_BOTTOM | SWP_NOACTIVATE`, однотонный калькулятор с живыми курсами **ЦБ РФ** и интерактивной подсказкой **`?`**.
 
-📦 [Скачать релиз v4.0.2 в GitHub Releases](https://github.com/Miltanchik/DynamicIsland/releases/tag/v4.0.2) · [SHA256SUMS.txt](https://github.com/Miltanchik/DynamicIsland/releases/latest/download/SHA256SUMS.txt)
+📦 [Скачать релиз v4.0.3 в GitHub Releases](https://github.com/Miltanchik/DynamicIsland/releases/tag/v4.0.3) · [SHA256SUMS.txt](https://github.com/Miltanchik/DynamicIsland/releases/latest/download/SHA256SUMS.txt)
 <!-- LATEST_UPDATE_END -->
 
 ---

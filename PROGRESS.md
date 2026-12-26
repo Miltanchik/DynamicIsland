@@ -1,11 +1,10 @@
 # PROGRESS.md — Журнал прогресса Dynamic Island
 
-## Текущая задача: v4.0.2 — Лайки новых треков (Вариант C: CDP + HWND_BOTTOM), однотонный UI калькулятора, интерактивная подсказка `?` и курсы ЦБ РФ (Этап 3: публикация релиза)
-- Базовый коммит: `5bf85a3` (`v4.0.1`, опубликован в GitHub Releases).
+## Текущая задача: v4.0.3 — Исправление нативного падения 0xc0000374 в WinRT SMTC (утечка подписок, ReferenceImpl<MediaPlaybackType>, WaitWinRt и SHCore-потоки) (Этап 3: публикация релиза)
+- Базовый коммит: `3eac49c` (`v4.0.2`, опубликован в GitHub Releases).
 
 ### Статус шагов
-- [x] Фикс лайков новых треков (Вариант C + `HWND_BOTTOM`): прямой CDP-мост `PlayerCdpBridge` (`127.0.0.1:19222`, чтение/клик за `0–2 мс` даже при `WinState=Minimized`), перевод плеера в фон через `SetWindowPos(HWND_BOTTOM | SWP_NOACTIVATE)` без сворачивания/усыпления Electron, автопатч ярлыков `.lnk`, определение активного `.exe` `YandexMusicMod`, фикс коротких названий (`< 4` символов) и видимый бейдж `⚡ Фон` при отсутствии флагов/CDP.
-- [x] Однотонный скруглённый UI обоих режимов калькулятора (`DarkCueTextBox`, `QuickCalcPopupForm`, вкладка `Кальк` / `BeginInlineCalcInput`) без резкой голубой рамки + живые курсы ЦБ РФ (`cbr-xml-daily.ru`) и резервный `open.er-api.com` с локальным кэшем `fx_rates.json`.
-- [x] Комбинированная интерактивная подсказка по калькулятору: кликабельные чипы-примеры в пустом состоянии + кнопка `?` (4 блока: Математика и `%`, Валюты ЦБ РФ, Единицы измерения, Управление) с подстановкой любого примера по клику в обоих режимах.
-- [x] Верификация и локальное обновление: автотесты (`289 passed, 0 failed`), live-проверка `Source=CDP` (`0–2 мс`, в том числе при смене трека в `WinState=Minimized`), визуальная проверка всех рендеров UI, Windows Defender (`0 threats`), локальное обновление `v4.0.2.0` на ПК без затирания `config.json`.
-- [x] Релиз v4.0.2: обновлены `README.md`, `release/version.json`, `SHA256SUMS.txt`, выполнен коммит и пуш в `main`, опубликован релиз `v4.0.2` в GitHub Releases.
+- [x] Диагностика дампа `DynamicIslandWin.exe.23404.dmp` (`0xc0000374 STATUS_HEAP_CORRUPTION`, `heap_failure_block_not_busy` на `FinalizerThread` → `RCW::ReleaseAllInterfaces` → `Windows_Media_MediaControl!ReferenceImpl<MediaPlaybackType>::Release`, 10 висячих `SHCore!CreateRandomAccessStreamOverStream` потоков).
+- [x] Фикс WinRT/SMTC жизненного цикла в `NativeDynamicIsland.cs`: хранение делегатов и явная отписка `UnwireSessionEvents`/`UnwireAllSmtcSessions` вне `_smtcLock`, удаление пустой подписки `TimelinePropertiesChanged`, кэширование списка сессий (`ShouldRefreshSmtcSessionList`, пересборка по событиям или раз в 10с), исключение `PlaybackType` для pure-music плееров и однократное чтение `ApplyPlaybackTypeValue` для браузеров/видео, потокобезопасный `WaitWinRt` с `info.Close()`, сериализация `OpenReadAsync` и `reader.DetachStream()` в загрузчике обложек.
+- [x] Автотесты (`307 passed, 0 failed`), Windows Defender (`0 threats`), локальная сборка `v4.0.3.0` установлена на ПК без затирания `config.json`.
+- [x] Релиз v4.0.3: обновлены `README.md`, `release/version.json`, `SHA256SUMS.txt`, выполнен коммит и пуш в `main`, опубликован релиз `v4.0.3` в GitHub Releases.
