@@ -36,9 +36,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island for Windows")]
 [assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
 [assembly: AssemblyTrademark("Dynamic Island for Windows")]
-[assembly: AssemblyVersion("4.0.1.0")]
-[assembly: AssemblyFileVersion("4.0.1.0")]
-[assembly: AssemblyInformationalVersion("4.0.1")]
+[assembly: AssemblyVersion("4.0.2.0")]
+[assembly: AssemblyFileVersion("4.0.2.0")]
+[assembly: AssemblyInformationalVersion("4.0.2")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -4984,7 +4984,7 @@ namespace DynamicIslandWin
             new PlayerCatalogSpec
             {
                 Id = "yandex_music", Name = "Яндекс Музыка",
-                ExeCandidates = new[] { @"%LOCALAPPDATA%\Programs\YandexMusic\Яндекс Музыка.exe", @"%LOCALAPPDATA%\Programs\YandexMusic\YandexMusic.exe" },
+                ExeCandidates = new[] { @"%LOCALAPPDATA%\Programs\YandexMusicMod\Яндекс Музыка.exe", @"%LOCALAPPDATA%\Programs\YandexMusic\Яндекс Музыка.exe", @"%LOCALAPPDATA%\Programs\YandexMusic\YandexMusic.exe" },
                 ShortcutNames = new[] { "яндекс музыка", "yandex music" },
                 UwpPrefixes = new[] { "Yandex.Music_" }, UwpEntryPoint = "App",
                 WebUrl = "https://music.yandex.ru",
@@ -5309,11 +5309,24 @@ namespace DynamicIslandWin
                 string args = "";
                 string iconSrc = "";
 
-                // 1) Direct known paths
-                foreach (string raw in spec.ExeCandidates)
+                // 0) Prefer exact last-used executable when it belongs to this player Id (e.g. YandexMusicMod vs YandexMusic)
+                if (cfg != null &&
+                    !string.IsNullOrEmpty(cfg.last_used_music_player_path) &&
+                    string.Equals(cfg.last_used_music_player_id, spec.Id, StringComparison.OrdinalIgnoreCase) &&
+                    !IsProtectedWindowsAppsExe(cfg.last_used_music_player_path) &&
+                    File.Exists(cfg.last_used_music_player_path))
                 {
-                    string exp = Environment.ExpandEnvironmentVariables(raw);
-                    if (File.Exists(exp)) { target = exp; iconSrc = exp; break; }
+                    target = cfg.last_used_music_player_path;
+                    iconSrc = target;
+                }
+                // 1) Direct known paths
+                if (string.IsNullOrEmpty(target))
+                {
+                    foreach (string raw in spec.ExeCandidates)
+                    {
+                        string exp = Environment.ExpandEnvironmentVariables(raw);
+                        if (File.Exists(exp)) { target = exp; iconSrc = exp; break; }
+                    }
                 }
                 // 2) Registry Uninstall / App Paths
                 if (string.IsNullOrEmpty(target) && regExes.ContainsKey(spec.Id))
@@ -5785,13 +5798,116 @@ namespace DynamicIslandWin
             return baseArgs;
         }
 
-        private static void EnforceMinimizedNoFocus(IntPtr playerHwnd, IntPtr savedForegroundHwnd)
+        public const int CdpDebugPort = 19222;
+        public const string ChromiumBgSyncArgs = "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --remote-debugging-address=127.0.0.1 --remote-debugging-port=19222";
+
+        public static string AppendChromiumBgSyncFlags(string existingArgs)
+        {
+            string a = (existingArgs ?? "").Trim();
+            string[] required = new string[]
+            {
+                "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=19222"
+            };
+            for (int i = 0; i < required.Length; i++)
+            {
+                string key = required[i].Split('=')[0];
+                if (i == 0)
+                {
+                    if (a.IndexOf("CalculateNativeWinOcclusion", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                }
+                else if (a.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    continue;
+                }
+                a = string.IsNullOrEmpty(a) ? required[i] : (a + " " + required[i]);
+            }
+            return a;
+        }
+
+        public static int EnsurePlayerShortcutsHaveBgSyncFlags(string exeFullPath)
+        {
+            if (string.IsNullOrWhiteSpace(exeFullPath) || !File.Exists(exeFullPath)) return 0;
+            int patched = 0;
+            object wsh = null;
+            try
+            {
+                string targetFull = Path.GetFullPath(exeFullPath);
+                Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                if (shellType == null) return 0;
+                wsh = Activator.CreateInstance(shellType);
+
+                string[] roots = new string[]
+                {
+                    Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+                };
+
+                for (int r = 0; r < roots.Length; r++)
+                {
+                    if (string.IsNullOrEmpty(roots[r]) || !Directory.Exists(roots[r])) continue;
+                    string[] lnks = null;
+                    try { lnks = Directory.GetFiles(roots[r], "*.lnk", SearchOption.AllDirectories); } catch { continue; }
+                    for (int i = 0; i < lnks.Length; i++)
+                    {
+                        object sc = null;
+                        try
+                        {
+                            sc = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, wsh, new object[] { lnks[i] });
+                            if (sc == null) continue;
+                            string scTarget = Convert.ToString(sc.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, sc, null) ?? "").Trim();
+                            if (string.IsNullOrEmpty(scTarget) || !File.Exists(scTarget)) continue;
+                            if (!string.Equals(Path.GetFullPath(scTarget), targetFull, StringComparison.OrdinalIgnoreCase)) continue;
+
+                            string curArgs = Convert.ToString(sc.GetType().InvokeMember("Arguments", BindingFlags.GetProperty, null, sc, null) ?? "").Trim();
+                            string newArgs = AppendChromiumBgSyncFlags(curArgs);
+                            if (!string.Equals(curArgs, newArgs, StringComparison.Ordinal))
+                            {
+                                sc.GetType().InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { newArgs });
+                                sc.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                                patched++;
+                                PlayerFavoriteEngine.LogPlayerOpen("ShortcutPatched: '" + lnks[i] + "' -> bgSync + CDP:19222");
+                            }
+                        }
+                        catch { }
+                        finally { if (sc != null && Marshal.IsComObject(sc)) { try { Marshal.ReleaseComObject(sc); } catch { } } }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                PlayerFavoriteEngine.LogPlayerOpen("ShortcutPatch WARN: " + ex.Message);
+            }
+            finally { if (wsh != null && Marshal.IsComObject(wsh)) { try { Marshal.ReleaseComObject(wsh); } catch { } } }
+            return patched;
+        }
+
+        private static void SendPlayerToBackgroundSmart(IntPtr playerHwnd, IntPtr savedForegroundHwnd, bool isChromiumPlayer)
         {
             if (playerHwnd == IntPtr.Zero || !NativeWin32.IsWindow(playerHwnd)) return;
             try
             {
-                if (!NativeWin32.IsIconic(playerHwnd))
-                    NativeWin32.ShowWindowAsync(playerHwnd, NativeWin32.SW_SHOWMINNOACTIVE);
+                if (isChromiumPlayer)
+                {
+                    // Keep Chromium/Electron NON-minimized so WebContents stays active, while tucking it silently behind all windows!
+                    if (NativeWin32.IsIconic(playerHwnd))
+                        NativeWin32.ShowWindowAsync(playerHwnd, NativeWin32.SW_SHOWNOACTIVATE);
+                    NativeWin32.SetWindowPos(
+                        playerHwnd,
+                        NativeWin32.HWND_BOTTOM,
+                        0, 0, 0, 0,
+                        NativeWin32.SWP_NOMOVE | NativeWin32.SWP_NOSIZE | NativeWin32.SWP_NOACTIVATE);
+                }
+                else
+                {
+                    if (!NativeWin32.IsIconic(playerHwnd))
+                        NativeWin32.ShowWindowAsync(playerHwnd, NativeWin32.SW_SHOWMINNOACTIVE);
+                }
 
                 IntPtr curFg = NativeWin32.GetForegroundWindow();
                 uint fgPid = 0, plPid = 0;
@@ -5807,6 +5923,11 @@ namespace DynamicIslandWin
                 }
             }
             catch { }
+        }
+
+        private static void EnforceMinimizedNoFocus(IntPtr playerHwnd, IntPtr savedForegroundHwnd)
+        {
+            SendPlayerToBackgroundSmart(playerHwnd, savedForegroundHwnd, false);
         }
 
         private static bool StartDiscoveredPlayerProcess(DiscoveredMusicPlayer player, bool minimized, string diagMode, out Process startedProcess)
@@ -5840,15 +5961,13 @@ namespace DynamicIslandWin
 
             // NEVER pass ProcessWindowStyle.Minimized to Electron/Chromium apps at boot — it breaks GPU/swapchain init and causes black screen!
             bool allowNativeMinFlag = minimized && !player.IsWebFallback && !IsChromiumOrElectronPlayer(player);
-            // Safe Chromium occlusion flag prevents DOM freeze behind windows without breaking GPU init (WindowStyle stays Normal!)
+            // Safe Chromium occlusion + localhost CDP bridge flags keep likes syncing in Background, Minimized & Tray!
             string args = allowNativeMinFlag ? BuildMinimizedLaunchArgs(player) : (player.LaunchArgs ?? "").Trim();
             if (!player.IsWebFallback && IsChromiumOrElectronPlayer(player) &&
                 !fileName.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) &&
-                fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                args.IndexOf("CalculateNativeWinOcclusion", StringComparison.OrdinalIgnoreCase) < 0)
+                fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
-                const string safeOccFlag = "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling";
-                args = string.IsNullOrEmpty(args) ? safeOccFlag : (args + " " + safeOccFlag);
+                args = AppendChromiumBgSyncFlags(args);
             }
             if (fileName.StartsWith("shell:", StringComparison.OrdinalIgnoreCase))
             {
@@ -5916,8 +6035,43 @@ namespace DynamicIslandWin
                     string snapName = activeSnap != null ? (activeSnap.DisplayAppName ?? "") : "";
 
                     string snapLow = (snapAppId + " " + snapName).ToLowerInvariant();
+                    // 0) Resolve the EXACT running executable path of the live active player window FIRST
+                    //    (critical when both YandexMusic and YandexMusicMod are installed!)
+                    if (activeSnap != null)
+                    {
+                        bool isSp = snapLow.Contains("spotify");
+                        bool isYm = snapLow.Contains("яндекс") || snapLow.Contains("yandex");
+                        string wtLive; IntPtr rwLive;
+                        IntPtr liveHwnd = MultiPlayerMediaController.FindPlayerWindowSafe(activeSnap, isSp, isYm, out wtLive, out rwLive);
+                        if (liveHwnd != IntPtr.Zero)
+                        {
+                            uint livePid;
+                            NativeWin32.GetWindowThreadProcessId(liveHwnd, out livePid);
+                            if (livePid != 0)
+                            {
+                                string liveProcName;
+                                string liveExe = SystemSensors.TryQueryProcessPathFast(livePid, out liveProcName);
+                                if (!string.IsNullOrEmpty(liveExe) && !IsProtectedWindowsAppsExe(liveExe) && File.Exists(liveExe))
+                                {
+                                    target = new DiscoveredMusicPlayer
+                                    {
+                                        Id = isYm ? "yandex_music" : (isSp ? "spotify" : (snapAppId ?? liveProcName)),
+                                        DisplayName = !string.IsNullOrEmpty(snapName) ? snapName : liveProcName,
+                                        LaunchTarget = liveExe,
+                                        LaunchArgs = "",
+                                        IconSourcePath = liveExe,
+                                        IsWebFallback = false,
+                                        MatchKeywords = isYm
+                                            ? new[] { "яндекс", "yandexmusic", "yandex.music", "music.yandex", "ru.yandex.desktop.music" }
+                                            : (isSp ? new[] { "spotify" } : new[] { liveProcName.ToLowerInvariant() })
+                                    };
+                                }
+                            }
+                        }
+                    }
+
                     var list = DiscoverPlayers(cfg, false);
-                    for (int i = 0; i < list.Count; i++)
+                    for (int i = 0; target == null && i < list.Count; i++)
                     {
                         var cand = list[i];
                         if (cand.IsWebFallback || !IsChromiumOrElectronPlayer(cand)) continue;
@@ -6011,6 +6165,8 @@ namespace DynamicIslandWin
 
                     PlayerFavoriteEngine.ClearAntiOcclusionCache();
                     PlayerFavoriteEngine.ResetPassiveLogDedupe();
+                    PlayerCdpBridge.ResetConnection();
+                    EnsurePlayerShortcutsHaveBgSyncFlags(targetExeFull);
                     SaveLastUsedPlayerConfig(target, cfg);
 
                     IntPtr savedFg = NativeWin32.GetForegroundWindow();
@@ -6024,16 +6180,37 @@ namespace DynamicIslandWin
                         {
                             try { started.WaitForInputIdle(3500); } catch { }
                         }
-                        if (wasPlaying)
+                        bool tuckedBehind = false;
+                        int t0 = Environment.TickCount;
+                        while (unchecked(Environment.TickCount - t0) < 12000)
                         {
-                            int t0 = Environment.TickCount;
-                            while (unchecked(Environment.TickCount - t0) < 12000)
+                            Thread.Sleep(400);
+                            if (!tuckedBehind)
                             {
-                                Thread.Sleep(450);
+                                IntPtr wh, wr;
+                                if (IsPlayerProcessRunning(target, out wh, out wr) && wh != IntPtr.Zero &&
+                                    NativeWin32.IsWindowVisible(wh) && PlayerFavoriteEngine.IsWindowResponsivePublic(wh))
+                                {
+                                    SendPlayerToBackgroundSmart(wh, savedFg, true);
+                                    tuckedBehind = true;
+                                }
+                            }
+                            if (wasPlaying)
+                            {
                                 int sesCnt;
                                 if (TryMatchAndTriggerSmtcSession(target, "play", out sesCnt))
                                     break;
                             }
+                            else if (tuckedBehind && unchecked(Environment.TickCount - t0) >= 2200)
+                            {
+                                break;
+                            }
+                        }
+                        if (!tuckedBehind)
+                        {
+                            IntPtr wh2, wr2;
+                            if (IsPlayerProcessRunning(target, out wh2, out wr2) && wh2 != IntPtr.Zero)
+                                SendPlayerToBackgroundSmart(wh2, savedFg, true);
                         }
                         if (savedFg != IntPtr.Zero && NativeWin32.IsWindow(savedFg))
                             NativeWin32.ForceForegroundWindow(savedFg);
@@ -6238,7 +6415,7 @@ namespace DynamicIslandWin
                                     NativeWin32.IsWindowVisible(wh) && PlayerFavoriteEngine.IsWindowResponsivePublic(wh))
                                 {
                                     Thread.Sleep(1100);
-                                    EnforceMinimizedNoFocus(wh, savedForegroundHwnd);
+                                    SendPlayerToBackgroundSmart(wh, savedForegroundHwnd, IsChromiumOrElectronPlayer(player));
                                     break;
                                 }
                             }
@@ -6370,7 +6547,7 @@ namespace DynamicIslandWin
                                     IntPtr fh, fr;
                                     if (IsPlayerProcessRunning(player, out fh, out fr) && fh != IntPtr.Zero && PlayerFavoriteEngine.IsWindowResponsivePublic(fh))
                                     {
-                                        EnforceMinimizedNoFocus(fh, savedForegroundHwnd);
+                                        SendPlayerToBackgroundSmart(fh, savedForegroundHwnd, IsChromiumOrElectronPlayer(player));
                                         minimizedAfterInit = true;
                                     }
                                 }
@@ -6388,7 +6565,7 @@ namespace DynamicIslandWin
                                         IntPtr fh, fr;
                                         if (IsPlayerProcessRunning(player, out fh, out fr) && fh != IntPtr.Zero && PlayerFavoriteEngine.IsWindowResponsivePublic(fh))
                                         {
-                                            EnforceMinimizedNoFocus(fh, savedForegroundHwnd);
+                                            SendPlayerToBackgroundSmart(fh, savedForegroundHwnd, IsChromiumOrElectronPlayer(player));
                                             minimizedAfterInit = true;
                                         }
                                     }
@@ -6426,7 +6603,7 @@ namespace DynamicIslandWin
 
                                     if (wantDeferredMinimize && !minimizedAfterInit && readyMs >= 1600 && appCmdSentOnce)
                                     {
-                                        EnforceMinimizedNoFocus(pHwnd, savedForegroundHwnd);
+                                        SendPlayerToBackgroundSmart(pHwnd, savedForegroundHwnd, IsChromiumOrElectronPlayer(player));
                                         minimizedAfterInit = true;
                                     }
                                 }
@@ -6439,7 +6616,7 @@ namespace DynamicIslandWin
                     {
                         IntPtr fh, fr;
                         if (IsPlayerProcessRunning(player, out fh, out fr) && fh != IntPtr.Zero && PlayerFavoriteEngine.IsWindowResponsivePublic(fh))
-                            EnforceMinimizedNoFocus(fh, savedForegroundHwnd);
+                            SendPlayerToBackgroundSmart(fh, savedForegroundHwnd, IsChromiumOrElectronPlayer(player));
                     }
                     if (onReadyWake != null) onReadyWake();
                 }
@@ -6449,6 +6626,357 @@ namespace DynamicIslandWin
                     ExitPlayerLaunchGuard();
                 }
             });
+        }
+    }
+
+    public static class PlayerCdpBridge
+    {
+        private static readonly object _cdpLock = new object();
+        private static System.Net.WebSockets.ClientWebSocket _ws = null;
+        private static string _connectedWsUrl = "";
+        private static int _nextRpcId = 1;
+        private static int _lastUnavailableTick = 0;
+        private static volatile bool _isConnected = false;
+
+        public static bool IsConnected { get { return _isConnected; } }
+
+        public static void ResetCooldown()
+        {
+            Volatile.Write(ref _lastUnavailableTick, 0);
+        }
+
+        public static void ResetConnection()
+        {
+            Volatile.Write(ref _lastUnavailableTick, 0);
+            lock (_cdpLock)
+            {
+                CloseSocketLocked();
+            }
+        }
+
+        private static void CloseSocketLocked()
+        {
+            _isConnected = false;
+            _connectedWsUrl = "";
+            if (_ws != null)
+            {
+                try { _ws.Abort(); } catch { }
+                try { _ws.Dispose(); } catch { }
+                _ws = null;
+            }
+        }
+
+        public static bool IsCdpTitleMatch(string cdpTitle, string smtcTitle)
+        {
+            string probe = PlayerFavoriteEngine.ExtractDomTitleProbePublic(smtcTitle);
+            if (string.IsNullOrEmpty(probe)) return true;
+            string normCdp = PlayerFavoriteEngine.NormalizeProbeTextPublic(cdpTitle);
+            if (string.IsNullOrEmpty(normCdp)) return false;
+            if (normCdp == probe) return true;
+            if (probe.Length >= 4)
+                return normCdp.Contains(probe) || probe.Contains(normCdp);
+            // Exact or delimited match for short (< 4 char) titles like "XS", "Эхо", "Luv", "EDM"
+            return normCdp == probe ||
+                   normCdp.StartsWith(probe + " (", StringComparison.Ordinal) ||
+                   normCdp.StartsWith(probe + " [", StringComparison.Ordinal) ||
+                   normCdp.StartsWith(probe + " -", StringComparison.Ordinal) ||
+                   normCdp.StartsWith(probe + " ", StringComparison.Ordinal);
+        }
+
+        public static bool TryParseCdpEvalJson(string rawJson, out bool isLiked, out string cdpTitle, out bool btnFound)
+        {
+            isLiked = false;
+            cdpTitle = "";
+            btnFound = false;
+            if (string.IsNullOrWhiteSpace(rawJson)) return false;
+            try
+            {
+                var ser = new JavaScriptSerializer();
+                var d = ser.Deserialize<Dictionary<string, object>>(rawJson);
+                if (d == null) return false;
+                if (d.ContainsKey("title") && d["title"] != null)
+                    cdpTitle = Convert.ToString(d["title"]) ?? "";
+                if (d.ContainsKey("btnFound") && d["btnFound"] is bool)
+                    btnFound = (bool)d["btnFound"];
+                bool ok = d.ContainsKey("ok") && d["ok"] is bool && (bool)d["ok"];
+                if (!ok) return false;
+                if (d.ContainsKey("liked") && d["liked"] is bool)
+                {
+                    isLiked = (bool)d["liked"];
+                    return true;
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private static string DiscoverTargetWsUrl(bool isYandex, bool isSpotify)
+        {
+            try
+            {
+                var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(
+                    "http://127.0.0.1:" + InstalledMusicPlayerDiscovery.CdpDebugPort + "/json");
+                req.Timeout = 380;
+                req.ReadWriteTimeout = 380;
+                req.Proxy = null;
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string body = sr.ReadToEnd();
+                    var ser = new JavaScriptSerializer();
+                    var list = ser.Deserialize<List<Dictionary<string, object>>>(body);
+                    if (list == null || list.Count == 0) return null;
+
+                    string fallbackUrl = null;
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i];
+                        if (item == null) continue;
+                        string type = item.ContainsKey("type") ? Convert.ToString(item["type"]) : "";
+                        string wsUrl = item.ContainsKey("webSocketDebuggerUrl") ? Convert.ToString(item["webSocketDebuggerUrl"]) : "";
+                        string url = (item.ContainsKey("url") ? Convert.ToString(item["url"]) : "").ToLowerInvariant();
+                        string title = (item.ContainsKey("title") ? Convert.ToString(item["title"]) : "").ToLowerInvariant();
+                        if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(wsUrl))
+                            continue;
+                        if (url.StartsWith("devtools://", StringComparison.Ordinal) || url.Contains("miniplayer"))
+                            continue;
+
+                        if (isYandex && (url.Contains("music-application://") || url.Contains("music.yandex") || title.Contains("яндекс музык") || title.Contains("yandex music")))
+                            return wsUrl;
+                        if (isSpotify && (url.Contains("spotify") || title.Contains("spotify")))
+                            return wsUrl;
+                        if (fallbackUrl == null && !string.IsNullOrEmpty(url) && !url.StartsWith("about:", StringComparison.Ordinal))
+                            fallbackUrl = wsUrl;
+                    }
+                    return (isYandex || isSpotify) ? fallbackUrl : null;
+                }
+            }
+            catch { return null; }
+        }
+
+        private static bool TryEvalJsOnCdp(bool isYandex, bool isSpotify, string jsExpr, out string valueStr)
+        {
+            valueStr = null;
+            int nowTick = Environment.TickCount;
+            int lastMiss = Volatile.Read(ref _lastUnavailableTick);
+            if (!_isConnected && lastMiss != 0 && unchecked(nowTick - lastMiss) < 7000)
+                return false;
+
+            lock (_cdpLock)
+            {
+                try
+                {
+                    if (_ws == null || _ws.State != System.Net.WebSockets.WebSocketState.Open || string.IsNullOrEmpty(_connectedWsUrl))
+                    {
+                        CloseSocketLocked();
+                        string wsUrl = DiscoverTargetWsUrl(isYandex, isSpotify);
+                        if (string.IsNullOrEmpty(wsUrl))
+                        {
+                            Volatile.Write(ref _lastUnavailableTick, Environment.TickCount);
+                            return false;
+                        }
+                        var sock = new System.Net.WebSockets.ClientWebSocket();
+                        sock.Options.Proxy = null;
+                        using (var cts = new CancellationTokenSource(550))
+                        {
+                            var tConn = sock.ConnectAsync(new Uri(wsUrl), cts.Token);
+                            if (!tConn.Wait(600))
+                            {
+                                try { sock.Abort(); sock.Dispose(); } catch { }
+                                Volatile.Write(ref _lastUnavailableTick, Environment.TickCount);
+                                return false;
+                            }
+                        }
+                        _ws = sock;
+                        _connectedWsUrl = wsUrl;
+                        _isConnected = true;
+                        Volatile.Write(ref _lastUnavailableTick, 0);
+                    }
+
+                    int rpcId = Interlocked.Increment(ref _nextRpcId);
+                    var ser = new JavaScriptSerializer();
+                    var payload = new Dictionary<string, object>
+                    {
+                        { "id", rpcId },
+                        { "method", "Runtime.evaluate" },
+                        { "params", new Dictionary<string, object>
+                            {
+                                { "expression", jsExpr },
+                                { "returnByValue", true },
+                                { "awaitPromise", false }
+                            }
+                        }
+                    };
+                    byte[] sendBuf = Encoding.UTF8.GetBytes(ser.Serialize(payload));
+                    using (var cts = new CancellationTokenSource(650))
+                    {
+                        var tSend = _ws.SendAsync(new ArraySegment<byte>(sendBuf), System.Net.WebSockets.WebSocketMessageType.Text, true, cts.Token);
+                        if (!tSend.Wait(700))
+                        {
+                            CloseSocketLocked();
+                            return false;
+                        }
+
+                        byte[] recvChunk = new byte[8192];
+                        var deadline = Environment.TickCount + 700;
+                        while (unchecked(deadline - Environment.TickCount) > 0)
+                        {
+                            var ms = new MemoryStream();
+                            System.Net.WebSockets.WebSocketReceiveResult r = null;
+                            do
+                            {
+                                var tRecv = _ws.ReceiveAsync(new ArraySegment<byte>(recvChunk), cts.Token);
+                                if (!tRecv.Wait(650))
+                                {
+                                    CloseSocketLocked();
+                                    return false;
+                                }
+                                r = tRecv.Result;
+                                if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                                {
+                                    CloseSocketLocked();
+                                    return false;
+                                }
+                                ms.Write(recvChunk, 0, r.Count);
+                            } while (!r.EndOfMessage && ms.Length < 262144);
+
+                            string msgText = Encoding.UTF8.GetString(ms.ToArray());
+                            var respObj = ser.Deserialize<Dictionary<string, object>>(msgText);
+                            if (respObj == null || !respObj.ContainsKey("id")) continue;
+                            int gotId;
+                            if (!int.TryParse(Convert.ToString(respObj["id"]), out gotId) || gotId != rpcId) continue;
+
+                            if (respObj.ContainsKey("result"))
+                            {
+                                var r1 = respObj["result"] as Dictionary<string, object>;
+                                if (r1 != null && r1.ContainsKey("result"))
+                                {
+                                    var r2 = r1["result"] as Dictionary<string, object>;
+                                    if (r2 != null && r2.ContainsKey("value") && r2["value"] != null)
+                                    {
+                                        valueStr = Convert.ToString(r2["value"]);
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                    CloseSocketLocked();
+                    return false;
+                }
+                catch
+                {
+                    CloseSocketLocked();
+                    Volatile.Write(ref _lastUnavailableTick, Environment.TickCount);
+                    return false;
+                }
+            }
+        }
+
+        private static string BuildReadJs(bool isYandex)
+        {
+            if (isYandex)
+            {
+                return "(function(){try{" +
+                    "var bar=document.querySelector('[class*=\"PlayerBarDesktop\"],[class*=\"VibePlayerBar\"],footer')||document;" +
+                    "var st=window.sonataState;var meta=st&&st.queueState&&st.queueState.currentEntity&&st.queueState.currentEntity.value&&st.queueState.currentEntity.value.entity&&st.queueState.currentEntity.value.entity.entityData&&st.queueState.currentEntity.value.entity.entityData.meta;" +
+                    "var t=(meta&&meta.title)?String(meta.title).trim():'';" +
+                    "if(!t){var tn=bar.querySelector('[data-test-id=\"VIBE_PLAYERBAR_TRACK_NAME\"] div,[data-test-id=\"TRACK_TITLE\"]');if(tn)t=(tn.textContent||'').trim();}" +
+                    "var btn=bar.querySelector('[data-test-id=\"LIKE_BUTTON\"]')||document.querySelector('[data-test-id=\"LIKE_BUTTON\"]');" +
+                    "var ap=btn?btn.getAttribute('aria-pressed'):null;" +
+                    "var liked=(ap==='true')?true:((ap==='false')?false:null);" +
+                    "return JSON.stringify({ok:liked!==null,title:t,liked:liked,btnFound:!!btn});" +
+                    "}catch(e){return JSON.stringify({ok:false});}})()";
+            }
+            return "(function(){try{" +
+                "var bar=document.querySelector('[data-testid=\"now-playing-bar\"],[data-testid=\"now-playing-widget\"],footer')||document;" +
+                "var tn=bar.querySelector('[data-testid=\"context-item-info-title\"],a[data-testid=\"context-item-link\"]');" +
+                "var t=tn?(tn.textContent||'').trim():'';" +
+                "var btn=bar.querySelector('[data-testid=\"add-button\"],button[aria-checked]');" +
+                "var ac=btn?(btn.getAttribute('aria-checked')||btn.getAttribute('aria-pressed')):null;" +
+                "var liked=(ac==='true')?true:((ac==='false')?false:null);" +
+                "return JSON.stringify({ok:liked!==null,title:t,liked:liked,btnFound:!!btn});" +
+                "}catch(e){return JSON.stringify({ok:false});}})()";
+        }
+
+        private static string BuildClickJs(bool isYandex)
+        {
+            if (isYandex)
+            {
+                return "(function(){try{" +
+                    "var bar=document.querySelector('[class*=\"PlayerBarDesktop\"],[class*=\"VibePlayerBar\"],footer')||document;" +
+                    "var btn=bar.querySelector('[data-test-id=\"LIKE_BUTTON\"]')||document.querySelector('[data-test-id=\"LIKE_BUTTON\"]');" +
+                    "if(!btn)return '0';btn.click();return '1';}catch(e){return '0';}})()";
+            }
+            return "(function(){try{" +
+                "var bar=document.querySelector('[data-testid=\"now-playing-bar\"],[data-testid=\"now-playing-widget\"],footer')||document;" +
+                "var btn=bar.querySelector('[data-testid=\"add-button\"],button[aria-checked]');" +
+                "if(!btn)return '0';btn.click();return '1';}catch(e){return '0';}})()";
+        }
+
+        public static bool TryReadLiveState(MediaSessionSnapshot snap, bool isYandex, bool isSpotify, out bool isLiked, out string cdpTitle, out string dbg)
+        {
+            isLiked = false;
+            cdpTitle = "";
+            dbg = "";
+            if (snap == null || (!isYandex && !isSpotify)) return false;
+
+            string rawVal;
+            if (!TryEvalJsOnCdp(isYandex, isSpotify, BuildReadJs(isYandex), out rawVal))
+                return false;
+
+            bool btnFound;
+            bool parsedLiked;
+            if (!TryParseCdpEvalJson(rawVal, out parsedLiked, out cdpTitle, out btnFound))
+            {
+                dbg = "cdpUnreadable(btn=" + (btnFound ? 1 : 0) + ",title='" + cdpTitle + "')";
+                return false;
+            }
+            if (!IsCdpTitleMatch(cdpTitle, snap.Title))
+            {
+                dbg = "cdpTrackMismatch(cdp='" + cdpTitle + "',smtc='" + (snap.Title ?? "") + "')";
+                return false;
+            }
+            isLiked = parsedLiked;
+            dbg = "mode=CDP, port=" + InstalledMusicPlayerDiscovery.CdpDebugPort + ", cdpTitle='" + cdpTitle + "', liked=" + (parsedLiked ? 1 : 0);
+            return true;
+        }
+
+        public static bool TryToggleLike(MediaSessionSnapshot snap, bool isYandex, bool isSpotify, bool targetLiked, out bool verifiedLiked, out string dbg)
+        {
+            verifiedLiked = targetLiked;
+            dbg = "";
+            if (snap == null || (!isYandex && !isSpotify)) return false;
+
+            bool curLiked;
+            string curTitle, preDbg;
+            if (!TryReadLiveState(snap, isYandex, isSpotify, out curLiked, out curTitle, out preDbg))
+                return false;
+
+            if (curLiked == targetLiked)
+            {
+                verifiedLiked = curLiked;
+                dbg = preDbg + " (already aligned)";
+                return true;
+            }
+
+            string clickRes;
+            if (!TryEvalJsOnCdp(isYandex, isSpotify, BuildClickJs(isYandex), out clickRes) || clickRes != "1")
+                return false;
+
+            Thread.Sleep(240);
+            bool afterLiked;
+            string afterTitle, afterDbg;
+            if (TryReadLiveState(snap, isYandex, isSpotify, out afterLiked, out afterTitle, out afterDbg))
+            {
+                verifiedLiked = afterLiked;
+                dbg = afterDbg + " (click verified " + (curLiked ? 1 : 0) + "->" + (afterLiked ? 1 : 0) + ")";
+                return true;
+            }
+            verifiedLiked = targetLiked;
+            dbg = "mode=CDP click sent";
+            return true;
         }
     }
 
@@ -6776,9 +7304,66 @@ namespace DynamicIslandWin
         private static volatile string _activePlayerMissingAntiOccName = "";
         [ThreadStatic] private static string[] _expectedDomArtistTokens;
         [ThreadStatic] private static string _capturedPlayerBarTrackHint;
+        [ThreadStatic] private static int _activeScanGen;
+        private static string _lastObservedPlayerWinState = "";
 
         public static bool IsActivePlayerMissingAntiOcclusion { get { return _activePlayerMissingAntiOcc; } }
         public static string ActivePlayerMissingAntiOccName { get { return _activePlayerMissingAntiOccName ?? ""; } }
+
+        public static int[] GetTrackVerificationScheduleMs()
+        {
+            return new int[] { 300, 800, 1800, 3000 };
+        }
+
+        public static bool ShouldStopVerificationBurst(int passIndex, bool hasSessionValue, bool sessionLikedValue)
+        {
+            // Stop immediately once player confirms IsLiked == true; NEVER stop early on 'false'
+            // because React/Electron often hydrates the new track's heart state 400-1800ms after rendering its title!
+            return passIndex > 0 && hasSessionValue && sessionLikedValue;
+        }
+
+        public static void NotifyTrackTransition(string newTrackKey, int newGen)
+        {
+            NotifyLatestGeneration(newGen);
+            MultiPlayerMediaController.InvalidateHwndCache();
+            PlayerCdpBridge.ResetCooldown();
+            lock (_queueLock)
+            {
+                if (_pendingSync != null && !string.Equals(_pendingSync.TrackKey, newTrackKey ?? "", StringComparison.OrdinalIgnoreCase))
+                    _pendingSync = null;
+            }
+            ResetPassiveLogDedupe();
+        }
+
+        public static bool IsPlayerBarTrackConsistent(string capturedPlayerBarHint, string titleProbe, string[] artistTokens)
+        {
+            if (string.IsNullOrWhiteSpace(capturedPlayerBarHint) || string.IsNullOrEmpty(titleProbe))
+                return true;
+            string normBar = NormProbeText(capturedPlayerBarHint);
+            if (normBar.Length < 2) return true;
+
+            if (titleProbe.Length >= 4)
+                return normBar.Contains(titleProbe);
+
+            // Short title (< 4 chars, e.g. "xs", "эхо", "luv", "edm", "l"):
+            // In Yandex Music VibePlayerBar, "/" separates "Альбом <Album> / <TrackTitle>" (artist node is NOT in IA2!),
+            // so matching an exact slash-delimited title segment inside PlayerBar is authoritative!
+            string[] segs = normBar.Split(new char[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < segs.Length; i++)
+            {
+                string seg = segs[i].Trim();
+                if (seg.StartsWith("сингл ", StringComparison.Ordinal)) seg = seg.Substring(6).Trim();
+                else if (seg.StartsWith("альбом ", StringComparison.Ordinal)) seg = seg.Substring(7).Trim();
+                if (seg == titleProbe ||
+                    seg.StartsWith(titleProbe + " -", StringComparison.Ordinal) ||
+                    seg.StartsWith(titleProbe + " (", StringComparison.Ordinal) ||
+                    seg.StartsWith(titleProbe + " [", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         public static void ClearAntiOcclusionCache()
         {
@@ -6879,17 +7464,23 @@ namespace DynamicIslandWin
         {
             if (string.IsNullOrWhiteSpace(rawText)) return;
             string clean = rawText.Trim();
-            if (clean.Length < 2 || clean.Length > 72) return;
+            if (clean.Length < 2 || clean.Length > 120) return;
+            if (clean.EndsWith("%", StringComparison.Ordinal) && clean.Length <= 5) return; // volume slider text ("25%", "100%")
             string low = clean.ToLowerInvariant();
             if (low == "плеер" || low == "моя волна" || low == "нравится" || low == "не нравится" ||
                 low == "пауза" || low == "воспроизведение" || low == "предыдущая песня" || low == "следующая песня" ||
-                low == "выключить звук" || low == "контекстное меню" || low == "управление громкостью" ||
-                low == "управление таймкодом" || low.StartsWith("возрастное ограничение", StringComparison.Ordinal) ||
+                low == "выключить звук" || low == "включить звук" || low == "контекстное меню" || low == "управление громкостью" ||
+                low == "управление таймкодом" || low == "очередь" || low == "текст песни" || low == "повтор" ||
+                low == "случайный порядок" || low == "громкость" || low == "мои настройки" || low == "настроить мою волну" ||
+                low == "play" || low == "pause" || low == "next" || low == "previous" || low == "like" || low == "dislike" ||
+                low == "shuffle" || low == "repeat" || low == "queue" || low == "lyrics" || low == "mute" || low == "unmute" ||
+                low == "volume" || low == "save to your library" || low == "remove from your library" || low == "connect to a device" ||
+                low == "full screen" || low == "miniplayer" || low.StartsWith("возрастное ограничение", StringComparison.Ordinal) ||
                 low.StartsWith("нажмите ", StringComparison.Ordinal) || low.Contains("секунд.") || low.Contains("минут"))
                 return;
             if (string.IsNullOrEmpty(_capturedPlayerBarTrackHint))
                 _capturedPlayerBarTrackHint = clean;
-            else if (_capturedPlayerBarTrackHint.Length < 80 && _capturedPlayerBarTrackHint.IndexOf(clean, StringComparison.OrdinalIgnoreCase) < 0)
+            else if (_capturedPlayerBarTrackHint.Length < 220 && _capturedPlayerBarTrackHint.IndexOf(clean, StringComparison.OrdinalIgnoreCase) < 0)
                 _capturedPlayerBarTrackHint += " / " + clean;
         }
 
@@ -7029,7 +7620,7 @@ namespace DynamicIslandWin
             return false;
         }
 
-        private static void CheckTextAgainstDomProbe(string rawCandidateText, bool hasBounds, int lx, int ly, int lw, int lh)
+        private static void CheckTextAgainstDomProbe(string rawCandidateText, bool hasBounds, int lx, int ly, int lw, int lh, bool insidePlayerBar = false)
         {
             if (string.IsNullOrEmpty(_expectedDomTitleProbe) || string.IsNullOrEmpty(rawCandidateText)) return;
 
@@ -7057,12 +7648,26 @@ namespace DynamicIslandWin
 
             if (_expectedDomTitleProbe.Length < 4)
             {
-                // Short titles ("Ace", "L", "8", "Да"): order-independent title + artist confirmation!
-                if (normTxt == _expectedDomTitleProbe ||
-                    normTxt.StartsWith(_expectedDomTitleProbe + " -", StringComparison.Ordinal) ||
-                    normTxt.StartsWith(_expectedDomTitleProbe + " ", StringComparison.Ordinal))
+                string stripped = normTxt;
+                if (stripped.StartsWith("сингл ", StringComparison.Ordinal)) stripped = stripped.Substring(6).Trim();
+                else if (stripped.StartsWith("альбом ", StringComparison.Ordinal)) stripped = stripped.Substring(7).Trim();
+
+                bool exactShort =
+                    stripped == _expectedDomTitleProbe ||
+                    stripped.StartsWith(_expectedDomTitleProbe + " -", StringComparison.Ordinal) ||
+                    stripped.StartsWith(_expectedDomTitleProbe + " (", StringComparison.Ordinal) ||
+                    stripped.StartsWith(_expectedDomTitleProbe + " [", StringComparison.Ordinal) ||
+                    stripped.StartsWith(_expectedDomTitleProbe + " ", StringComparison.Ordinal);
+
+                if (exactShort)
                 {
                     _domShortTitleSeen = true;
+                    // Inside PlayerBar (e.g. VibePlayerBar 'XS' / 'Эхо'), artist text node is often omitted in IA2 — trust exact short segment!
+                    if (insidePlayerBar)
+                    {
+                        _domTitleProbeMatched = true;
+                        return;
+                    }
                 }
                 if (!string.IsNullOrEmpty(_expectedDomArtistProbe) &&
                     (normTxt.Contains(_expectedDomArtistProbe) || MatchesAnyArtistToken(normTxt, _expectedDomArtistTokens)))
@@ -7887,6 +8492,7 @@ namespace DynamicIslandWin
             List<CandidateMeta> items, List<int> strongAnchors, List<int> playAnchors)
         {
             if (acc == null || depth > 30 || visitedNodes > 2500) return;
+            if (_activeScanGen > 0 && _activeScanGen < Volatile.Read(ref _latestSubmittedGen)) return;
             visitedNodes++;
 
             int role = 0, state = 0, childCount = 0;
@@ -8002,7 +8608,7 @@ namespace DynamicIslandWin
                         {
                             int plx = 0, ply = 0, plw = 0, plh = 0;
                             bool pHasLoc = _probeValidWin && accNat != null && accNat.accLocation(out plx, out ply, out plw, out plh, _boxedChildSelf) == 0 && plw > 0 && plh > 0;
-                            CheckTextAgainstDomProbe(probeNm, pHasLoc, plx, ply, plw, plh);
+                            CheckTextAgainstDomProbe(probeNm, pHasLoc, plx, ply, plw, plh, inPlayerBarAnc);
                         }
 
                         if (!_domTitleProbeMatched && !string.IsNullOrEmpty(_expectedDomTitleProbe) && accNat != null && (role == 42 || role == 30))
@@ -8012,7 +8618,7 @@ namespace DynamicIslandWin
                             {
                                 int plx = 0, ply = 0, plw = 0, plh = 0;
                                 bool pHasLoc = _probeValidWin && accNat.accLocation(out plx, out ply, out plw, out plh, _boxedChildSelf) == 0 && plw > 0 && plh > 0;
-                                CheckTextAgainstDomProbe(probeVal, pHasLoc, plx, ply, plw, plh);
+                                CheckTextAgainstDomProbe(probeVal, pHasLoc, plx, ply, plw, plh, inPlayerBarAnc);
                             }
                         }
                     }
@@ -8133,7 +8739,7 @@ namespace DynamicIslandWin
                                 {
                                     int clx = 0, cly = 0, clw = 0, clh = 0;
                                     bool cHasLoc = _probeValidWin && accNat.accLocation(out clx, out cly, out clw, out clh, k) == 0 && clw > 0 && clh > 0;
-                                    CheckTextAgainstDomProbe(cNm, cHasLoc, clx, cly, clw, clh);
+                                    CheckTextAgainstDomProbe(cNm, cHasLoc, clx, cly, clw, clh, inPlayerBarAnc);
                                 }
                             }
                             catch { }
@@ -8428,17 +9034,26 @@ namespace DynamicIslandWin
                 if (len <= 640)
                 {
                     for (int i = 0; i < len; i++)
+                    {
+                        if (_activeScanGen > 0 && _activeScanGen < Volatile.Read(ref _latestSubmittedGen)) break;
                         AppendUiaCandidateAtIndex(arr, i, items, strongAnchors, playAnchors, uiaAny, 0);
+                    }
                 }
                 else
                 {
                     const int headCount = 260;
                     const int tailCount = 380;
                     for (int i = 0; i < headCount; i++)
+                    {
+                        if (_activeScanGen > 0 && _activeScanGen < Volatile.Read(ref _latestSubmittedGen)) break;
                         AppendUiaCandidateAtIndex(arr, i, items, strongAnchors, playAnchors, uiaAny, 0);
+                    }
                     int tailStart = Math.Max(headCount, len - tailCount);
                     for (int i = tailStart; i < len; i++)
+                    {
+                        if (_activeScanGen > 0 && _activeScanGen < Volatile.Read(ref _latestSubmittedGen)) break;
                         AppendUiaCandidateAtIndex(arr, i, items, strongAnchors, playAnchors, uiaAny, 1);
+                    }
                 }
 
                 return SelectBestCandidate(items, strongAnchors, playAnchors, topHwnd, topWinRc, topIconic, out resolvedLiked, out dbg);
@@ -8662,12 +9277,23 @@ namespace DynamicIslandWin
             int maxAttempts = allowColdWakeRetry ? 3 : 1;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
+                if (_activeScanGen > 0 && _activeScanGen < Volatile.Read(ref _latestSubmittedGen))
+                {
+                    debugSummary = "genAborted";
+                    return null;
+                }
                 int renderAccBtns = 0;
                 int accBtns = 0;
                 string subDbg;
                 if (renderHwnd != IntPtr.Zero)
                 {
                     var hitAccR = ScanAccWindow(topHwnd, renderHwnd, winRc, isIconic, out isCurrentlyLiked, out renderAccBtns, out subDbg);
+                    if (_activeScanGen > 0 && _activeScanGen < Volatile.Read(ref _latestSubmittedGen))
+                    {
+                        if (hitAccR != null) ReleaseCom(hitAccR.ComNode);
+                        debugSummary = "genAborted";
+                        return null;
+                    }
                     if (hitAccR != null)
                     {
                         debugSummary = subDbg;
@@ -9422,6 +10048,60 @@ namespace DynamicIslandWin
             IntPtr topHwnd = MultiPlayerMediaController.FindPlayerWindowSafe(job.Snapshot, isSpotify, isYandex, out winTitle, out renderHwnd);
             string winState = DescribeWindowState(topHwnd);
 
+            // Tier 0 (Fastest & 100% immune to Minimized / Tray / Occlusion!): Direct localhost CDP bridge (127.0.0.1:19222)
+            if (isYandex || isSpotify)
+            {
+                if (!job.IsToggleAction)
+                {
+                    var cdpSw = Stopwatch.StartNew();
+                    bool cdpLiked; string cdpTitle, cdpDbg;
+                    if (PlayerCdpBridge.TryReadLiveState(job.Snapshot, isYandex, isSpotify, out cdpLiked, out cdpTitle, out cdpDbg))
+                    {
+                        cdpSw.Stop();
+                        if (job.Generation < Volatile.Read(ref _latestSubmittedGen)) return;
+                        _deferredDomSig = "";
+                        Volatile.Write(ref _deferredDomStreak, 0);
+                        _activePlayerMissingAntiOcc = false;
+                        _activePlayerMissingAntiOccName = "";
+                        res.SyncedFromPlayer = true;
+                        res.IsLiked = cdpLiked;
+                        res.Source = "CDP";
+                        string cdpSig = job.TrackKey + "|" + cdpLiked + "|" + winState + "|CDP";
+                        if (!string.Equals(_lastLoggedPassiveSync, cdpSig, StringComparison.Ordinal))
+                        {
+                            _lastLoggedPassiveSync = cdpSig;
+                            LogDiagnostic("STAGE:READ", string.Format(
+                                "Track='{0}' Player='{1}' ({2}) WinState={3} hwnd=0x{4:X} antiOcc=1 domTrack='{5}' Source=CDP Status={6} ms={7} [{8}]",
+                                job.TrackKey, playerLabel, job.Snapshot.AppId, winState, topHwnd.ToInt64(), cdpTitle, cdpLiked ? "true" : "false", cdpSw.ElapsedMilliseconds, cdpDbg));
+                        }
+                        if (job.Callback != null) job.Callback(res);
+                        return;
+                    }
+                }
+                else
+                {
+                    var cdpTogSw = Stopwatch.StartNew();
+                    bool cdpAfterLiked; string cdpTogDbg;
+                    if (PlayerCdpBridge.TryToggleLike(job.Snapshot, isYandex, isSpotify, job.ExpectedTargetLiked, out cdpAfterLiked, out cdpTogDbg))
+                    {
+                        cdpTogSw.Stop();
+                        Volatile.Write(ref _lastManualToggleTick, Environment.TickCount);
+                        if (job.Generation < Volatile.Read(ref _latestSubmittedGen)) return;
+                        _deferredDomSig = "";
+                        Volatile.Write(ref _deferredDomStreak, 0);
+                        res.SyncedFromPlayer = true;
+                        res.IsLiked = cdpAfterLiked;
+                        res.Source = "CDP";
+                        _lastLoggedPassiveSync = job.TrackKey + "|" + cdpAfterLiked + "|" + winState + "|CDP";
+                        LogDiagnostic("STAGE:TOGGLE_VERIFY", string.Format(
+                            "Track='{0}' Player='{1}' WinState={2} Method=CDP.Click Source=CDP Status={3} ms={4} [{5}]",
+                            job.TrackKey, playerLabel, winState, cdpAfterLiked ? "true" : "false", cdpTogSw.ElapsedMilliseconds, cdpTogDbg));
+                        if (job.Callback != null) job.Callback(res);
+                        return;
+                    }
+                }
+            }
+
             if (!job.IsToggleAction)
             {
                 if (topHwnd == IntPtr.Zero)
@@ -9440,6 +10120,7 @@ namespace DynamicIslandWin
                 }
 
                 var scanSw = Stopwatch.StartNew();
+                _activeScanGen = job.Generation;
                 string titleProbe = ExtractDomTitleProbe(job.Snapshot.Title);
                 string artistProbe = NormProbeText(job.Snapshot.Artist);
                 string[] artistTokens = ExtractArtistTokens(job.Snapshot.Artist);
@@ -9457,17 +10138,28 @@ namespace DynamicIslandWin
                 CheckProcessAntiOcclusion(topHwnd, isChromiumPlayer, playerLabel, out hasAntiOcc);
 
                 bool playerLiked; string dbg;
+                bool winTitleAlreadyMatched = !string.IsNullOrEmpty(titleProbe) && titleProbe.Length >= 4 && normWinTitle.Contains(titleProbe);
                 var ctrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, true, out playerLiked, out dbg);
                 string capturedDomTrack = _capturedPlayerBarTrackHint ?? "";
+                bool playerBarConsistent = winTitleAlreadyMatched || IsPlayerBarTrackConsistent(capturedDomTrack, titleProbe, artistTokens);
+                bool effectiveDomMatched = _domTitleProbeMatched && playerBarConsistent;
 
                 bool isMinOrHidden = NativeWin32.IsIconic(topHwnd) || !NativeWin32.IsWindowVisible(topHwnd);
                 bool isForegroundPlayer = (NativeWin32.GetForegroundWindow() == topHwnd);
                 winState = DescribeWindowState(topHwnd);
+                string prevWinState = _lastObservedPlayerWinState;
+                _lastObservedPlayerWinState = winState;
+                if ((prevWinState == "Minimized" || prevWinState == "Hidden") && winState.StartsWith("Visible", StringComparison.Ordinal))
+                {
+                    _deferredDomSig = "";
+                    Volatile.Write(ref _deferredDomStreak, 0);
+                }
                 string curDefSig = winState + "|" + (job.Snapshot.AppId ?? "") + "|" + job.TrackKey;
                 bool skipPulseBackoff = string.Equals(_deferredDomSig, curDefSig, StringComparison.Ordinal) && ShouldBackoffDeferredDom(Volatile.Read(ref _deferredDomStreak));
 
                 // Wake background Chromium AX/compositor silently via read-only AX IPC + non-layered DWM thumbnail (with backoff if frozen)
-                if (isChromiumPlayer && !string.IsNullOrEmpty(titleProbe) && !_domTitleProbeMatched &&
+                if (isChromiumPlayer && !string.IsNullOrEmpty(titleProbe) && !effectiveDomMatched &&
+                    job.Generation >= Volatile.Read(ref _latestSubmittedGen) &&
                     !skipPulseBackoff && (isMinOrHidden || !isForegroundPlayer || isBrowser))
                 {
                     if (ctrl != null) { ReleaseCom(ctrl.ComNode); ctrl = null; }
@@ -9487,9 +10179,14 @@ namespace DynamicIslandWin
                     ctrl = FindPlayerBarLikeControl(uia, topHwnd, renderHwnd, isBrowser, winTitle, false, out playerLiked, out dbg);
                     if (!string.IsNullOrEmpty(_capturedPlayerBarTrackHint))
                         capturedDomTrack = _capturedPlayerBarTrackHint;
+                    winTitleAlreadyMatched = !string.IsNullOrEmpty(titleProbe) && titleProbe.Length >= 4 && normWinTitle.Contains(titleProbe);
+                    playerBarConsistent = winTitleAlreadyMatched || IsPlayerBarTrackConsistent(capturedDomTrack, titleProbe, artistTokens);
+                    effectiveDomMatched = _domTitleProbeMatched && playerBarConsistent;
                     winState = DescribeWindowState(topHwnd);
+                    _lastObservedPlayerWinState = winState;
                 }
 
+                _activeScanGen = 0;
                 _expectedDomTitleProbe = null;
                 _expectedDomArtistProbe = null;
                 _expectedDomArtistTokens = null;
@@ -9526,9 +10223,9 @@ namespace DynamicIslandWin
                         return;
                     }
 
-                    // Strict stale-DOM guard: ALWAYS require DOM title match on Chromium/Electron players whenever titleProbe is non-empty!
-                    // (Prevents fake STAGE:READ of the previous track's heart on brief foreground switches before React commits!)
-                    bool domStaleForTrack = IsDomStaleForTrack(isChromiumPlayer, titleProbe, _domTitleProbeMatched, job.IsProvisionalFirstPass);
+                    // Strict stale-DOM & PlayerBar consistency guard: require BOTH DOM title match AND non-contradictory PlayerBar track text!
+                    // Prevents reading the previous track's heart button when the new track's title appeared in a playlist row before PlayerBar updated.
+                    bool domStaleForTrack = IsDomStaleForTrack(isChromiumPlayer, titleProbe, effectiveDomMatched, job.IsProvisionalFirstPass);
                     if (domStaleForTrack)
                     {
                         if (string.Equals(_deferredDomSig, curDefSig, StringComparison.Ordinal)) Interlocked.Increment(ref _deferredDomStreak);
@@ -14394,24 +15091,32 @@ namespace DynamicIslandWin
     public static class QuickCalcEngine
     {
         private static readonly object _fxLock = new object();
+        private static readonly string[] SupportedFxCodes = { "USD", "RUB", "EUR", "GBP", "CNY", "KZT", "BYN", "UAH", "TRY", "JPY" };
+        // Emergency cold-boot fallback ONLY when no fx_rates.json cache exists on disk AND device is completely offline
         private static readonly Dictionary<string, double> _ratesPerUsd = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
         {
             { "USD", 1.0 },
             { "USDT", 1.0 },
-            { "RUB", 92.5 },
-            { "EUR", 0.92 },
-            { "GBP", 0.79 },
-            { "CNY", 7.25 },
-            { "KZT", 495.0 },
-            { "BYN", 3.28 },
-            { "UAH", 41.5 },
-            { "TRY", 34.5 },
-            { "JPY", 154.0 }
+            { "RUB", 81.90 },
+            { "EUR", 0.935 },
+            { "GBP", 0.782 },
+            { "CNY", 6.70 },
+            { "KZT", 459.2 },
+            { "BYN", 3.00 },
+            { "UAH", 44.9 },
+            { "TRY", 51.6 },
+            { "JPY", 161.9 }
         };
-        private static bool _fxLoadedFromDisk = false;
+        private static volatile bool _fxLoadedFromDisk = false;
+        private static int _fxLastQuickCheckTick = 0;
         private static DateTime _fxLastFetchUtc = DateTime.MinValue;
         private static DateTime _fxLastAttemptUtc = DateTime.MinValue;
+        private static string _fxLastSource = "Fallback";
         private static int _fxFetchInFlight = 0;
+
+        public static event Action OnRatesUpdated;
+        public static string LastRatesSource { get { lock (_fxLock) { return _fxLastSource; } } }
+        public static DateTime LastRatesUpdatedUtc { get { lock (_fxLock) { return _fxLastFetchUtc; } } }
 
         private static string GetFxCachePath()
         {
@@ -14419,8 +15124,203 @@ namespace DynamicIslandWin
             return Path.Combine(dir, "fx_rates.json");
         }
 
+        private static bool TryParsePositiveDouble(object raw, out double value)
+        {
+            value = 0.0;
+            if (raw == null) return false;
+            return double.TryParse(Convert.ToString(raw, System.Globalization.CultureInfo.InvariantCulture),
+                System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out value) &&
+                !double.IsNaN(value) && !double.IsInfinity(value) && value > 0.0;
+        }
+
+        public static bool TryParseCbrDailyJson(string json, out Dictionary<string, double> ratesPerUsd, out string asOfDate)
+        {
+            ratesPerUsd = null;
+            asOfDate = "";
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            try
+            {
+                var ser = new JavaScriptSerializer();
+                var root = ser.Deserialize<Dictionary<string, object>>(json);
+                if (root == null || !root.ContainsKey("Valute")) return false;
+                if (root.ContainsKey("Date") && root["Date"] != null)
+                    asOfDate = Convert.ToString(root["Date"], System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                else if (root.ContainsKey("Timestamp") && root["Timestamp"] != null)
+                    asOfDate = Convert.ToString(root["Timestamp"], System.Globalization.CultureInfo.InvariantCulture) ?? "";
+
+                var valute = root["Valute"] as Dictionary<string, object>;
+                if (valute == null || !valute.ContainsKey("USD")) return false;
+                var usdObj = valute["USD"] as Dictionary<string, object>;
+                if (usdObj == null) return false;
+
+                double usdVal, usdNom = 1.0;
+                if (!usdObj.ContainsKey("Value") || !TryParsePositiveDouble(usdObj["Value"], out usdVal))
+                    return false;
+                if (usdObj.ContainsKey("Nominal"))
+                {
+                    double nTmp;
+                    if (TryParsePositiveDouble(usdObj["Nominal"], out nTmp)) usdNom = nTmp;
+                }
+                double rubPerUsd = usdVal / usdNom;
+                if (rubPerUsd <= 1.0 || rubPerUsd >= 100000.0) return false;
+
+                var parsed = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                parsed["USD"] = 1.0;
+                parsed["USDT"] = 1.0;
+                parsed["RUB"] = rubPerUsd;
+
+                for (int i = 0; i < SupportedFxCodes.Length; i++)
+                {
+                    string code = SupportedFxCodes[i];
+                    if (code == "USD" || code == "RUB") continue;
+                    object itemRaw;
+                    if (!valute.TryGetValue(code, out itemRaw)) continue;
+                    var itemDict = itemRaw as Dictionary<string, object>;
+                    if (itemDict == null || !itemDict.ContainsKey("Value")) continue;
+                    double cVal, cNom = 1.0;
+                    if (!TryParsePositiveDouble(itemDict["Value"], out cVal)) continue;
+                    if (itemDict.ContainsKey("Nominal"))
+                    {
+                        double nTmp;
+                        if (TryParsePositiveDouble(itemDict["Nominal"], out nTmp)) cNom = nTmp;
+                    }
+                    double rubPerUnit = cVal / cNom;
+                    if (rubPerUnit > 0.0)
+                        parsed[code] = rubPerUsd / rubPerUnit;
+                }
+                if (parsed.Count < 5) return false;
+                ratesPerUsd = parsed;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool TryParseErApiJson(string json, out Dictionary<string, double> ratesPerUsd, out string asOfDate)
+        {
+            ratesPerUsd = null;
+            asOfDate = "";
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            try
+            {
+                var ser = new JavaScriptSerializer();
+                var root = ser.Deserialize<Dictionary<string, object>>(json);
+                if (root == null || !root.ContainsKey("rates")) return false;
+                if (root.ContainsKey("time_last_update_utc") && root["time_last_update_utc"] != null)
+                    asOfDate = Convert.ToString(root["time_last_update_utc"], System.Globalization.CultureInfo.InvariantCulture) ?? "";
+
+                var ratesObj = root["rates"] as Dictionary<string, object>;
+                if (ratesObj == null || ratesObj.Count < 4) return false;
+
+                var parsed = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                parsed["USD"] = 1.0;
+                parsed["USDT"] = 1.0;
+                for (int i = 0; i < SupportedFxCodes.Length; i++)
+                {
+                    object rawVal;
+                    double dv;
+                    if (ratesObj.TryGetValue(SupportedFxCodes[i], out rawVal) && TryParsePositiveDouble(rawVal, out dv))
+                        parsed[SupportedFxCodes[i]] = dv;
+                }
+                if (parsed.Count < 5) return false;
+                ratesPerUsd = parsed;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static string SerializeFxCacheJson(Dictionary<string, double> ratesPerUsd, DateTime updatedUtc, string source, string asOfDate)
+        {
+            var payload = new Dictionary<string, object>();
+            payload["updated_utc"] = updatedUtc.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+            payload["source"] = string.IsNullOrEmpty(source) ? "CBR" : source;
+            if (!string.IsNullOrEmpty(asOfDate)) payload["as_of_date"] = asOfDate;
+            var cleanRates = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            if (ratesPerUsd != null)
+            {
+                foreach (var kv in ratesPerUsd)
+                {
+                    if (!double.IsNaN(kv.Value) && !double.IsInfinity(kv.Value) && kv.Value > 0.0)
+                        cleanRates[kv.Key.ToUpperInvariant()] = Math.Round(kv.Value, 6);
+                }
+            }
+            cleanRates["USD"] = 1.0;
+            cleanRates["USDT"] = 1.0;
+            payload["rates"] = cleanRates;
+            return new JavaScriptSerializer().Serialize(payload);
+        }
+
+        public static bool TryLoadFxCacheJson(string json, out Dictionary<string, double> ratesPerUsd, out DateTime updatedUtc, out string source)
+        {
+            ratesPerUsd = null;
+            updatedUtc = DateTime.MinValue;
+            source = "";
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            try
+            {
+                var ser = new JavaScriptSerializer();
+                var root = ser.Deserialize<Dictionary<string, object>>(json);
+                if (root == null || root.Count == 0) return false;
+
+                Dictionary<string, object> ratesDict = null;
+                if (root.ContainsKey("rates") && root["rates"] is Dictionary<string, object>)
+                {
+                    ratesDict = (Dictionary<string, object>)root["rates"];
+                    if (root.ContainsKey("source") && root["source"] != null)
+                        source = Convert.ToString(root["source"], System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                    if (root.ContainsKey("updated_utc") && root["updated_utc"] != null)
+                    {
+                        string rawTs = Convert.ToString(root["updated_utc"], System.Globalization.CultureInfo.InvariantCulture) ?? "";
+                        DateTime dt;
+                        if (DateTime.TryParse(rawTs, System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out dt))
+                        {
+                            updatedUtc = dt;
+                        }
+                    }
+                }
+                else
+                {
+                    // Legacy flat JSON dict: load rates for immediate offline accuracy, but leave updatedUtc = MinValue to trigger live CBR upgrade
+                    ratesDict = root;
+                    source = "LegacyCache";
+                }
+
+                var loaded = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in ratesDict)
+                {
+                    double v;
+                    if (TryParsePositiveDouble(kv.Value, out v))
+                        loaded[kv.Key.ToUpperInvariant()] = v;
+                }
+                if (loaded.Count < 4) return false;
+                loaded["USD"] = 1.0;
+                loaded["USDT"] = 1.0;
+                ratesPerUsd = loaded;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static string FetchUrlBodyFast(string url, int timeoutMs)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "DynamicIslandWin/" + UpdateManager.CurrentVersionStr;
+            req.AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate;
+            using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
         public static void EnsureRatesLoadedAndRefreshAsync()
         {
+            int nowTick = Environment.TickCount;
+            int lastQuick = Volatile.Read(ref _fxLastQuickCheckTick);
+            if (_fxLoadedFromDisk && lastQuick != 0 && unchecked(nowTick - lastQuick) < 300000)
+                return;
+            Volatile.Write(ref _fxLastQuickCheckTick, nowTick);
+
             bool needFetch = false;
             lock (_fxLock)
             {
@@ -14432,31 +15332,22 @@ namespace DynamicIslandWin
                         string p = GetFxCachePath();
                         if (File.Exists(p))
                         {
-                            var fi = new FileInfo(p);
                             string json = File.ReadAllText(p, Encoding.UTF8);
-                            var ser = new JavaScriptSerializer();
-                            var parsed = ser.Deserialize<Dictionary<string, object>>(json);
-                            if (parsed != null && parsed.Count >= 4)
+                            Dictionary<string, double> diskRates;
+                            DateTime diskUtc;
+                            string diskSrc;
+                            if (TryLoadFxCacheJson(json, out diskRates, out diskUtc, out diskSrc))
                             {
-                                int applied = 0;
-                                foreach (var kv in parsed)
-                                {
-                                    double v;
-                                    if (double.TryParse(Convert.ToString(kv.Value, System.Globalization.CultureInfo.InvariantCulture),
-                                        System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v) && v > 0)
-                                    {
-                                        _ratesPerUsd[kv.Key.ToUpperInvariant()] = v;
-                                        applied++;
-                                    }
-                                }
-                                if (applied >= 4) _fxLastFetchUtc = fi.LastWriteTimeUtc;
+                                foreach (var kv in diskRates) _ratesPerUsd[kv.Key] = kv.Value;
+                                _fxLastFetchUtc = diskUtc;
+                                if (!string.IsNullOrEmpty(diskSrc)) _fxLastSource = diskSrc;
                             }
                         }
                     }
                     catch { }
                 }
-                if ((DateTime.UtcNow - _fxLastFetchUtc).TotalHours >= 6.0 &&
-                    (DateTime.UtcNow - _fxLastAttemptUtc).TotalMinutes >= 10.0)
+                if ((DateTime.UtcNow - _fxLastFetchUtc).TotalHours >= 3.0 &&
+                    (DateTime.UtcNow - _fxLastAttemptUtc).TotalMinutes >= 5.0)
                 {
                     _fxLastAttemptUtc = DateTime.UtcNow;
                     needFetch = true;
@@ -14469,55 +15360,60 @@ namespace DynamicIslandWin
                     try
                     {
                         System.Net.ServicePointManager.SecurityProtocol |= (System.Net.SecurityProtocolType)3072; // TLS 1.2
-                        var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://open.er-api.com/v6/latest/USD");
-                        req.Timeout = 4000;
-                        req.ReadWriteTimeout = 4000;
-                        req.UserAgent = "DynamicIslandWin/4.0.1";
-                        using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
-                        using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        Dictionary<string, double> liveRates = null;
+                        string liveSource = "";
+                        string liveAsOf = "";
+
+                        // 1) Primary live source: Official Central Bank of Russia daily JSON (USD, EUR, RUB, KZT w/ Nominal=100, CNY, GBP, BYN, UAH, TRY, JPY)
+                        try
                         {
-                            string body = sr.ReadToEnd();
-                            var ser = new JavaScriptSerializer();
-                            var root = ser.Deserialize<Dictionary<string, object>>(body);
-                            if (root != null && root.ContainsKey("rates"))
+                            string cbrBody = FetchUrlBodyFast("https://www.cbr-xml-daily.ru/daily_json.js", 4200);
+                            if (TryParseCbrDailyJson(cbrBody, out liveRates, out liveAsOf))
+                                liveSource = "CBR";
+                        }
+                        catch { }
+
+                        // 2) Secondary / backup live source: Open Exchange Rates API (if CBR is unreachable or blocked)
+                        if (liveRates == null)
+                        {
+                            try
                             {
-                                var ratesObj = root["rates"] as Dictionary<string, object>;
-                                if (ratesObj != null && ratesObj.Count > 5)
-                                {
-                                    var updated = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-                                    string[] keys = { "USD", "RUB", "EUR", "GBP", "CNY", "KZT", "BYN", "UAH", "TRY", "JPY" };
-                                    for (int i = 0; i < keys.Length; i++)
-                                    {
-                                        object rawVal;
-                                        double dv;
-                                        if (ratesObj.TryGetValue(keys[i], out rawVal) &&
-                                            double.TryParse(Convert.ToString(rawVal, System.Globalization.CultureInfo.InvariantCulture),
-                                                System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out dv) && dv > 0)
-                                        {
-                                            updated[keys[i]] = dv;
-                                        }
-                                    }
-                                    if (updated.Count >= 4)
-                                    {
-                                        lock (_fxLock)
-                                        {
-                                            foreach (var kv in updated) _ratesPerUsd[kv.Key] = kv.Value;
-                                            _ratesPerUsd["USDT"] = 1.0;
-                                            _fxLastFetchUtc = DateTime.UtcNow;
-                                        }
-                                        try
-                                        {
-                                            string p = GetFxCachePath();
-                                            string dir = Path.GetDirectoryName(p);
-                                            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                                            string tmp = p + ".tmp";
-                                            File.WriteAllText(tmp, ser.Serialize(updated), Encoding.UTF8);
-                                            if (File.Exists(p)) File.Replace(tmp, p, null);
-                                            else File.Move(tmp, p);
-                                        }
-                                        catch { }
-                                    }
-                                }
+                                string erBody = FetchUrlBodyFast("https://open.er-api.com/v6/latest/USD", 4500);
+                                if (TryParseErApiJson(erBody, out liveRates, out liveAsOf))
+                                    liveSource = "ER-API";
+                            }
+                            catch { }
+                        }
+
+                        if (liveRates != null && liveRates.Count >= 5)
+                        {
+                            DateTime nowUtc = DateTime.UtcNow;
+                            Dictionary<string, double> snapshotToSave;
+                            lock (_fxLock)
+                            {
+                                foreach (var kv in liveRates) _ratesPerUsd[kv.Key] = kv.Value;
+                                _ratesPerUsd["USD"] = 1.0;
+                                _ratesPerUsd["USDT"] = 1.0;
+                                _fxLastFetchUtc = nowUtc;
+                                _fxLastSource = liveSource;
+                                snapshotToSave = new Dictionary<string, double>(_ratesPerUsd, StringComparer.OrdinalIgnoreCase);
+                            }
+                            try
+                            {
+                                string p = GetFxCachePath();
+                                string dir = Path.GetDirectoryName(p);
+                                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                                string tmp = p + ".tmp";
+                                File.WriteAllText(tmp, SerializeFxCacheJson(snapshotToSave, nowUtc, liveSource, liveAsOf), Encoding.UTF8);
+                                if (File.Exists(p)) File.Replace(tmp, p, null);
+                                else File.Move(tmp, p);
+                            }
+                            catch { }
+
+                            Action handler = OnRatesUpdated;
+                            if (handler != null)
+                            {
+                                try { handler(); } catch { }
                             }
                         }
                     }
@@ -14531,17 +15427,17 @@ namespace DynamicIslandWin
         {
             if (string.IsNullOrWhiteSpace(tok)) return null;
             string t = tok.Trim().ToLowerInvariant().TrimEnd('.', ',');
-            if (t == "usd" || t == "$" || t == "дол" || t == "долл" || t == "доллар" || t == "доллара" || t == "долларов" || t == "бакс" || t == "баксов") return "USD";
+            if (t == "usd" || t == "$" || t == "дол" || t == "долл" || t == "доллар" || t == "доллара" || t == "долларов" || t == "бакс" || t == "бакса" || t == "баксов") return "USD";
             if (t == "usdt") return "USDT";
-            if (t == "eur" || t == "€" || t == "евро") return "EUR";
+            if (t == "eur" || t == "€" || t == "евро" || t == "евр") return "EUR";
             if (t == "rub" || t == "₽" || t == "руб" || t == "рубль" || t == "рубля" || t == "рублей" || t == "р") return "RUB";
-            if (t == "gbp" || t == "£" || t == "стерлинг") return "GBP";
+            if (t == "gbp" || t == "£" || t == "стерлинг" || t == "фунтов стерлингов") return "GBP";
             if (t == "cny" || t == "¥" || t == "юань" || t == "юаня" || t == "юаней") return "CNY";
-            if (t == "kzt" || t == "₸" || t == "тенге") return "KZT";
-            if (t == "byn") return "BYN";
-            if (t == "uah" || t == "₴" || t == "грн" || t == "гривен") return "UAH";
+            if (t == "kzt" || t == "₸" || t == "тенге" || t == "тг") return "KZT";
+            if (t == "byn" || t == "бел") return "BYN";
+            if (t == "uah" || t == "₴" || t == "грн" || t == "гривен" || t == "гривна") return "UAH";
             if (t == "try" || t == "лир" || t == "лира" || t == "лиры") return "TRY";
-            if (t == "jpy" || t == "иен" || t == "йен") return "JPY";
+            if (t == "jpy" || t == "иен" || t == "йен" || t == "иена") return "JPY";
             return null;
         }
 
@@ -14570,8 +15466,8 @@ namespace DynamicIslandWin
             if (t == "gb" || t == "гб") { group = "data"; label = "GB"; toBase = 1073741824.0; return true; }
             if (t == "tb" || t == "тб") { group = "data"; label = "TB"; toBase = 1099511627776.0; return true; }
             // Temperature
-            if (t == "c" || t == "°c" || t == "с") { group = "temp"; label = "°C"; toBase = 1.0; return true; }
-            if (t == "f" || t == "°f") { group = "temp"; label = "°F"; toBase = 2.0; return true; }
+            if (t == "c" || t == "°c" || t == "с" || t == "°с") { group = "temp"; label = "°C"; toBase = 1.0; return true; }
+            if (t == "f" || t == "°f" || t == "ф" || t == "°ф") { group = "temp"; label = "°F"; toBase = 2.0; return true; }
             if (t == "k" || t == "к") { group = "temp"; label = "K"; toBase = 3.0; return true; }
             return false;
         }
@@ -15420,7 +16316,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "4.0.1";
+        public const string CurrentVersionStr = "4.0.2";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -20992,57 +21888,509 @@ namespace DynamicIslandWin
         }
     }
 
+    internal sealed class DarkCueTextBox : TextBox
+    {
+        public string PlaceholderText = "Введите выражение или валюту: 50 usd, 200+15%";
+        public Color PlaceholderColor = Color.FromArgb(128, 136, 152);
+
+        public DarkCueTextBox()
+        {
+            BorderStyle = BorderStyle.None;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            Invalidate();
+            if (Parent != null) Parent.Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            Invalidate();
+            if (Parent != null) Parent.Invalidate();
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            // WM_PAINT (0x000F): render crisp monotone dark-theme placeholder without relying on OS COLOR_GRAYTEXT or focus rectangle
+            if (m.Msg == 0x000F && TextLength == 0 && !string.IsNullOrEmpty(PlaceholderText))
+            {
+                try
+                {
+                    using (Graphics g = CreateGraphics())
+                    {
+                        TextRenderer.DrawText(
+                            g,
+                            PlaceholderText,
+                            Font,
+                            new Rectangle(2, 0, Math.Max(10, Width - 3), Height),
+                            PlaceholderColor,
+                            BackColor,
+                            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
+    public static class CalcHelpSheetRenderer
+    {
+        public static readonly string[] QuickEmptyExamples = new string[]
+        {
+            "200 + 15%",
+            "50 usd",
+            "10000 тг в руб",
+            "100 см в in"
+        };
+
+        private static readonly string[] MathExamples = new string[] { "200 + 15%", "1450 * 0,85", "(10 + 5) * 2^3", "500 - 20%" };
+        private static readonly string[] CurrencyExamples = new string[] { "50 usd", "100 eur в руб", "10000 тг в руб", "$25 в kzt" };
+        private static readonly string[] UnitExamples = new string[] { "100 см в дюймы", "2048 мб в гб", "75 кг в lb", "100 °f в °c" };
+
+        public static string[] GetAllInteractiveExamples()
+        {
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[][] groups = { QuickEmptyExamples, MathExamples, CurrencyExamples, UnitExamples };
+            for (int g = 0; g < groups.Length; g++)
+            {
+                for (int i = 0; i < groups[g].Length; i++)
+                {
+                    if (seen.Add(groups[g][i])) list.Add(groups[g][i]);
+                }
+            }
+            return list.ToArray();
+        }
+
+        public static GraphicsPath BuildRoundedPath(RectangleF rect, float radius)
+        {
+            var path = new GraphicsPath();
+            float d = Math.Min(radius * 2f, Math.Min(rect.Width, rect.Height));
+            if (d <= 1f) { path.AddRectangle(rect); return path; }
+            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static void DrawQuickExampleChips(
+            Graphics g,
+            RectangleF container,
+            PointF cursorPt,
+            int alpha,
+            Font labelFont,
+            Font chipFont,
+            List<KeyValuePair<RectangleF, string>> outChipRects)
+        {
+            if (outChipRects != null) outChipRects.Clear();
+            if (container.Width < 120f || container.Height < 18f) return;
+
+            using (var sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var lblBrush = new SolidBrush(Color.FromArgb((int)(alpha * 0.60f), 178, 186, 204)))
+            {
+                float curX = container.X + 10f;
+                string lbl = "Примеры:";
+                float lblW = (float)Math.Ceiling(g.MeasureString(lbl, labelFont, 120, sfL).Width);
+                if (container.Width >= 250f)
+                {
+                    g.DrawString(lbl, labelFont, lblBrush, new RectangleF(curX, container.Y, lblW + 4f, container.Height), sfL);
+                    curX += lblW + 7f;
+                }
+
+                float chipH = Math.Max(18f, Math.Min(22f, container.Height - 8f));
+                float chipY = container.Y + (container.Height - chipH) * 0.5f;
+                float rightLimit = container.Right - 8f;
+
+                for (int i = 0; i < QuickEmptyExamples.Length; i++)
+                {
+                    string ex = QuickEmptyExamples[i];
+                    float txtW = (float)Math.Ceiling(g.MeasureString(ex, chipFont, 180, sfC).Width);
+                    float chipW = txtW + 13f;
+                    if (curX + chipW > rightLimit) break;
+
+                    var rc = new RectangleF(curX, chipY, chipW, chipH);
+                    bool hov = rc.Contains(cursorPt);
+                    if (outChipRects != null) outChipRects.Add(new KeyValuePair<RectangleF, string>(rc, ex));
+
+                    using (GraphicsPath cp = BuildRoundedPath(rc, 6f))
+                    using (var cb = new SolidBrush(hov
+                        ? Color.FromArgb((int)(alpha * 0.17f), 255, 255, 255)
+                        : Color.FromArgb((int)(alpha * 0.08f), 255, 255, 255)))
+                    using (var pen = new Pen(hov
+                        ? Color.FromArgb((int)(alpha * 0.34f), 255, 255, 255)
+                        : Color.FromArgb((int)(alpha * 0.15f), 255, 255, 255), 1f))
+                    using (var tb = new SolidBrush(hov
+                        ? Color.FromArgb(alpha, 248, 250, 255)
+                        : Color.FromArgb((int)(alpha * 0.88f), 214, 220, 234)))
+                    {
+                        g.FillPath(cb, cp);
+                        g.DrawPath(pen, cp);
+                        g.DrawString(ex, chipFont, tb, rc, sfC);
+                    }
+                    curX += chipW + 5f;
+                }
+            }
+        }
+
+        public static void DrawHelpBlocks(
+            Graphics g,
+            RectangleF area,
+            Point cursorPt,
+            List<KeyValuePair<RectangleF, string>> outChipRects)
+        {
+            if (outChipRects != null) outChipRects.Clear();
+            using (var fSec = new Font("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fMeta = new Font("Segoe UI", 9.8f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fChip = new Font("Consolas", 10.2f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+            using (var sfR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var brCard = new SolidBrush(Color.FromArgb(20, 22, 29)))
+            using (var penCard = new Pen(Color.FromArgb(34, 255, 255, 255), 1f))
+            using (var brHead = new SolidBrush(Color.FromArgb(234, 238, 246)))
+            using (var brMeta = new SolidBrush(Color.FromArgb(142, 150, 168)))
+            {
+                string[] titles = { "1. Математика и %", "2. Валюты (ЦБ РФ)", "3. Единицы измерения" };
+                string[] metas =
+                {
+                    "+  -  *  /  ^  ( )  %  •  точка и запятая",
+                    "USD • EUR • RUB • KZT • CNY • GBP • BYN • TRY",
+                    "см/in • кг/lb • МБ/ГБ • °C/°F/K"
+                };
+                string[][] chips = { MathExamples, CurrencyExamples, UnitExamples };
+
+                float y = area.Y;
+                float blockH = 46f;
+                float gap = 5f;
+                for (int b = 0; b < 3; b++)
+                {
+                    var cardRc = new RectangleF(area.X, y, area.Width, blockH);
+                    using (GraphicsPath cp = BuildRoundedPath(cardRc, 8f))
+                    {
+                        g.FillPath(brCard, cp);
+                        g.DrawPath(penCard, cp);
+                    }
+                    g.DrawString(titles[b], fSec, brHead, new RectangleF(cardRc.X + 10f, cardRc.Y + 4f, 150f, 15f), sfL);
+                    g.DrawString(metas[b], fMeta, brMeta, new RectangleF(cardRc.X + 156f, cardRc.Y + 4f, cardRc.Width - 166f, 15f), sfR);
+
+                    float cx = cardRc.X + 10f;
+                    float cy = cardRc.Y + 22f;
+                    float ch = 19f;
+                    float maxX = cardRc.Right - 8f;
+                    for (int c = 0; c < chips[b].Length; c++)
+                    {
+                        string ex = chips[b][c];
+                        float tw = (float)Math.Ceiling(g.MeasureString(ex, fChip, 190, sfC).Width);
+                        float cw = tw + 12f;
+                        if (cx + cw > maxX) break;
+                        var crc = new RectangleF(cx, cy, cw, ch);
+                        bool hov = crc.Contains(cursorPt);
+                        if (outChipRects != null) outChipRects.Add(new KeyValuePair<RectangleF, string>(crc, ex));
+
+                        using (GraphicsPath chp = BuildRoundedPath(crc, 5.5f))
+                        using (var chb = new SolidBrush(hov ? Color.FromArgb(42, 255, 255, 255) : Color.FromArgb(19, 255, 255, 255)))
+                        using (var chpPen = new Pen(hov ? Color.FromArgb(84, 255, 255, 255) : Color.FromArgb(34, 255, 255, 255), 1f))
+                        using (var cht = new SolidBrush(hov ? Color.FromArgb(252, 253, 255) : Color.FromArgb(216, 222, 236)))
+                        {
+                            g.FillPath(chb, chp);
+                            g.DrawPath(chpPen, chp);
+                            g.DrawString(ex, fChip, cht, crc, sfC);
+                        }
+                        cx += cw + 5f;
+                    }
+                    y += blockH + gap;
+                }
+
+                // Block 4: Controls & shortcuts
+                var ctrlRc = new RectangleF(area.X, y, area.Width, 34f);
+                using (GraphicsPath cp4 = BuildRoundedPath(ctrlRc, 8f))
+                {
+                    g.FillPath(brCard, cp4);
+                    g.DrawPath(penCard, cp4);
+                }
+                g.DrawString("4. Управление:", fSec, brHead, new RectangleF(ctrlRc.X + 10f, ctrlRc.Y, 84f, ctrlRc.Height), sfL);
+                g.DrawString("Enter / клик — копия  •  Клик по чипу — ввод  •  Esc — закрыть",
+                    fMeta, brMeta, new RectangleF(ctrlRc.X + 94f, ctrlRc.Y, ctrlRc.Width - 102f, ctrlRc.Height), sfL);
+            }
+        }
+    }
+
+    public sealed class QuickCalcHelpPopupForm : Form
+    {
+        private static readonly Color WindowBg = Color.FromArgb(14, 16, 21);
+        private readonly Action<string> _onExamplePicked;
+        private readonly List<KeyValuePair<RectangleF, string>> _chipRects = new List<KeyValuePair<RectangleF, string>>();
+        private RectangleF _rcCloseBtn = RectangleF.Empty;
+        private Point _hoverPt = new Point(-999, -999);
+        private readonly Font _fTitle = new Font("Segoe UI Semibold", 10.8f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private readonly Font _fSub = new Font("Segoe UI", 10.0f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private readonly StringFormat _sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+        private readonly StringFormat _sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+        private readonly StringFormat _sfR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+
+        public QuickCalcHelpPopupForm(Point screenPos, Action<string> onExamplePicked)
+        {
+            _onExamplePicked = onExamplePicked;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Location = screenPos;
+            Size = new Size(448, 228);
+            BackColor = WindowBg;
+            DoubleBuffered = true;
+            TopMost = true;
+            ShowInTaskbar = false;
+            KeyPreview = true;
+            _rcCloseBtn = new RectangleF(Width - 32f, 5f, 20f, 18f);
+
+            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) { e.SuppressKeyPress = true; Close(); } };
+            Deactivate += (s, e) => { try { Close(); } catch { } };
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            try
+            {
+                NativeWin32.TryEnableDwmRoundedCorners(Handle);
+                using (GraphicsPath p = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0, 0, Width, Height), 13f))
+                {
+                    Region oldR = Region; Region = new Region(p); if (oldR != null) oldR.Dispose();
+                }
+            }
+            catch { }
+            NativeWin32.ForceForegroundWindow(Handle);
+            Activate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            _hoverPt = e.Location;
+            bool hand = _rcCloseBtn.Contains(e.Location);
+            for (int i = 0; !hand && i < _chipRects.Count; i++)
+                if (_chipRects[i].Key.Contains(e.Location)) hand = true;
+            Cursor = hand ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hoverPt = new Point(-999, -999);
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (_rcCloseBtn.Contains(e.Location)) { Close(); return; }
+            for (int i = 0; i < _chipRects.Count; i++)
+            {
+                if (_chipRects[i].Key.Contains(e.Location))
+                {
+                    string picked = _chipRects[i].Value;
+                    Close();
+                    if (_onExamplePicked != null) _onExamplePicked(picked);
+                    return;
+                }
+            }
+            if (e.Y < 26) NativeWin32.BeginNativeCaptionDrag(Handle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+            using (GraphicsPath outer = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 13f))
+            using (var pen = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
+                g.DrawPath(pen, outer);
+
+            using (var hb = new SolidBrush(Color.FromArgb(234, 238, 246)))
+            using (var mb = new SolidBrush(Color.FromArgb(136, 144, 162)))
+            {
+                g.DrawString("Как пользоваться калькулятором", _fTitle, hb, new RectangleF(14, 5, 230, 18), _sfL);
+                g.DrawString("Клик по примеру вставит его", _fSub, mb, new RectangleF(240, 5, Width - 280, 18), _sfR);
+            }
+
+            bool closeHov = _rcCloseBtn.Contains(_hoverPt);
+            using (GraphicsPath cp = CalcHelpSheetRenderer.BuildRoundedPath(_rcCloseBtn, 5.5f))
+            using (var cb = new SolidBrush(closeHov ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(18, 255, 255, 255)))
+            using (var ct = new SolidBrush(closeHov ? Color.FromArgb(250, 252, 255) : Color.FromArgb(170, 178, 196)))
+            {
+                g.FillPath(cb, cp);
+                g.DrawString("×", _fTitle, ct, _rcCloseBtn, _sfC);
+            }
+
+            CalcHelpSheetRenderer.DrawHelpBlocks(g, new RectangleF(12f, 29f, Width - 24f, Height - 40f), _hoverPt, _chipRects);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { _fTitle.Dispose(); _fSub.Dispose(); _sfL.Dispose(); _sfC.Dispose(); _sfR.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     public sealed class QuickCalcPopupForm : Form
     {
-        private readonly TextBox _inputBox;
-        private string _resultText = "Введите: 1450 * 0.85  •  50 usd  •  100 см в дюймы";
+        private const int CollapsedHeight = 118;
+        private const int ExpandedHeight = 314;
+        private static readonly Color WindowBg = Color.FromArgb(14, 16, 21);
+        private static readonly Color BlockSurface = Color.FromArgb(22, 24, 31);
+        private readonly DarkCueTextBox _inputBox;
+        private string _resultText = "Результат появится мгновенно по мере ввода";
         private string _copyValue = "";
         private bool _hasValidResult = false;
         private bool _copiedFlash = false;
+        private bool _showHelpPanel = false;
+        private RectangleF _rcInputBox = RectangleF.Empty;
         private RectangleF _rcResultBox = RectangleF.Empty;
-        private readonly Font _fTitle = new Font("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        private readonly Font _fResult = new Font("Consolas", 15.5f, FontStyle.Bold, GraphicsUnit.Pixel);
+        private RectangleF _rcHelpBtn = RectangleF.Empty;
+        private Point _hoverPt = new Point(-999, -999);
+        private readonly List<KeyValuePair<RectangleF, string>> _quickChipRects = new List<KeyValuePair<RectangleF, string>>();
+        private readonly List<KeyValuePair<RectangleF, string>> _helpChipRects = new List<KeyValuePair<RectangleF, string>>();
+        private readonly Font _fTitle = new Font("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private readonly Font _fResult = new Font("Consolas", 15.0f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _fHint = new Font("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private readonly Font _fChip = new Font("Consolas", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly StringFormat _sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private readonly StringFormat _sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
         private readonly StringFormat _sfR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
         private readonly System.Windows.Forms.Timer _flashTimer;
+        private readonly System.Windows.Forms.Timer _expandTimer;
+        private readonly Action _fxUpdatedHandler;
 
         public QuickCalcPopupForm(Point screenPos)
         {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Location = screenPos;
-            Size = new Size(416, 108);
-            BackColor = Color.FromArgb(15, 18, 28);
+            Size = new Size(448, CollapsedHeight);
+            BackColor = WindowBg;
             DoubleBuffered = true;
             TopMost = true;
             ShowInTaskbar = false;
             KeyPreview = true;
 
-            _inputBox = new TextBox
+            _rcHelpBtn = new RectangleF(Width - 34f, 5f, 22f, 18f);
+            _rcInputBox = new RectangleF(12f, 28f, Width - 24f, 34f);
+            _rcResultBox = new RectangleF(12f, 68f, Width - 24f, 38f);
+
+            _inputBox = new DarkCueTextBox
             {
-                BorderStyle = BorderStyle.None,
-                BackColor = Color.FromArgb(24, 29, 44),
-                ForeColor = Color.FromArgb(250, 252, 255),
-                Font = new Font("Consolas", 13.5f, FontStyle.Regular, GraphicsUnit.Pixel),
-                Location = new Point(16, 30),
-                Width = Width - 32,
-                Height = 20,
+                BackColor = BlockSurface,
+                ForeColor = Color.FromArgb(248, 250, 255),
+                Font = new Font("Segoe UI", 13.0f, FontStyle.Regular, GraphicsUnit.Pixel),
+                PlaceholderText = "Введите выражение или валюту: 50 usd, 200+15%",
                 MaxLength = 120
             };
+            int boxH = Math.Max(16, _inputBox.PreferredHeight);
+            _inputBox.Location = new Point((int)_rcInputBox.X + 12, (int)_rcInputBox.Y + Math.Max(2, ((int)_rcInputBox.Height - boxH) / 2));
+            _inputBox.Width = (int)_rcInputBox.Width - 24;
+            _inputBox.Height = boxH;
+
             _inputBox.TextChanged += (s, e) => EvaluateLive();
             _inputBox.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CopyResultToClipboard(); }
                 else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Close(); }
+                else if (e.KeyCode == Keys.F1) { e.SuppressKeyPress = true; ToggleHelpPanel(); }
             };
             Controls.Add(_inputBox);
 
             _flashTimer = new System.Windows.Forms.Timer { Interval = 1100 };
             _flashTimer.Tick += (s, e) => { _flashTimer.Stop(); _copiedFlash = false; Invalidate(); };
 
+            _expandTimer = new System.Windows.Forms.Timer { Interval = 12 };
+            _expandTimer.Tick += (s, e) => StepHelpHeightAnimation();
+
+            _fxUpdatedHandler = () =>
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                try { BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) EvaluateLive(); }); } catch { }
+            };
+            QuickCalcEngine.OnRatesUpdated += _fxUpdatedHandler;
+
             Deactivate += (s, e) => { try { Close(); } catch { } };
             QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
+        }
+
+        private void ApplyRoundedRegion()
+        {
+            try
+            {
+                using (GraphicsPath p = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0, 0, Width, Height), 13f))
+                {
+                    Region oldR = Region; Region = new Region(p); if (oldR != null) oldR.Dispose();
+                }
+            }
+            catch { }
+        }
+
+        public void ToggleHelpPanel()
+        {
+            _showHelpPanel = !_showHelpPanel;
+            if (_showHelpPanel)
+            {
+                try
+                {
+                    Rectangle mon = NativeWin32.GetLiveMonitorBoundsForScreen(Screen.FromPoint(Location));
+                    if (Top + ExpandedHeight > mon.Bottom - 8)
+                        Top = Math.Max(mon.Top + 8, mon.Bottom - ExpandedHeight - 8);
+                }
+                catch { }
+            }
+            _expandTimer.Start();
+            Invalidate();
+        }
+
+        private void StepHelpHeightAnimation()
+        {
+            int targetH = _showHelpPanel ? ExpandedHeight : CollapsedHeight;
+            int diff = targetH - Height;
+            if (Math.Abs(diff) <= 4)
+            {
+                Height = targetH;
+                _expandTimer.Stop();
+                ApplyRoundedRegion();
+                Invalidate();
+                return;
+            }
+            int step = (int)Math.Round(diff * 0.36);
+            if (step == 0) step = diff > 0 ? 4 : -4;
+            Height += step;
+            ApplyRoundedRegion();
+            Invalidate();
+        }
+
+        private void InsertExampleExpression(string expr)
+        {
+            if (string.IsNullOrEmpty(expr)) return;
+            _inputBox.Text = expr;
+            _inputBox.Focus();
+            _inputBox.SelectionStart = _inputBox.TextLength;
+            _inputBox.SelectionLength = 0;
+            EvaluateLive();
         }
 
         private void EvaluateLive()
@@ -21059,7 +22407,7 @@ namespace DynamicIslandWin
                 _hasValidResult = false;
                 _copyValue = "";
                 _resultText = string.IsNullOrWhiteSpace(_inputBox.Text)
-                    ? "Пример: 1450 * 0.85  •  50 usd  •  100 см в дюймы"
+                    ? "Результат появится мгновенно по мере ввода"
                     : "…";
             }
             _copiedFlash = false;
@@ -21083,28 +22431,74 @@ namespace DynamicIslandWin
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            try
-            {
-                var p = new GraphicsPath();
-                float d = 24f;
-                p.AddArc(0, 0, d, d, 180, 90); p.AddArc(Width - d, 0, d, d, 270, 90);
-                p.AddArc(Width - d, Height - d, d, d, 0, 90); p.AddArc(0, Height - d, d, d, 90, 90);
-                p.CloseFigure();
-                Region oldR = Region; Region = new Region(p); if (oldR != null) oldR.Dispose();
-                p.Dispose();
-            }
-            catch { }
+            try { NativeWin32.TryEnableDwmRoundedCorners(Handle); } catch { }
+            ApplyRoundedRegion();
             NativeWin32.ForceForegroundWindow(Handle);
             Activate();
             _inputBox.Focus();
         }
 
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            _hoverPt = e.Location;
+            bool hand = _rcHelpBtn.Contains(e.Location) || (_hasValidResult && _rcResultBox.Contains(e.Location));
+            for (int i = 0; !hand && i < _quickChipRects.Count; i++)
+                if (_quickChipRects[i].Key.Contains(e.Location)) hand = true;
+            for (int i = 0; !hand && i < _helpChipRects.Count; i++)
+                if (_helpChipRects[i].Key.Contains(e.Location)) hand = true;
+            Cursor = hand ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hoverPt = new Point(-999, -999);
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button == MouseButtons.Left && _rcResultBox.Contains(e.Location) && _hasValidResult)
+            if (e.Button != MouseButtons.Left) return;
+            if (_rcHelpBtn.Contains(e.Location))
+            {
+                ToggleHelpPanel();
+                _inputBox.Focus();
+                return;
+            }
+            if (_rcInputBox.Contains(e.Location))
+            {
+                _inputBox.Focus();
+                return;
+            }
+            if (!_hasValidResult && !_copiedFlash)
+            {
+                for (int i = 0; i < _quickChipRects.Count; i++)
+                {
+                    if (_quickChipRects[i].Key.Contains(e.Location))
+                    {
+                        InsertExampleExpression(_quickChipRects[i].Value);
+                        return;
+                    }
+                }
+            }
+            if (_showHelpPanel || Height > CollapsedHeight + 24)
+            {
+                for (int i = 0; i < _helpChipRects.Count; i++)
+                {
+                    if (_helpChipRects[i].Key.Contains(e.Location))
+                    {
+                        InsertExampleExpression(_helpChipRects[i].Value);
+                        return;
+                    }
+                }
+            }
+            if (_rcResultBox.Contains(e.Location) && _hasValidResult)
                 CopyResultToClipboard();
-            else if (e.Button == MouseButtons.Left && e.Y < 24)
+            else if (e.Y < 26)
                 NativeWin32.BeginNativeCaptionDrag(Handle);
         }
 
@@ -21113,59 +22507,88 @@ namespace DynamicIslandWin
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            using (var borderPath = new GraphicsPath())
+
+            using (GraphicsPath outerPath = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 13f))
+            using (var bd = new Pen(Color.FromArgb(44, 255, 255, 255), 1.0f))
+                g.DrawPath(bd, outerPath);
+
+            using (var hb = new SolidBrush(Color.FromArgb(232, 236, 244)))
+            using (var mb = new SolidBrush(Color.FromArgb(136, 144, 162)))
             {
-                float d = 24f;
-                borderPath.AddArc(1, 1, d, d, 180, 90);
-                borderPath.AddArc(Width - d - 2, 1, d, d, 270, 90);
-                borderPath.AddArc(Width - d - 2, Height - d - 2, d, d, 0, 90);
-                borderPath.AddArc(1, Height - d - 2, d, d, 90, 90);
-                borderPath.CloseFigure();
-                using (var bd = new Pen(Color.FromArgb(115, 34, 211, 238), 1.4f))
-                    g.DrawPath(bd, borderPath);
+                g.DrawString("Калькулятор и конвертер", _fTitle, hb, new RectangleF(14, 5, 196, 18), _sfL);
+                g.DrawString("Enter: копия • Esc: закрыть", _fHint, mb, new RectangleF(212, 5, _rcHelpBtn.Left - 220, 18), _sfR);
             }
 
-            using (var hb = new SolidBrush(Color.FromArgb(150, 215, 240)))
-            using (var mb = new SolidBrush(Color.FromArgb(150, 165, 192)))
+            // Sleek '?' toggle button for interactive help guide
+            bool helpHov = _rcHelpBtn.Contains(_hoverPt);
+            using (GraphicsPath hp = CalcHelpSheetRenderer.BuildRoundedPath(_rcHelpBtn, 6f))
+            using (var hbg = new SolidBrush(_showHelpPanel
+                ? Color.FromArgb(52, 255, 255, 255)
+                : (helpHov ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(18, 255, 255, 255))))
+            using (var hpen = new Pen(Color.FromArgb(_showHelpPanel ? 92 : (helpHov ? 66 : 36), 255, 255, 255), 1f))
+            using (var htxt = new SolidBrush(_showHelpPanel || helpHov ? Color.FromArgb(250, 252, 255) : Color.FromArgb(182, 190, 208)))
             {
-                g.DrawString("КАЛЬКУЛЯТОР И КОНВЕРТЕР (=)", _fTitle, hb, new RectangleF(14, 6, 216, 16), _sfL);
-                g.DrawString("Enter: копия • Esc: закрыть", _fHint, mb, new RectangleF(232, 6, Width - 246, 16), _sfR);
+                g.FillPath(hbg, hp);
+                g.DrawPath(hpen, hp);
+                g.DrawString("?", _fTitle, htxt, _rcHelpBtn, _sfC);
             }
 
-            // Input container border
-            using (var ib = new SolidBrush(Color.FromArgb(24, 29, 44)))
-            using (var ip = new Pen(Color.FromArgb(70, 255, 255, 255), 1f))
+            // Monotone rounded input capsule (identical surface shade to result block; subtle neutral focus lift, zero blue border!)
+            bool inputFocused = _inputBox != null && _inputBox.Focused;
+            using (GraphicsPath inPath = CalcHelpSheetRenderer.BuildRoundedPath(_rcInputBox, 9f))
+            using (var ib = new SolidBrush(BlockSurface))
+            using (var ip = new Pen(Color.FromArgb(inputFocused ? 68 : 38, 255, 255, 255), 1f))
             {
-                g.FillRectangle(ib, 12, 26, Width - 24, 28);
-                g.DrawRectangle(ip, 12, 26, Width - 24, 28);
+                g.FillPath(ib, inPath);
+                g.DrawPath(ip, inPath);
             }
 
-            // Result row
-            _rcResultBox = new RectangleF(12, 60, Width - 24, 36);
-            using (var rb = new SolidBrush(_copiedFlash ? Color.FromArgb(52, 52, 211, 153) : Color.FromArgb(22, 27, 40)))
-            using (var rp = new Pen(_hasValidResult ? Color.FromArgb(100, 34, 211, 238) : Color.FromArgb(38, 255, 255, 255), 1f))
+            // Monotone rounded result capsule (unified surface & corner radius)
+            Color resBorderCol = _copiedFlash
+                ? Color.FromArgb(120, 52, 211, 153)
+                : Color.FromArgb(_hasValidResult ? 54 : 38, 255, 255, 255);
+            using (GraphicsPath resPath = CalcHelpSheetRenderer.BuildRoundedPath(_rcResultBox, 9f))
+            using (var rb = new SolidBrush(_copiedFlash ? Color.FromArgb(24, 42, 36) : BlockSurface))
+            using (var rp = new Pen(resBorderCol, 1f))
             {
-                g.FillRectangle(rb, _rcResultBox);
-                g.DrawRectangle(rp, _rcResultBox.X, _rcResultBox.Y, _rcResultBox.Width, _rcResultBox.Height);
+                g.FillPath(rb, resPath);
+                g.DrawPath(rp, resPath);
             }
+
+            _quickChipRects.Clear();
             if (_copiedFlash)
             {
-                using (var cb = new SolidBrush(Color.FromArgb(110, 231, 183)))
-                    g.DrawString("✓ Скопировано в буфер: " + _copyValue, _fResult, cb, new RectangleF(_rcResultBox.X + 10, _rcResultBox.Y, _rcResultBox.Width - 20, _rcResultBox.Height), _sfL);
+                using (var cb = new SolidBrush(Color.FromArgb(134, 239, 195)))
+                    g.DrawString("✓ Скопировано в буфер: " + _copyValue, _fResult, cb, new RectangleF(_rcResultBox.X + 12, _rcResultBox.Y, _rcResultBox.Width - 24, _rcResultBox.Height), _sfL);
             }
             else if (_hasValidResult)
             {
-                using (var wb = new SolidBrush(Color.FromArgb(248, 252, 255)))
-                using (var ab = new SolidBrush(Color.FromArgb(125, 211, 252)))
+                using (var wb = new SolidBrush(Color.FromArgb(248, 250, 255)))
+                using (var ab = new SolidBrush(Color.FromArgb(182, 190, 208)))
                 {
-                    g.DrawString(_resultText, _fResult, wb, new RectangleF(_rcResultBox.X + 10, _rcResultBox.Y, _rcResultBox.Width - 104, _rcResultBox.Height), _sfL);
-                    g.DrawString("Копировать ↵", _fHint, ab, new RectangleF(_rcResultBox.Right - 96, _rcResultBox.Y, 88, _rcResultBox.Height), _sfR);
+                    g.DrawString(_resultText, _fResult, wb, new RectangleF(_rcResultBox.X + 12, _rcResultBox.Y, _rcResultBox.Width - 108, _rcResultBox.Height), _sfL);
+                    g.DrawString("Копировать ↵", _fHint, ab, new RectangleF(_rcResultBox.Right - 96, _rcResultBox.Y, 84, _rcResultBox.Height), _sfR);
                 }
+            }
+            else if (string.IsNullOrWhiteSpace(_inputBox.Text))
+            {
+                CalcHelpSheetRenderer.DrawQuickExampleChips(g, _rcResultBox, _hoverPt, 255, _fHint, _fChip, _quickChipRects);
             }
             else
             {
-                using (var mb = new SolidBrush(Color.FromArgb(152, 166, 194)))
-                    g.DrawString(_resultText, _fHint, mb, new RectangleF(_rcResultBox.X + 10, _rcResultBox.Y, _rcResultBox.Width - 20, _rcResultBox.Height), _sfL);
+                using (var mb = new SolidBrush(Color.FromArgb(128, 136, 152)))
+                    g.DrawString(_resultText, _fHint, mb, new RectangleF(_rcResultBox.X + 12, _rcResultBox.Y, _rcResultBox.Width - 24, _rcResultBox.Height), _sfL);
+            }
+
+            _helpChipRects.Clear();
+            if (Height > CollapsedHeight + 18)
+            {
+                using (var prevClip = g.Clip)
+                {
+                    g.SetClip(new RectangleF(10f, 112f, Width - 20f, Math.Max(0f, Height - 120f)));
+                    CalcHelpSheetRenderer.DrawHelpBlocks(g, new RectangleF(12f, 114f, Width - 24f, ExpandedHeight - 126f), _hoverPt, _helpChipRects);
+                    g.Clip = prevClip;
+                }
             }
         }
 
@@ -21173,9 +22596,11 @@ namespace DynamicIslandWin
         {
             if (disposing)
             {
+                try { QuickCalcEngine.OnRatesUpdated -= _fxUpdatedHandler; } catch { }
                 try { _flashTimer.Stop(); _flashTimer.Dispose(); } catch { }
+                try { _expandTimer.Stop(); _expandTimer.Dispose(); } catch { }
                 try { if (_inputBox.Font != null) _inputBox.Font.Dispose(); } catch { }
-                try { _fTitle.Dispose(); _fResult.Dispose(); _fHint.Dispose(); _sfL.Dispose(); _sfR.Dispose(); } catch { }
+                try { _fTitle.Dispose(); _fResult.Dispose(); _fHint.Dispose(); _fChip.Dispose(); _sfL.Dispose(); _sfC.Dispose(); _sfR.Dispose(); } catch { }
             }
             base.Dispose(disposing);
         }
@@ -21243,12 +22668,15 @@ namespace DynamicIslandWin
         private RectangleF _rcPage2Tab3;
         private RectangleF _rcCalcInputBar = RectangleF.Empty;
         private RectangleF _rcCalcResultBox = RectangleF.Empty;
+        private RectangleF _rcCalcHelpBtn = RectangleF.Empty;
+        private readonly List<KeyValuePair<RectangleF, string>> _calcExampleChipRects = new List<KeyValuePair<RectangleF, string>>();
         private string _calcExprText = "";
         private string _calcResultDisplay = "";
         private string _calcCopyVal = "";
         private long _calcCopiedUntilMs = -1;
         private Form _calcInlinePopupForm = null;
         private QuickCalcPopupForm _quickCalcDialog = null;
+        private QuickCalcHelpPopupForm _calcHelpDialog = null;
 
         private Color _ambientCurColor = Color.FromArgb(255, 34, 211, 238);
         private float _ambientIntensity = 0f;
@@ -21385,6 +22813,7 @@ namespace DynamicIslandWin
                 if (_rcNextBtn.Contains(pt)) return 3;
                 if (_rcLikeBtn.Contains(pt)) return 4;
                 if (_rcOpenPlayerBtn.Contains(pt)) return 5;
+                if (_rcBgSyncFixBtn.Contains(pt)) return 22;
                 if (_rcPlayerBadge.Contains(pt)) return 6;
                 if (_rcMuteBtn.Contains(pt)) return 7;
                 if (_rcMusicMuteBtn.Contains(pt)) return 8;
@@ -21416,6 +22845,8 @@ namespace DynamicIslandWin
                 if (_rcPage2Tab2.Contains(pt)) return 29;
                 if (_rcPage2Tab3.Contains(pt)) return 39;
                 if (_rcCalcInputBar.Contains(pt)) return 40;
+                if (_rcCalcHelpBtn.Contains(pt)) return 42;
+                for (int i = 0; i < _calcExampleChipRects.Count; i++) if (_calcExampleChipRects[i].Key.Contains(pt)) return 280 + i;
                 if (_rcCalcResultBox.Contains(pt)) return 41;
                 if (_rcVaultDeleteSelectedBtn.Contains(pt)) return 30;
                 if (_rcVaultClearAllBtn.Contains(pt)) return 31;
@@ -21528,6 +22959,7 @@ namespace DynamicIslandWin
         private RectangleF _rcSongClickZone;
         private RectangleF _rcPlayerBadge;
         private RectangleF _rcOpenPlayerBtn;
+        private RectangleF _rcBgSyncFixBtn;
         private float _cachedMasterVolFullLblW = 70f;
         private float _cachedMasterVolShortLblW = 42f;
         private RectangleF _rcLikeBtn, _rcPrevBtn, _rcPlayBtn, _rcNextBtn, _rcProgressBar;
@@ -21759,7 +23191,9 @@ namespace DynamicIslandWin
             try { if (_notePopupForm != null && !_notePopupForm.IsDisposed) { _notePopupForm.Close(); _notePopupForm.Dispose(); _notePopupForm = null; } } catch { }
             try { if (_calcInlinePopupForm != null && !_calcInlinePopupForm.IsDisposed) { _calcInlinePopupForm.Close(); _calcInlinePopupForm.Dispose(); _calcInlinePopupForm = null; } } catch { }
             try { if (_quickCalcDialog != null && !_quickCalcDialog.IsDisposed) { _quickCalcDialog.Close(); _quickCalcDialog.Dispose(); _quickCalcDialog = null; } } catch { }
+            try { if (_calcHelpDialog != null && !_calcHelpDialog.IsDisposed) { _calcHelpDialog.Close(); _calcHelpDialog.Dispose(); _calcHelpDialog = null; } } catch { }
             try { CancelLikeVerificationCts(); } catch { }
+            try { PlayerCdpBridge.ResetConnection(); } catch { }
             try { PlayerFavoriteEngine.DwmThumbHostHwnd = IntPtr.Zero; if (_dwmThumbHostWin != null) { _dwmThumbHostWin.DestroyHandle(); _dwmThumbHostWin = null; } } catch { }
             try { if (_fontClockIdleBold != null) _fontClockIdleBold.Dispose(); } catch { }
             try { if (_volInputBox != null && _volInputBox.Font != null) _volInputBox.Font.Dispose(); } catch { }
@@ -21893,6 +23327,26 @@ namespace DynamicIslandWin
                     RenderLayeredFrame();
             };
             QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
+            QuickCalcEngine.OnRatesUpdated += () =>
+            {
+                if (_disposing || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (_disposing || string.IsNullOrEmpty(_calcExprText)) return;
+                        string fmt, copy;
+                        if (QuickCalcEngine.TryEvaluate(_calcExprText, out fmt, out copy))
+                        {
+                            _calcResultDisplay = "= " + fmt;
+                            _calcCopyVal = copy;
+                            if (_mode == IslandMode.Expanded && _expandedPage == 1 && _page2SubTab == 3)
+                                RenderLayeredFrame();
+                        }
+                    });
+                }
+                catch { }
+            };
             _updater.OnStateChanged += () => { _bgStateDirty = true; WakeRenderLoop(); };
             _updater.UpdateAvailableDetected += () => { _pendingUpdatePopup = true; WakeRenderLoop(); };
             _updater.RestartRequested += () =>
@@ -21981,18 +23435,16 @@ namespace DynamicIslandWin
                         if (unchecked(nowMin - _lastMinimizeEndResyncTick) >= 500)
                         {
                             _lastMinimizeEndResyncTick = nowMin;
+                            MultiPlayerMediaController.InvalidateHwndCache();
+                            PlayerFavoriteEngine.ResetPassiveLogDedupe();
                             int resyncGen = Volatile.Read(ref _likeActionGeneration);
-                            ThreadPool.QueueUserWorkItem(__ =>
+                            MediaSessionSnapshot snapNow;
+                            lock (_stateLock) { snapNow = _currentMedia; }
+                            string restoreKey = PlayerFavoriteEngine.BuildTrackKey(snapNow);
+                            if (!string.IsNullOrEmpty(restoreKey))
                             {
-                                Thread.Sleep(240);
-                                if (_disposing || _hiddenByFullscreen || Volatile.Read(ref _likeActionGeneration) != resyncGen) return;
-                                MediaSessionSnapshot snapNow;
-                                lock (_stateLock) { snapNow = _currentMedia; }
-                                if (snapNow != null && !string.IsNullOrEmpty(PlayerFavoriteEngine.BuildTrackKey(snapNow)))
-                                {
-                                    PlayerFavoriteEngine.RequestSyncStateAsync(snapNow, resyncGen, ApplySyncedFavoriteResult, true, false);
-                                }
-                            });
+                                ScheduleTrackFavoriteVerificationPasses(restoreKey, resyncGen);
+                            }
                         }
                     }
                     else if (evType == NativeWin32.EVENT_SYSTEM_FOREGROUND && !_hiddenByFullscreen && hwnd != Handle)
@@ -23370,9 +24822,10 @@ namespace DynamicIslandWin
 
                         // Off-UI STA 2-Way Favorite Sync:
                         // 1) Pause only when the island is actually hidden during fullscreen (_hiddenByFullscreen); keep syncing in Neon Telemetry / visible modes!
-                        // 2) On track change: immediately reset displayed heart, run Pass 0 (+400ms), Pass 1 (+850ms if false/unknown), Pass 2 (+900ms if still unconfirmed);
-                        // 3) Fast passive STA check (1.0s when Expanded, 2.0s when Playing, 4.0s when compact in-game or paused).
+                        // 2) On track change: invalidate cached HWNDs/stale queue, reset displayed heart, and run full retry burst (300 -> 800 -> 1800 -> 3000 ms) without locking in early 'false';
+                        // 3) Lightweight background STA verification during Playing (off UI thread).
                         int nowSync = Environment.TickCount;
+                        QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
                         string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
                         if (_hiddenByFullscreen)
                         {
@@ -23386,9 +24839,10 @@ namespace DynamicIslandWin
                                 _lastLikeSyncSig = sig;
                                 _initialLikeSyncAttempts = 0;
                                 int settleGen = Interlocked.Increment(ref _likeActionGeneration);
-                                PlayerFavoriteEngine.NotifyLatestGeneration(settleGen);
+                                PlayerFavoriteEngine.NotifyTrackTransition(activeTrackKey, settleGen);
                                 ResetLikeDisplayForTrackTransition(activeTrackKey);
-                                _lastLikeSyncTick = nowSync;
+                                // Defer passive BackgroundPollingLoop check so it does not collide with the 300ms/800ms/1800ms verification burst
+                                _lastLikeSyncTick = nowSync + 1900;
                                 _bgStateDirty = true;
                                 WakeRenderLoop();
 
@@ -23404,8 +24858,8 @@ namespace DynamicIslandWin
                                 int syncIntervalMs = PlayerFavoriteEngine.IsInDeferredDomBackoff
                                     ? 6000
                                     : ((_mode == IslandMode.Expanded && _expandedPage == 0)
-                                        ? 1000
-                                        : (_isFullscreenAppActive ? 4000 : (!knownInSession && _initialLikeSyncAttempts < 12 ? 1400 : (activeSnap.IsPlaying ? 2000 : 4000))));
+                                        ? 1200
+                                        : (_isFullscreenAppActive ? 4000 : (!knownInSession && _initialLikeSyncAttempts < 14 ? 1400 : (activeSnap.IsPlaying ? 2000 : 4000))));
                                 if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
                                 {
                                     _lastLikeSyncTick = nowSync;
@@ -23845,10 +25299,10 @@ namespace DynamicIslandWin
                 return;
             }
             RectangleF pill = CurrentPillRect();
-            Point anchor = PointToScreen(new Point((int)Math.Round(pill.Left + (pill.Width - 392f) * 0.5f), (int)Math.Round(pill.Bottom + 8f)));
+            Point anchor = PointToScreen(new Point((int)Math.Round(pill.Left + (pill.Width - 448f) * 0.5f), (int)Math.Round(pill.Bottom + 8f)));
             Rectangle mon = NativeWin32.GetLiveMonitorBoundsForScreen(_cachedActiveScreen ?? Screen.PrimaryScreen);
-            int px = Math.Max(mon.Left + 8, Math.Min(mon.Right - 400, anchor.X));
-            int py = Math.Max(mon.Top + 8, Math.Min(mon.Bottom - 120, anchor.Y));
+            int px = Math.Max(mon.Left + 8, Math.Min(mon.Right - 456, anchor.X));
+            int py = Math.Max(mon.Top + 8, Math.Min(mon.Bottom - 130, anchor.Y));
             var dlg = new QuickCalcPopupForm(new Point(px, py));
             _quickCalcDialog = dlg;
             Interlocked.Increment(ref _ownDialogOrMenuDepth);
@@ -23859,6 +25313,62 @@ namespace DynamicIslandWin
                 AssertIslandTopMostSafe(true, false);
             };
             dlg.Show();
+        }
+
+        private void ApplyInlineCalcExample(string expr)
+        {
+            if (string.IsNullOrWhiteSpace(expr)) return;
+            _calcCopiedUntilMs = -1;
+            _calcExprText = expr.Trim();
+            string fmt, copy;
+            if (QuickCalcEngine.TryEvaluate(_calcExprText, out fmt, out copy))
+            {
+                _calcResultDisplay = "= " + fmt;
+                _calcCopyVal = copy;
+            }
+            else
+            {
+                _calcResultDisplay = "";
+                _calcCopyVal = "";
+            }
+            RenderLayeredFrame();
+            if (IsHandleCreated && !_disposing)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { if (!_disposing && _mode == IslandMode.Expanded && _expandedPage == 1 && _page2SubTab == 3) BeginInlineCalcInput(); }); } catch { }
+            }
+        }
+
+        private void ToggleQuickCalcHelpPopup()
+        {
+            if (_calcHelpDialog != null && !_calcHelpDialog.IsDisposed)
+            {
+                try { _calcHelpDialog.Close(); } catch { }
+                return;
+            }
+            CloseInlineCalcPopup();
+            RectangleF pill = CurrentPillRect();
+            Point anchor = PointToScreen(new Point((int)Math.Round(pill.Left + (pill.Width - 448f) * 0.5f), (int)Math.Round(pill.Bottom + 6f)));
+            Rectangle mon = NativeWin32.GetLiveMonitorBoundsForScreen(_cachedActiveScreen ?? Screen.PrimaryScreen);
+            int px = Math.Max(mon.Left + 8, Math.Min(mon.Right - 456, anchor.X));
+            int py = Math.Max(mon.Top + 8, Math.Min(mon.Bottom - 236, anchor.Y));
+            var dlg = new QuickCalcHelpPopupForm(new Point(px, py), expr => ApplyInlineCalcExample(expr));
+            _calcHelpDialog = dlg;
+            Interlocked.Increment(ref _ownDialogOrMenuDepth);
+            _collapseTimer.Stop();
+            dlg.FormClosed += (s, e) =>
+            {
+                _calcHelpDialog = null;
+                if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0) Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
+                RenderLayeredFrame();
+                if (!_isHovered && _mode == IslandMode.Expanded && (_calcInlinePopupForm == null || _calcInlinePopupForm.IsDisposed))
+                {
+                    _collapseTimer.Interval = Math.Max(100, _config.collapse_delay_ms);
+                    _collapseTimer.Stop();
+                    _collapseTimer.Start();
+                }
+            };
+            dlg.Show();
+            RenderLayeredFrame();
         }
 
         private void UpdateGameOpacityFromCursor(float clientX)
@@ -24235,10 +25745,23 @@ namespace DynamicIslandWin
                     }
                     else if (_page2SubTab == 3)
                     {
+                        if (_rcCalcHelpBtn.Width > 0f && _rcCalcHelpBtn.Contains(pt))
+                        {
+                            ToggleQuickCalcHelpPopup();
+                            return;
+                        }
                         if (_rcCalcInputBar.Width > 0f && _rcCalcInputBar.Contains(pt))
                         {
                             BeginInlineCalcInput();
                             return;
+                        }
+                        for (int ci = 0; ci < _calcExampleChipRects.Count; ci++)
+                        {
+                            if (_calcExampleChipRects[ci].Key.Contains(pt))
+                            {
+                                ApplyInlineCalcExample(_calcExampleChipRects[ci].Value);
+                                return;
+                            }
                         }
                         if (_rcCalcResultBox.Width > 0f && _rcCalcResultBox.Contains(pt) && !string.IsNullOrEmpty(_calcCopyVal))
                         {
@@ -24342,6 +25865,21 @@ namespace DynamicIslandWin
                 }
 
                 bool hasLiveSession = (_allPlayers != null && _allPlayers.Count > 0 && _currentMedia != null && _currentMedia.NativeSession != null);
+
+                if (_rcBgSyncFixBtn.Width > 0 && _rcBgSyncFixBtn.Contains(pt))
+                {
+                    MediaSessionSnapshot curForFix;
+                    lock (_stateLock) { curForFix = _currentMedia; }
+                    TriggerLiveActivity("⚡ Включаю фоновые лайки (ярлык + перезапуск)...", 3200);
+                    InstalledMusicPlayerDiscovery.RelaunchPlayerWithBgSyncAsync(curForFix, _config, _audio, () =>
+                    {
+                        _forceImmediatePoll = true;
+                        _bgStateDirty = true;
+                        _bgWakeEvent.Set();
+                        WakeRenderLoop();
+                    });
+                    return;
+                }
 
                 if (_rcOpenPlayerBtn.Width > 0 && _rcOpenPlayerBtn.Contains(pt))
                 {
@@ -25584,6 +27122,7 @@ namespace DynamicIslandWin
         private void ResetLikeDisplayForTrackTransition(string newTrackKey)
         {
             CancelLikeVerificationCts();
+            MultiPlayerMediaController.InvalidateHwndCache();
             PlayerFavoriteEngine.ResetPassiveLogDedupe();
             _pendingPassiveUnlikeKey = "";
             _pendingPassiveUnlikeFirstTick = 0;
@@ -25616,12 +27155,15 @@ namespace DynamicIslandWin
             CancellationToken ct = cts.Token;
             ThreadPool.QueueUserWorkItem(__ =>
             {
-                // Cancellable verification burst: +250ms (provisional) -> +600ms -> +1100ms -> +1800ms
-                // Exits immediately on track change, player switch, or confirmed player response!
-                int[] passSleeps = new int[] { 250, 600, 1100, 1800 };
-                for (int pIdx = 0; pIdx < passSleeps.Length; pIdx++)
+                // Target verification schedule from track transition: 300ms -> 800ms -> 1800ms -> 3000ms.
+                // Never aborts early on 'false' (catches delayed React heart hydration on brand-new tracks),
+                // and exits immediately once 'true' is confirmed or cancelled via CancellationTokenSource!
+                var burstWatch = Stopwatch.StartNew();
+                int[] targetOffsetsMs = PlayerFavoriteEngine.GetTrackVerificationScheduleMs();
+                for (int pIdx = 0; pIdx < targetOffsetsMs.Length; pIdx++)
                 {
-                    if (ct.WaitHandle.WaitOne(passSleeps[pIdx])) return;
+                    int waitMs = Math.Max(30, targetOffsetsMs[pIdx] - (int)burstWatch.ElapsedMilliseconds);
+                    if (ct.WaitHandle.WaitOne(waitMs)) return;
                     if (_disposing || ct.IsCancellationRequested || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
 
                     if (pIdx > 0)
@@ -25632,8 +27174,8 @@ namespace DynamicIslandWin
                         {
                             hasSessionVal = _sessionLikedByTrack.TryGetValue(expectedKey, out sessionVal);
                         }
-                        if (hasSessionVal && sessionVal) return; // Already confirmed true by player!
-                        if (pIdx >= 2 && string.Equals(_lastConfirmedTrackKey, expectedKey, StringComparison.OrdinalIgnoreCase)) return;
+                        if (PlayerFavoriteEngine.ShouldStopVerificationBurst(pIdx, hasSessionVal, sessionVal))
+                            return;
                     }
 
                     MediaSessionSnapshot latestSnap;
@@ -25641,12 +27183,14 @@ namespace DynamicIslandWin
                     if (latestSnap == null || !string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
                         return;
 
+                    // Keep 300ms & 800ms passes provisional against 'false' so an unhydrated heart never locks in false prematurely,
+                    // while 'true' applies immediately on ANY pass (including 300ms)!
                     PlayerFavoriteEngine.RequestSyncStateAsync(
                         latestSnap,
                         settleGen,
                         ApplySyncedFavoriteResult,
                         forceImmediate: true,
-                        provisionalFirstPass: (pIdx == 0));
+                        provisionalFirstPass: (pIdx < 2));
                 }
             });
         }
@@ -27797,6 +29341,14 @@ namespace DynamicIslandWin
             }
         }
 
+        private sealed class SmoothInlinePopupForm : Form
+        {
+            public SmoothInlinePopupForm()
+            {
+                DoubleBuffered = true;
+            }
+        }
+
         private void BeginInlineCalcInput()
         {
             if (_calcInlinePopupForm != null && !_calcInlinePopupForm.IsDisposed)
@@ -27808,9 +29360,10 @@ namespace DynamicIslandWin
 
             Point screenPt = PointToScreen(new Point((int)Math.Round(_rcCalcInputBar.X), (int)Math.Round(_rcCalcInputBar.Y)));
             int popW = Math.Max(140, (int)Math.Round(_rcCalcInputBar.Width));
-            int popH = Math.Max(24, (int)Math.Round(_rcCalcInputBar.Height) + 2);
+            int popH = Math.Max(26, (int)Math.Round(_rcCalcInputBar.Height));
+            Color inlineSurface = Color.FromArgb(21, 23, 31);
 
-            var popup = new Form
+            var popup = new SmoothInlinePopupForm
             {
                 FormBorderStyle = FormBorderStyle.None,
                 StartPosition = FormStartPosition.Manual,
@@ -27818,26 +29371,40 @@ namespace DynamicIslandWin
                 Size = new Size(popW, popH),
                 TopMost = true,
                 ShowInTaskbar = false,
-                BackColor = Color.FromArgb(20, 25, 38),
+                BackColor = inlineSurface,
                 KeyPreview = true
             };
-            var box = new TextBox
+            var box = new DarkCueTextBox
             {
-                BorderStyle = BorderStyle.None,
-                BackColor = Color.FromArgb(20, 25, 38),
+                BackColor = inlineSurface,
                 ForeColor = Color.FromArgb(248, 250, 255),
-                Font = new Font("Consolas", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel),
+                Font = new Font("Segoe UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel),
+                PlaceholderText = "Введите выражение или валюту: 50 usd, 200+15%",
                 MaxLength = 120,
-                Text = _calcExprText ?? "",
-                Location = new Point(8, Math.Max(3, (popH - 16) / 2)),
-                Width = Math.Max(80, popW - 16),
-                Height = 16
+                Text = _calcExprText ?? ""
             };
+            int boxH = Math.Max(15, box.PreferredHeight);
+            box.Location = new Point(10, Math.Max(2, (popH - boxH) / 2));
+            box.Width = Math.Max(80, popW - 20);
+            box.Height = boxH;
             popup.Controls.Add(box);
+            popup.Shown += (s, se) =>
+            {
+                try
+                {
+                    using (GraphicsPath regP = CreateRoundedRectPath(new RectangleF(0, 0, popup.Width, popup.Height), 8f))
+                    {
+                        Region oldR = popup.Region; popup.Region = new Region(regP); if (oldR != null) oldR.Dispose();
+                    }
+                }
+                catch { }
+            };
             popup.Paint += (s, pe) =>
             {
-                using (var pen = new Pen(Color.FromArgb(165, 34, 211, 238), 1.2f))
-                    pe.Graphics.DrawRectangle(pen, 0, 0, popup.Width - 1, popup.Height - 1);
+                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath bp = CreateRoundedRectPath(new RectangleF(0.5f, 0.5f, popup.Width - 1.5f, popup.Height - 1.5f), 8f))
+                using (var pen = new Pen(Color.FromArgb(66, 255, 255, 255), 1.0f))
+                    pe.Graphics.DrawPath(pen, bp);
             };
             box.TextChanged += (s, te) =>
             {
@@ -27931,6 +29498,8 @@ namespace DynamicIslandWin
             _rcNoteAddBar = RectangleF.Empty;
             _rcCalcInputBar = RectangleF.Empty;
             _rcCalcResultBox = RectangleF.Empty;
+            _rcCalcHelpBtn = RectangleF.Empty;
+            _calcExampleChipRects.Clear();
             _rcUpdateApplyBtn = RectangleF.Empty;
             _rcUpdateLaterBtn = RectangleF.Empty;
             _rcWatchdogCancelCountdownBtn = RectangleF.Empty;
@@ -28009,8 +29578,25 @@ namespace DynamicIslandWin
                 }
                 else
                 {
-                    var calcHintRc = new RectangleF(_rcPage2Tab3.Right + 8f, curY, Math.Max(40f, rightX - _rcPage2Tab3.Right - 8f), vBtnH);
-                    DrawContrastText(g, "Enter / клик — копировать", _fontSmall, colMuted, calcHintRc, _sfRight);
+                    float helpW = Math.Max(22f, 24f * rs3);
+                    _rcCalcHelpBtn = new RectangleF(rightX - helpW, curY, helpW, vBtnH);
+                    bool helpOpen = _calcHelpDialog != null && !_calcHelpDialog.IsDisposed;
+                    bool helpHov = _rcCalcHelpBtn.Contains(_clientCursorPt);
+                    using (GraphicsPath hp = CreateRoundedRectPath(_rcCalcHelpBtn, 7f))
+                    using (var hb = new SolidBrush(helpOpen
+                        ? Color.FromArgb((int)(alpha * 0.30f), 255, 255, 255)
+                        : (helpHov ? Color.FromArgb((int)(alpha * 0.20f), 255, 255, 255) : cardFill)))
+                    using (var hpn = new Pen(helpOpen || helpHov ? Color.FromArgb((int)(alpha * 0.42f), 255, 255, 255) : cardBorder, 1f))
+                    {
+                        g.FillPath(hb, hp); g.DrawPath(hpn, hp);
+                    }
+                    DrawContrastText(g, "?", _fontSmall, helpOpen || helpHov ? colWhite : colMuted, _rcCalcHelpBtn, _sfCenter);
+
+                    var calcHintRc = new RectangleF(_rcPage2Tab3.Right + 6f, curY, Math.Max(30f, _rcCalcHelpBtn.Left - _rcPage2Tab3.Right - 10f), vBtnH);
+                    if (calcHintRc.Width >= 130f)
+                        DrawContrastText(g, "Enter / клик — копия", _fontSmall, colMuted, calcHintRc, _sfRight);
+                    else if (calcHintRc.Width >= 60f)
+                        DrawContrastText(g, "↵ копия", _fontSmall, colMuted, calcHintRc, _sfRight);
                 }
 
                 curY += vBtnH + 5f;
@@ -28170,52 +29756,65 @@ namespace DynamicIslandWin
                         using (Region prevGClip = g.Clip)
                         {
                             g.SetClip(galleryRc);
-                            _rcCalcInputBar = new RectangleF(padX + 6f, curY + 6f, innerW - 12f, 24f);
-                            using (GraphicsPath cp = CreateRoundedRectPath(_rcCalcInputBar, 7f))
-                            using (var cb = new SolidBrush(Color.FromArgb((int)(alpha * 0.28f), 12, 16, 26)))
-                            using (var cpn = new Pen(Color.FromArgb((int)(alpha * 0.55f), acc1.R, acc1.G, acc1.B), 1f))
+                            Color calcBlockFill = Color.FromArgb((int)(alpha * 0.74f), 19, 21, 28);
+                            Color calcBorderIdle = Color.FromArgb((int)(alpha * 0.16f), 255, 255, 255);
+                            Color calcBorderActive = Color.FromArgb((int)(alpha * 0.25f), 255, 255, 255);
+                            bool inlineOpen = _calcInlinePopupForm != null && !_calcInlinePopupForm.IsDisposed;
+
+                            _rcCalcInputBar = new RectangleF(padX + 8f, curY + 6f, innerW - 16f, 28f);
+                            using (GraphicsPath cp = CreateRoundedRectPath(_rcCalcInputBar, 8f))
+                            using (var cb = new SolidBrush(calcBlockFill))
+                            using (var cpn = new Pen(inlineOpen ? calcBorderActive : calcBorderIdle, 1f))
                             {
                                 g.FillPath(cb, cp); g.DrawPath(cpn, cp);
                             }
-                            string inDisp = string.IsNullOrEmpty(_calcExprText)
-                                ? "= Введите: 1450 * 0.85  •  50 usd  •  100 см в дюймы"
+                            bool emptyExpr = string.IsNullOrEmpty(_calcExprText);
+                            string inDisp = emptyExpr
+                                ? "Введите выражение или валюту: 50 usd, 200+15%"
                                 : _calcExprText;
-                            DrawContrastText(g, inDisp, _fontMono, string.IsNullOrEmpty(_calcExprText) ? colMuted : colWhite,
-                                new RectangleF(_rcCalcInputBar.X + 8f, _rcCalcInputBar.Y, _rcCalcInputBar.Width - 16f, _rcCalcInputBar.Height), _sfLeft);
+                            DrawContrastText(g, inDisp, emptyExpr ? _fontSub : _fontTitle,
+                                emptyExpr ? Color.FromArgb((int)(alpha * 0.62f), 190, 198, 214) : colWhite,
+                                new RectangleF(_rcCalcInputBar.X + 10f, _rcCalcInputBar.Y, _rcCalcInputBar.Width - 20f, _rcCalcInputBar.Height), _sfLeft);
 
                             float resY = _rcCalcInputBar.Bottom + 6f;
-                            float resH = Math.Max(28f, Math.Min(42f, galleryRc.Bottom - resY - 22f));
-                            _rcCalcResultBox = new RectangleF(padX + 6f, resY, innerW - 12f, resH);
+                            float resH = Math.Max(28f, Math.Min(40f, galleryRc.Bottom - resY - 20f));
+                            _rcCalcResultBox = new RectangleF(padX + 8f, resY, innerW - 16f, resH);
                             bool copiedNow = _calcCopiedUntilMs > 0 && _notifUiClock.ElapsedMilliseconds < _calcCopiedUntilMs;
                             bool hasRes = !string.IsNullOrEmpty(_calcResultDisplay);
                             using (GraphicsPath rp = CreateRoundedRectPath(_rcCalcResultBox, 8f))
-                            using (var rb = new SolidBrush(copiedNow ? Color.FromArgb((int)(alpha * 0.36f), 52, 211, 153) : Color.FromArgb((int)(alpha * 0.16f), 255, 255, 255)))
-                            using (var rpn = new Pen(hasRes ? Color.FromArgb((int)(alpha * 0.58f), acc1.R, acc1.G, acc1.B) : cardBorder, 1f))
+                            using (var rb = new SolidBrush(copiedNow ? Color.FromArgb((int)(alpha * 0.34f), 28, 72, 56) : calcBlockFill))
+                            using (var rpn = new Pen(copiedNow ? Color.FromArgb((int)(alpha * 0.55f), 52, 211, 153) : (hasRes ? calcBorderActive : calcBorderIdle), 1f))
                             {
                                 g.FillPath(rb, rp); g.DrawPath(rpn, rp);
                             }
                             if (copiedNow)
                             {
-                                DrawContrastText(g, "✓ Скопировано: " + _calcCopyVal, _fontTitle, Color.FromArgb(alpha, 110, 231, 183),
+                                DrawContrastText(g, "✓ Скопировано: " + _calcCopyVal, _fontTitle, Color.FromArgb(alpha, 134, 239, 195),
                                     new RectangleF(_rcCalcResultBox.X + 10f, _rcCalcResultBox.Y, _rcCalcResultBox.Width - 20f, _rcCalcResultBox.Height), _sfLeft);
                             }
                             else if (hasRes)
                             {
                                 DrawContrastText(g, _calcResultDisplay, _fontTitle, colWhite,
                                     new RectangleF(_rcCalcResultBox.X + 10f, _rcCalcResultBox.Y, _rcCalcResultBox.Width - 96f, _rcCalcResultBox.Height), _sfLeft);
-                                DrawContrastText(g, "Копировать ↵", _fontSmall, acc1,
-                                    new RectangleF(_rcCalcResultBox.Right - 90f, _rcCalcResultBox.Y, 82f, _rcCalcResultBox.Height), _sfRight);
+                                DrawContrastText(g, "Копировать ↵", _fontSmall, Color.FromArgb((int)(alpha * 0.80f), 196, 204, 220),
+                                    new RectangleF(_rcCalcResultBox.Right - 90f, _rcCalcResultBox.Y, 80f, _rcCalcResultBox.Height), _sfRight);
+                            }
+                            else if (emptyExpr)
+                            {
+                                CalcHelpSheetRenderer.DrawQuickExampleChips(g, _rcCalcResultBox, _clientCursorPt, alpha, _fontSmall, _fontSmall, _calcExampleChipRects);
                             }
                             else
                             {
-                                DrawContrastText(g, "Результат появится мгновенно по мере ввода", _fontSmall, colMuted, _rcCalcResultBox, _sfCenter);
+                                DrawContrastText(g, "…", _fontSmall,
+                                    Color.FromArgb((int)(alpha * 0.62f), 190, 198, 214),
+                                    new RectangleF(_rcCalcResultBox.X + 10f, _rcCalcResultBox.Y, _rcCalcResultBox.Width - 20f, _rcCalcResultBox.Height), _sfLeft);
                             }
 
                             float tipY = _rcCalcResultBox.Bottom + 3f;
                             if (tipY + 13f <= galleryRc.Bottom)
                             {
-                                DrawContrastText(g, "Валюты: USD/EUR/RUB/KZT • Единицы: см/in, кг/lb, МБ/ГБ, °C/°F • 200+15%", _fontSmall,
-                                    Color.FromArgb((int)(alpha * 0.78f), 192, 202, 224), new RectangleF(padX + 6f, tipY, innerW - 12f, 15f), _sfCenter);
+                                DrawContrastText(g, "Нажмите ? для шпаргалки • Валюты ЦБ РФ (USD/EUR/RUB/KZT) • Единицы • %", _fontSmall,
+                                    Color.FromArgb((int)(alpha * 0.72f), 184, 194, 212), new RectangleF(padX + 8f, tipY, innerW - 16f, 15f), _sfCenter);
                             }
                             g.Clip = prevGClip;
                         }
@@ -28760,7 +30359,9 @@ namespace DynamicIslandWin
                 DrawContrastText(g, playerLabel, _fontSmall, acc1, _rcPlayerBadge, _sfLeft);
 
                 // Dedicated "Open Player" button right in the media header with hover micro-interaction & dark tooltip
-                float openBtnX = Math.Min(metaLeft + metaW - openBtnSz, _rcPlayerBadge.Right + 5f);
+                bool showBgFixPill = PlayerFavoriteEngine.IsActivePlayerMissingAntiOcclusion && !PlayerCdpBridge.IsConnected;
+                float bgFixW = showBgFixPill ? Math.Max(46f, 48f * Math.Min(1.15f, rs)) : 0f;
+                float openBtnX = Math.Min(metaLeft + metaW - openBtnSz - (showBgFixPill ? (bgFixW + 4f) : 0f), _rcPlayerBadge.Right + 5f);
                 float openBtnY = inY + (line1H - openBtnSz) * 0.5f - 0.5f;
                 _rcOpenPlayerBtn = new RectangleF(openBtnX, openBtnY, openBtnSz, openBtnSz);
                 bool hovOpenBtn = _isHovered && !_isMousePressed && _rcOpenPlayerBtn.Contains(_clientCursorPt);
@@ -28775,6 +30376,26 @@ namespace DynamicIslandWin
                 {
                     foundHoverTip = "Открыть плеер";
                     foundHoverRect = _rcOpenPlayerBtn;
+                }
+
+                _rcBgSyncFixBtn = RectangleF.Empty;
+                if (showBgFixPill && _rcOpenPlayerBtn.Right + 4f + bgFixW <= metaLeft + metaW + 2f)
+                {
+                    _rcBgSyncFixBtn = new RectangleF(_rcOpenPlayerBtn.Right + 4f, openBtnY, bgFixW, openBtnSz);
+                    bool hovFix = _isHovered && !_isMousePressed && _rcBgSyncFixBtn.Contains(_clientCursorPt);
+                    using (GraphicsPath fbp = CreateRoundedRectPath(_rcBgSyncFixBtn, 6f))
+                    using (var fbg = new SolidBrush(Color.FromArgb((int)(alpha * (hovFix ? 0.34f : 0.22f)), 245, 158, 11)))
+                    using (var fpn = new Pen(Color.FromArgb((int)(alpha * (hovFix ? 0.85f : 0.58f)), 251, 191, 36), 1f))
+                    {
+                        g.FillPath(fbg, fbp);
+                        g.DrawPath(fpn, fbp);
+                    }
+                    DrawContrastText(g, "⚡ Фон", _fontSmall, Color.FromArgb(alpha, 254, 243, 199), _rcBgSyncFixBtn, _sfCenter);
+                    if (hovFix)
+                    {
+                        foundHoverTip = "Включить фоновые лайки (ярлык + перезапуск)";
+                        foundHoverRect = _rcBgSyncFixBtn;
+                    }
                 }
 
                 var titleRc = new RectangleF(metaLeft, inY + line1H, metaW, line2H);

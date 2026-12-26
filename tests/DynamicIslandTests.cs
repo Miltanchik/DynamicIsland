@@ -826,6 +826,199 @@ namespace DynamicIslandTests
                 }
             }
 
+            // 8E. v4.0.2 New-Track Like Sync & Live Currency Rates (CBR + ER-API + Timestamped Cache)
+            if (favType != null)
+            {
+                MethodInfo mBarCons = favType.GetMethod("IsPlayerBarTrackConsistent", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mSchedMs = favType.GetMethod("GetTrackVerificationScheduleMs", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mStopBurst = favType.GetMethod("ShouldStopVerificationBurst", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mBarCons != null, "PlayerFavoriteEngine.IsPlayerBarTrackConsistent exists");
+                AssertTrue(mSchedMs != null, "PlayerFavoriteEngine.GetTrackVerificationScheduleMs exists");
+                AssertTrue(mStopBurst != null, "PlayerFavoriteEngine.ShouldStopVerificationBurst exists");
+
+                if (mBarCons != null)
+                {
+                    AssertTrue((bool)mBarCons.Invoke(null, new object[] { "", "новый трек", new string[] { "artist" } }),
+                        "Empty PlayerBar hint does not false-reject DOM match");
+                    AssertTrue((bool)mBarCons.Invoke(null, new object[] { "Альбом Красивое Зло / ДИНАСТИЯ", "династия", new string[] { "villian", "madk1d" } }),
+                        "Matching PlayerBar hint passes consistency check");
+                    AssertFalse((bool)mBarCons.Invoke(null, new object[] { "Сингл Старый Трек / oldartist", "новый трек", new string[] { "newartist" } }),
+                        "Stale old-track PlayerBar hint is rejected so old heart state is never read");
+                    AssertTrue((bool)mBarCons.Invoke(null, new object[] { "Сингл L / rocket", "l", new string[] { "rocket" } }),
+                        "Short (<4 char) track title with artist token passes PlayerBar consistency check");
+                    AssertTrue((bool)mBarCons.Invoke(null, new object[] { "Альбом KIDSCRY2DAY / XS", "xs", new string[] { "onda andar" } }),
+                        "Short (<4 char) VibePlayerBar album+title without artist node passes consistency check (XS)");
+                    AssertTrue((bool)mBarCons.Invoke(null, new object[] { "Альбом Вы попали на мой район / Эхо", "эхо", new string[] { "зараза" } }),
+                        "Short (<4 char) Russian VibePlayerBar title without artist node passes consistency check (Эхо)");
+                    AssertFalse((bool)mBarCons.Invoke(null, new object[] { "Сингл Love Story / other", "l", new string[] { "rocket" } }),
+                        "Short (<4 char) track title does not false-match unrelated word prefix in PlayerBar");
+                }
+
+                // 8F. PlayerCdpBridge + InstalledMusicPlayerDiscovery bg-sync flags tests
+                Type cdpType = asm.GetType("DynamicIslandWin.PlayerCdpBridge");
+                AssertTrue(cdpType != null, "PlayerCdpBridge type exists");
+                if (cdpType != null)
+                {
+                    MethodInfo mMatch = cdpType.GetMethod("IsCdpTitleMatch", BindingFlags.Public | BindingFlags.Static);
+                    MethodInfo mParse = cdpType.GetMethod("TryParseCdpEvalJson", BindingFlags.Public | BindingFlags.Static);
+                    AssertTrue(mMatch != null && mParse != null, "PlayerCdpBridge exposes IsCdpTitleMatch & TryParseCdpEvalJson");
+                    if (mMatch != null)
+                    {
+                        AssertTrue((bool)mMatch.Invoke(null, new object[] { "XS", "XS" }), "CDP title match handles 2-char title XS");
+                        AssertTrue((bool)mMatch.Invoke(null, new object[] { "Эхо", "эхо" }), "CDP title match handles 3-char Cyrillic title Эхо");
+                        AssertTrue((bool)mMatch.Invoke(null, new object[] { "ВКУС ЯДА (feat. IROH)", "ВКУС ЯДА" }), "CDP title match handles feat. suffix");
+                        AssertFalse((bool)mMatch.Invoke(null, new object[] { "POLUBOG FLOW", "Night Mode" }), "CDP title match rejects mismatched track");
+                    }
+                    if (mParse != null)
+                    {
+                        object[] pa1 = new object[] { "{\"ok\":true,\"title\":\"XS\",\"liked\":true,\"btnFound\":true}", false, null, false };
+                        AssertTrue((bool)mParse.Invoke(null, pa1) && (bool)pa1[1] && (string)pa1[2] == "XS" && (bool)pa1[3],
+                            "TryParseCdpEvalJson parses valid liked=true CDP payload");
+                        object[] pa2 = new object[] { "{\"ok\":true,\"title\":\"Night Mode\",\"liked\":false,\"btnFound\":true}", true, null, false };
+                        AssertTrue((bool)mParse.Invoke(null, pa2) && !(bool)pa2[1],
+                            "TryParseCdpEvalJson parses valid liked=false CDP payload");
+                        object[] pa3 = new object[] { "{\"ok\":false,\"title\":\"\",\"liked\":null,\"btnFound\":false}", false, null, false };
+                        AssertFalse((bool)mParse.Invoke(null, pa3),
+                            "TryParseCdpEvalJson safely rejects ok=false payload");
+                    }
+                }
+
+                Type discType = asm.GetType("DynamicIslandWin.InstalledMusicPlayerDiscovery");
+                AssertTrue(discType != null, "InstalledMusicPlayerDiscovery type exists");
+                if (discType != null)
+                {
+                    MethodInfo mAppFlags = discType.GetMethod("AppendChromiumBgSyncFlags", BindingFlags.Public | BindingFlags.Static);
+                    AssertTrue(mAppFlags != null, "InstalledMusicPlayerDiscovery.AppendChromiumBgSyncFlags exists");
+                    if (mAppFlags != null)
+                    {
+                        string f1 = (string)mAppFlags.Invoke(null, new object[] { "" });
+                        AssertTrue(f1.Contains("CalculateNativeWinOcclusion") && f1.Contains("--remote-debugging-port=19222") && f1.Contains("--remote-debugging-address=127.0.0.1"),
+                            "AppendChromiumBgSyncFlags adds anti-occlusion and localhost CDP 19222 flags");
+                        string f2 = (string)mAppFlags.Invoke(null, new object[] { f1 });
+                        AssertEq(f1, f2, "AppendChromiumBgSyncFlags is idempotent (no duplicate flags)");
+                    }
+                }
+
+                if (mSchedMs != null)
+                {
+                    int[] sched = (int[])mSchedMs.Invoke(null, null);
+                    AssertTrue(sched != null && sched.Length == 4 && sched[0] == 300 && sched[1] == 800 && sched[2] == 1800 && sched[3] == 3000,
+                        "New-track verification schedule runs at 300 -> 800 -> 1800 -> 3000 ms");
+                }
+
+                if (mStopBurst != null)
+                {
+                    AssertFalse((bool)mStopBurst.Invoke(null, new object[] { 1, false, false }),
+                        "Verification burst never stops when track has no confirmed session state");
+                    AssertFalse((bool)mStopBurst.Invoke(null, new object[] { 2, true, false }),
+                        "Verification burst NEVER aborts early on 'false' (continues through 1800/3000ms for delayed React heart hydration)");
+                    AssertTrue((bool)mStopBurst.Invoke(null, new object[] { 1, true, true }),
+                        "Verification burst stops immediately once player confirms IsLiked == true");
+                }
+            }
+
+            if (calcType != null)
+            {
+                MethodInfo mCbr = calcType.GetMethod("TryParseCbrDailyJson", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mEr = calcType.GetMethod("TryParseErApiJson", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mSerFx = calcType.GetMethod("SerializeFxCacheJson", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mLoadFx = calcType.GetMethod("TryLoadFxCacheJson", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mCbr != null, "QuickCalcEngine.TryParseCbrDailyJson exists");
+                AssertTrue(mEr != null, "QuickCalcEngine.TryParseErApiJson exists");
+                AssertTrue(mSerFx != null && mLoadFx != null, "QuickCalcEngine FX cache serialize/load helpers exist");
+
+                if (mCbr != null)
+                {
+                    string sampleCbr = "{\"Date\":\"2026-12-25T11:30:00+03:00\",\"Valute\":{" +
+                        "\"USD\":{\"CharCode\":\"USD\",\"Nominal\":1,\"Value\":81.904}," +
+                        "\"EUR\":{\"CharCode\":\"EUR\",\"Nominal\":1,\"Value\":87.5963}," +
+                        "\"KZT\":{\"CharCode\":\"KZT\",\"Nominal\":100,\"Value\":17.8351}," +
+                        "\"CNY\":{\"CharCode\":\"CNY\",\"Nominal\":1,\"Value\":12.2364}," +
+                        "\"GBP\":{\"CharCode\":\"GBP\",\"Nominal\":1,\"Value\":104.75}," +
+                        "\"BYN\":{\"CharCode\":\"BYN\",\"Nominal\":1,\"Value\":27.29}}}";
+                    object[] cbrArgs = new object[] { sampleCbr, null, null };
+                    bool okCbr = (bool)mCbr.Invoke(null, cbrArgs);
+                    AssertTrue(okCbr, "TryParseCbrDailyJson parses CBR daily_json.js");
+                    var cbrRates = cbrArgs[1] as System.Collections.Generic.Dictionary<string, double>;
+                    AssertTrue(cbrRates != null && Math.Abs(cbrRates["RUB"] - 81.904) < 0.001, "CBR parser sets exact RUB per USD (81.904)");
+                    double expectedKztPerUsd = 81.904 / (17.8351 / 100.0);
+                    AssertTrue(cbrRates != null && Math.Abs(cbrRates["KZT"] - expectedKztPerUsd) < 0.01, "CBR parser respects Nominal=100 for KZT (~459.23)");
+                    double expectedEurPerUsd = 81.904 / 87.5963;
+                    AssertTrue(cbrRates != null && Math.Abs(cbrRates["EUR"] - expectedEurPerUsd) < 0.0001, "CBR parser computes exact EUR/USD cross-rate");
+                    AssertEq("2026-12-25T11:30:00+03:00", (string)cbrArgs[2], "CBR parser extracts official Date");
+                }
+
+                if (mEr != null)
+                {
+                    string sampleEr = "{\"result\":\"success\",\"time_last_update_utc\":\"Fri, 25 Dec 2026 00:02:31 +0000\",\"rates\":{\"USD\":1,\"RUB\":82.39,\"EUR\":0.934,\"KZT\":458.74,\"CNY\":6.69,\"GBP\":0.782}}";
+                    object[] erArgs = new object[] { sampleEr, null, null };
+                    bool okEr = (bool)mEr.Invoke(null, erArgs);
+                    AssertTrue(okEr, "TryParseErApiJson parses open.er-api.com fallback JSON");
+                    var erRates = erArgs[1] as System.Collections.Generic.Dictionary<string, double>;
+                    AssertTrue(erRates != null && Math.Abs(erRates["KZT"] - 458.74) < 0.01 && Math.Abs(erRates["RUB"] - 82.39) < 0.01,
+                        "ER-API parser extracts KZT and RUB rates accurately");
+                }
+
+                if (mSerFx != null && mLoadFx != null)
+                {
+                    var dictIn = new System.Collections.Generic.Dictionary<string, double>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { "USD", 1.0 }, { "RUB", 81.904 }, { "EUR", 0.935 }, { "KZT", 459.23 }, { "CNY", 6.69 }
+                    };
+                    DateTime stamp = new DateTime(2026, 12, 25, 20, 15, 0, DateTimeKind.Utc);
+                    string jsonCache = (string)mSerFx.Invoke(null, new object[] { dictIn, stamp, "CBR", "2026-12-25T11:30:00+03:00" });
+                    AssertTrue(!string.IsNullOrEmpty(jsonCache) && jsonCache.Contains("updated_utc") && jsonCache.Contains("CBR"),
+                        "SerializeFxCacheJson embeds updated_utc and source metadata");
+
+                    object[] loadArgs = new object[] { jsonCache, null, null, null };
+                    bool okLoad = (bool)mLoadFx.Invoke(null, loadArgs);
+                    AssertTrue(okLoad, "TryLoadFxCacheJson loads timestamped FX cache");
+                    var dictOut = loadArgs[1] as System.Collections.Generic.Dictionary<string, double>;
+                    DateTime loadedUtc = (DateTime)loadArgs[2];
+                    AssertTrue(dictOut != null && Math.Abs(dictOut["RUB"] - 81.904) < 0.001 && Math.Abs(dictOut["KZT"] - 459.23) < 0.01,
+                        "Loaded FX cache preserves exact RUB and KZT values");
+                    AssertTrue(Math.Abs((loadedUtc - stamp).TotalSeconds) < 2.0, "Loaded FX cache restores exact updated_utc timestamp");
+                    AssertEq("CBR", (string)loadArgs[3], "Loaded FX cache restores source name");
+
+                    // Legacy flat JSON compatibility (loads rates offline, but returns DateTime.MinValue so live refresh runs)
+                    object[] legacyArgs = new object[] { "{\"USD\":1,\"RUB\":85.1,\"EUR\":0.93,\"KZT\":470.0}", null, null, null };
+                    bool okLegacy = (bool)mLoadFx.Invoke(null, legacyArgs);
+                    AssertTrue(okLegacy && (DateTime)legacyArgs[2] == DateTime.MinValue,
+                        "Legacy flat fx_rates.json loads offline rates while marking timestamp stale for immediate live upgrade");
+                }
+
+                // Russian temperature units and 100% validation of every interactive calculator help example chip
+                MethodInfo mEval2 = calcType.GetMethod("TryEvaluate", BindingFlags.Public | BindingFlags.Static);
+                if (mEval2 != null)
+                {
+                    object[] tRu = new object[] { "100 ф в с", null, null };
+                    AssertTrue((bool)mEval2.Invoke(null, tRu) && ((string)tRu[1]).Contains("37.78"), "QuickCalc supports Russian temperature '100 ф в с'", (string)tRu[1]);
+
+                    Type helpType = asm.GetType("DynamicIslandWin.CalcHelpSheetRenderer");
+                    AssertTrue(helpType != null, "CalcHelpSheetRenderer type exists");
+                    if (helpType != null)
+                    {
+                        MethodInfo mEx = helpType.GetMethod("GetAllInteractiveExamples", BindingFlags.Public | BindingFlags.Static);
+                        AssertTrue(mEx != null, "CalcHelpSheetRenderer.GetAllInteractiveExamples exists");
+                        if (mEx != null)
+                        {
+                            string[] examples = (string[])mEx.Invoke(null, null);
+                            AssertTrue(examples != null && examples.Length >= 12, "Calculator help exposes at least 12 interactive examples");
+                            if (examples != null)
+                            {
+                                for (int ei = 0; ei < examples.Length; ei++)
+                                {
+                                    object[] ea = new object[] { examples[ei], null, null };
+                                    bool okEx = (bool)mEval2.Invoke(null, ea);
+                                    AssertTrue(okEx && !string.IsNullOrEmpty((string)ea[1]),
+                                        "Interactive calculator example evaluates cleanly: " + examples[ei], (string)ea[1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Console.WriteLine(string.Format("=== Result: {0} passed, {1} failed ===", _passed, _failed));
             if (_failed > 0)
             {
