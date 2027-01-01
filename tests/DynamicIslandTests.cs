@@ -486,12 +486,12 @@ namespace DynamicIslandTests
                     AssertEq(5, (int)mCount.Invoke(mgr, null), "ClipboardShelfManager caps history at 5 items");
                     mAddText.Invoke(mgr, new object[] { "Note entry #7" });
                     AssertEq(5, (int)mCount.Invoke(mgr, null), "ClipboardShelfManager deduplicates identical text");
-                    mClear.Invoke(mgr, null);
+                    mClear.Invoke(mgr, new object[] { true });
                     AssertEq(0, (int)mCount.Invoke(mgr, null), "ClipboardShelfManager ClearAll empties history");
                 }
             }
 
-            // 7B. QuickNotesStore (max 6 items, toggle done, remove, JSON persistence)
+            // 7B. QuickNotesStore (max 20 items, cap returns false without silent delete, edit/move/clear-done, JSON persistence)
             Type notesType = asm.GetType("DynamicIslandWin.QuickNotesStore");
             AssertTrue(notesType != null, "QuickNotesStore type exists");
             if (notesType != null)
@@ -503,20 +503,32 @@ namespace DynamicIslandTests
                     MethodInfo mAdd = notesType.GetMethod("AddNote", BindingFlags.Public | BindingFlags.Instance);
                     MethodInfo mToggle = notesType.GetMethod("ToggleDone", BindingFlags.Public | BindingFlags.Instance);
                     MethodInfo mRemove = notesType.GetMethod("RemoveAt", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mEdit = notesType.GetMethod("EditNote", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mTop = notesType.GetMethod("MoveToTop", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mClrDone = notesType.GetMethod("ClearCompleted", BindingFlags.Public | BindingFlags.Instance);
                     MethodInfo mSave = notesType.GetMethod("SaveSync", BindingFlags.Public | BindingFlags.Instance);
                     PropertyInfo pCnt = notesType.GetProperty("Count", BindingFlags.Public | BindingFlags.Instance);
-                    AssertTrue(mAdd != null && mToggle != null && mRemove != null && mSave != null && pCnt != null,
-                        "QuickNotesStore exposes AddNote/ToggleDone/RemoveAt/SaveSync/Count");
-                    if (mAdd != null && mToggle != null && mRemove != null && mSave != null && pCnt != null)
+                    AssertTrue(mAdd != null && mToggle != null && mRemove != null && mSave != null && pCnt != null && mEdit != null && mTop != null && mClrDone != null,
+                        "QuickNotesStore exposes AddNote/ToggleDone/RemoveAt/EditNote/MoveToTop/ClearCompleted/SaveSync/Count");
+                    if (mAdd != null && mToggle != null && mRemove != null && mSave != null && pCnt != null && mEdit != null && mTop != null && mClrDone != null)
                     {
-                        for (int i = 1; i <= 8; i++) mAdd.Invoke(store, new object[] { "Task " + i });
-                        AssertEq(6, (int)pCnt.GetValue(store, null), "QuickNotesStore caps checklist at 6 items");
+                        for (int i = 1; i <= 20; i++)
+                            AssertTrue((bool)mAdd.Invoke(store, new object[] { "Task " + i }), "QuickNotesStore AddNote accepts item #" + i);
+                        AssertEq(20, (int)pCnt.GetValue(store, null), "QuickNotesStore caps checklist at 20 items");
+                        AssertFalse((bool)mAdd.Invoke(store, new object[] { "Task 21 overflow" }), "QuickNotesStore AddNote returns false at cap 20 (no silent deletion)");
+                        AssertEq(20, (int)pCnt.GetValue(store, null), "QuickNotesStore count remains 20 after cap rejection");
+                        AssertTrue((bool)mEdit.Invoke(store, new object[] { 0, "Edited Task 20" }), "QuickNotesStore EditNote updates text");
+                        AssertTrue((bool)mTop.Invoke(store, new object[] { 5 }), "QuickNotesStore MoveToTop moves note to top");
                         mToggle.Invoke(store, new object[] { 0 });
+                        mToggle.Invoke(store, new object[] { 1 });
                         mSave.Invoke(store, null);
                         object store2 = Activator.CreateInstance(notesType, new object[] { tmpNotes });
-                        AssertEq(6, (int)pCnt.GetValue(store2, null), "QuickNotesStore persists and reloads from separate JSON file");
+                        AssertEq(20, (int)pCnt.GetValue(store2, null), "QuickNotesStore persists and reloads 20 items from separate JSON file");
+                        int cleared = (int)mClrDone.Invoke(store2, null);
+                        AssertEq(2, cleared, "QuickNotesStore ClearCompleted removes only completed notes");
+                        AssertEq(18, (int)pCnt.GetValue(store2, null), "QuickNotesStore has 18 remaining notes after ClearCompleted");
                         mRemove.Invoke(store2, new object[] { 0 });
-                        AssertEq(5, (int)pCnt.GetValue(store2, null), "QuickNotesStore RemoveAt removes item");
+                        AssertEq(17, (int)pCnt.GetValue(store2, null), "QuickNotesStore RemoveAt removes item");
                     }
                 }
                 finally { try { if (System.IO.File.Exists(tmpNotes)) System.IO.File.Delete(tmpNotes); } catch { } }
@@ -1087,6 +1099,234 @@ namespace DynamicIslandTests
                         "Spotify is classified as pure music app (bypasses PlaybackType WinRT IReference)");
                     AssertTrue(!(bool)mPureMusic.Invoke(null, new object[] { "opera.exe" }),
                         "Opera browser is NOT pure music app (retains single-read PlaybackType video detection)");
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 19. Phase 2 SmoothColor, DwmVsyncPacer Divider & TickElapsedMs (v4.1.0)
+            // -----------------------------------------------------------------
+            Type smoothColType = asm.GetType("DynamicIslandWin.SmoothColor");
+            AssertTrue(smoothColType != null, "SmoothColor type exists");
+            if (smoothColType != null)
+            {
+                MethodInfo mStep = smoothColType.GetMethod("Step", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo pCur = smoothColType.GetProperty("Current", BindingFlags.Public | BindingFlags.Instance);
+                AssertTrue(mStep != null && pCur != null, "SmoothColor.Step and Current exist");
+                if (mStep != null && pCur != null)
+                {
+                    int[] deltas = new int[] { 1, 2, 5, 17, 128, 255 };
+                    bool allConverged = true;
+                    foreach (int d in deltas)
+                    {
+                        var sc = Activator.CreateInstance(smoothColType, new object[] { System.Drawing.Color.FromArgb(255, 0, 0, 0) });
+                        var target = System.Drawing.Color.FromArgb(255, d, Math.Min(255, d / 2), Math.Max(0, 255 - d));
+                        int steps = 0;
+                        while (steps < 200 && (bool)mStep.Invoke(sc, new object[] { target, 0.14f }))
+                            steps++;
+                        var cur = (System.Drawing.Color)pCur.GetValue(sc, null);
+                        if (steps >= 200 || cur.R != target.R || cur.G != target.G || cur.B != target.B)
+                            allConverged = false;
+                    }
+                    AssertTrue(allConverged, "SmoothColor converges to exact target RGB in < 200 steps across deltas 1..255");
+                }
+            }
+
+            Type vsyncType = asm.GetType("DynamicIslandWin.DwmVsyncPacer");
+            AssertTrue(vsyncType != null, "DwmVsyncPacer type exists");
+            if (vsyncType != null)
+            {
+                MethodInfo mDiv = vsyncType.GetMethod("ComputeVblankDivider", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mDiv != null, "DwmVsyncPacer.ComputeVblankDivider exists");
+                if (mDiv != null)
+                {
+                    AssertTrue((int)mDiv.Invoke(null, new object[] { 60.0, 60.0 }) == 1, "ComputeVblankDivider(60, 60) == 1");
+                    AssertTrue((int)mDiv.Invoke(null, new object[] { 120.0, 60.0 }) == 2, "ComputeVblankDivider(120, 60) == 2");
+                    AssertTrue((int)mDiv.Invoke(null, new object[] { 144.0, 60.0 }) == 2, "ComputeVblankDivider(144, 60) == 2");
+                    AssertTrue((int)mDiv.Invoke(null, new object[] { 165.0, 60.0 }) == 3, "ComputeVblankDivider(165, 60) == 3");
+                    AssertTrue((int)mDiv.Invoke(null, new object[] { 144.0, 144.0 }) == 1, "ComputeVblankDivider(144, 144) == 1");
+                }
+            }
+
+            Type dispType = asm.GetType("DynamicIslandWin.DeferredBitmapDisposer");
+            AssertTrue(dispType != null, "DeferredBitmapDisposer type exists");
+            if (dispType != null)
+            {
+                MethodInfo mEl = dispType.GetMethod("TickElapsedMs", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mEl != null, "DeferredBitmapDisposer.TickElapsedMs exists");
+                if (mEl != null)
+                {
+                    int beforeWrap = int.MaxValue - 250;
+                    int afterWrap = unchecked(beforeWrap + 600); // crosses int.MaxValue -> int.MinValue
+                    AssertTrue((int)mEl.Invoke(null, new object[] { afterWrap, beforeWrap }) == 600,
+                        "TickElapsedMs computes exact positive delta across int.MaxValue -> int.MinValue wraparound");
+                    AssertTrue((int)mEl.Invoke(null, new object[] { beforeWrap, beforeWrap }) == 0,
+                        "TickElapsedMs returns 0 when ticks are equal");
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 20. Phase 4 Feature Upgrades (v4.1.0 Audit Block 4)
+            // -----------------------------------------------------------------
+            // 20A. ClipboardShelfManager pins + RemoveItem + ClearAll(false) + JSON persistence
+            if (clipType != null)
+            {
+                string tmpPins = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "di_test_pins_" + Guid.NewGuid().ToString("N") + ".json");
+                try
+                {
+                    object cMgr = Activator.CreateInstance(clipType, new object[] { tmpPins });
+                    MethodInfo mAdd = clipType.GetMethod("AddTextEntry", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mSnap = clipType.GetMethod("GetSnapshot", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mPin = clipType.GetMethod("TogglePin", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mRem = clipType.GetMethod("RemoveItem", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mClr = clipType.GetMethod("ClearAll", BindingFlags.Public | BindingFlags.Instance);
+                    MethodInfo mCnt = clipType.GetMethod("GetCount", BindingFlags.Public | BindingFlags.Instance);
+                    AssertTrue(mPin != null && mRem != null && mSnap != null, "ClipboardShelfManager exposes TogglePin/RemoveItem/GetSnapshot");
+                    if (mAdd != null && mSnap != null && mPin != null && mRem != null && mClr != null && mCnt != null)
+                    {
+                        mAdd.Invoke(cMgr, new object[] { "Temp item A" });
+                        mAdd.Invoke(cMgr, new object[] { "Pinned secret token" });
+                        mAdd.Invoke(cMgr, new object[] { "Temp item B" });
+                        var items = (System.Collections.IList)mSnap.Invoke(cMgr, null);
+                        string pinId = null;
+                        string remId = null;
+                        foreach (object it in items)
+                        {
+                            string txt = (string)it.GetType().GetField("Text").GetValue(it);
+                            string id = (string)it.GetType().GetField("Id").GetValue(it);
+                            if (txt == "Pinned secret token") pinId = id;
+                            if (txt == "Temp item A") remId = id;
+                        }
+                        AssertTrue(!string.IsNullOrEmpty(pinId) && !string.IsNullOrEmpty(remId), "ClipboardShelfManager items have non-empty Ids");
+                        AssertTrue((bool)mPin.Invoke(cMgr, new object[] { pinId }), "TogglePin pins snippet");
+                        AssertTrue((bool)mRem.Invoke(cMgr, new object[] { remId }), "RemoveItem removes targeted item");
+                        mClr.Invoke(cMgr, new object[] { false });
+                        AssertEq(1, (int)mCnt.Invoke(cMgr, null), "ClearAll(false) preserves pinned snippets and removes unpinned");
+                        MethodInfo mSavePins = clipType.GetMethod("SavePinnedSnippetsSync", BindingFlags.Public | BindingFlags.Instance);
+                        if (mSavePins != null) mSavePins.Invoke(cMgr, null);
+                        // Reload from temp pins JSON
+                        object cMgr2 = Activator.CreateInstance(clipType, new object[] { tmpPins });
+                        AssertEq(1, (int)mCnt.Invoke(cMgr2, null), "Pinned clipboard snippets reload cleanly from clipboard_pins.json");
+                    }
+                }
+                finally { try { if (System.IO.File.Exists(tmpPins)) System.IO.File.Delete(tmpPins); } catch { } }
+            }
+
+            // 20B. QuickCalcEngine (ans variable, 5-item history, compound currency, freshness badge)
+            if (calcType != null)
+            {
+                MethodInfo mEval = calcType.GetMethod("TryEvaluate", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mSetAns = calcType.GetMethod("SetLastAnswerForTest", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mRecHist = calcType.GetMethod("RecordHistory", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mGetHist = calcType.GetMethod("GetHistorySnapshot", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo mFxBadge = calcType.GetMethod("FormatFxFreshnessBadge", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mSetAns != null && mRecHist != null && mGetHist != null && mFxBadge != null,
+                    "QuickCalcEngine exposes SetLastAnswerForTest/RecordHistory/GetHistorySnapshot/FormatFxFreshnessBadge");
+                if (mEval != null && mSetAns != null && mRecHist != null && mGetHist != null && mFxBadge != null)
+                {
+                    mSetAns.Invoke(null, new object[] { 25.0 });
+                    object[] ansArgs = new object[] { "ans * 4 + 10", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, ansArgs) && (string)ansArgs[1] == "110",
+                        "QuickCalc substitutes ans=25 into 'ans * 4 + 10' -> 110", (string)ansArgs[1]);
+
+                    object[] cmp1 = new object[] { "50 usd + 20 eur", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, cmp1) && ((string)cmp1[1]).Contains("RUB"),
+                        "QuickCalc evaluates compound currency '50 usd + 20 eur' to RUB", (string)cmp1[1]);
+
+                    object[] cmp2 = new object[] { "3 * 15 usd", null, null };
+                    AssertTrue((bool)mEval.Invoke(null, cmp2) && ((string)cmp2[1]).Contains("RUB"),
+                        "QuickCalc evaluates scaled currency '3 * 15 usd' to RUB", (string)cmp2[1]);
+
+                    for (int h = 1; h <= 7; h++)
+                        mRecHist.Invoke(null, new object[] { h + " + 1", (h + 1).ToString() });
+                    var hSnap = (System.Collections.Generic.List<string>)mGetHist.Invoke(null, null);
+                    AssertEq(5, hSnap.Count, "QuickCalcEngine caps history snapshot at 5 items");
+                    AssertEq("7 + 1", hSnap[0], "QuickCalcEngine history stores most recent expression at index 0");
+
+                    string badge = (string)mFxBadge.Invoke(null, null);
+                    AssertTrue(!string.IsNullOrEmpty(badge), "FormatFxFreshnessBadge returns non-empty status badge", badge);
+                }
+            }
+
+            // 20C. ShutdownTimerService (ActionMode, FormatShortLabel, 30s no-dl hint)
+            if (shutType != null)
+            {
+                object s4 = Activator.CreateInstance(shutType);
+                PropertyInfo pMode = shutType.GetProperty("ActionMode", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mSchedDl = shutType.GetMethod("ScheduleAfterDownloads", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mTickDeb = shutType.GetMethod("TickOneSecondDebounced", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mLbl = shutType.GetMethod("FormatShortLabel", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo mHint = shutType.GetMethod("ConsumeNoDownloadHintIfDue", BindingFlags.Public | BindingFlags.Instance);
+                AssertTrue(pMode != null && mLbl != null && mHint != null,
+                    "ShutdownTimerService exposes ActionMode/FormatShortLabel/ConsumeNoDownloadHintIfDue");
+                if (pMode != null && mSchedDl != null && mTickDeb != null && mLbl != null && mHint != null)
+                {
+                    pMode.SetValue(s4, "Сон", null);
+                    AssertEq("Сон", (string)pMode.GetValue(s4, null), "ShutdownTimerService ActionMode accepts Сон");
+                    pMode.SetValue(s4, "Гибернация", null);
+                    AssertEq("Гибернация", (string)pMode.GetValue(s4, null), "ShutdownTimerService ActionMode accepts Гибернация");
+
+                    mSchedDl.Invoke(s4, null);
+                    string lblWait = (string)mLbl.Invoke(s4, new object[] { 0.0f });
+                    AssertTrue(lblWait.Contains("Ждёт начала"), "FormatShortLabel shows waiting before download starts", lblWait);
+
+                    bool hintTriggered = false;
+                    for (int sec = 0; sec < 31; sec++)
+                    {
+                        mTickDeb.Invoke(s4, new object[] { false, 3 });
+                        if ((bool)mHint.Invoke(s4, null)) hintTriggered = true;
+                    }
+                    AssertTrue(hintTriggered, "ConsumeNoDownloadHintIfDue fires once after 30s with no active download");
+                    AssertFalse((bool)mHint.Invoke(s4, null), "ConsumeNoDownloadHintIfDue is one-shot (false on repeat call)");
+
+                    mTickDeb.Invoke(s4, new object[] { true, 3 });
+                    string lblAct = (string)mLbl.Invoke(s4, new object[] { 5.0f });
+                    AssertTrue(lblAct.Contains("Активна") && lblAct.Contains("5.0"), "FormatShortLabel shows active download speed", lblAct);
+                }
+            }
+
+            // 20D. SmartDownloadsWatcher torrent/download-manager temp extensions
+            if (dlType != null)
+            {
+                MethodInfo mTemp = dlType.GetMethod("IsTempDownloadFile", BindingFlags.Public | BindingFlags.Static);
+                if (mTemp != null)
+                {
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "game.iso.!qb" }), ".!qb (qBittorrent) recognized as temp download");
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "movie.mkv.bc!" }), ".bc! (BitComet) recognized as temp download");
+                    AssertTrue((bool)mTemp.Invoke(null, new object[] { "model.bin.aria2" }), ".aria2 recognized as temp download");
+                }
+            }
+
+            // 20E. SystemEventsMonitor.EvaluateLowBatteryAlert (one-shot <=15%, re-arms >=25%)
+            if (sysEvType != null)
+            {
+                MethodInfo mLow = sysEvType.GetMethod("EvaluateLowBatteryAlert", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mLow != null, "SystemEventsMonitor.EvaluateLowBatteryAlert exists");
+                if (mLow != null)
+                {
+                    var alerted = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    string r1 = (string)mLow.Invoke(null, new object[] { "AirPods Pro", 15, alerted });
+                    AssertTrue(!string.IsNullOrEmpty(r1) && r1.Contains("15%"), "EvaluateLowBatteryAlert fires at 15%", r1);
+                    string r2 = (string)mLow.Invoke(null, new object[] { "AirPods Pro", 14, alerted });
+                    AssertTrue(string.IsNullOrEmpty(r2), "EvaluateLowBatteryAlert suppresses duplicate at 14%");
+                    string r3 = (string)mLow.Invoke(null, new object[] { "AirPods Pro", 25, alerted });
+                    AssertTrue(string.IsNullOrEmpty(r3), "EvaluateLowBatteryAlert clears alert state at >=25%");
+                    string r4 = (string)mLow.Invoke(null, new object[] { "AirPods Pro", 12, alerted });
+                    AssertTrue(!string.IsNullOrEmpty(r4) && r4.Contains("12%"), "EvaluateLowBatteryAlert fires again after re-charging >=25%", r4);
+                }
+            }
+
+            // 20F. GameOverlayProfileManager.IsKnownGameExe expanded catalog
+            if (gpType != null)
+            {
+                MethodInfo mKnown = gpType.GetMethod("IsKnownGameExe", BindingFlags.Public | BindingFlags.Static);
+                AssertTrue(mKnown != null, "GameOverlayProfileManager.IsKnownGameExe exists");
+                if (mKnown != null)
+                {
+                    AssertTrue((bool)mKnown.Invoke(null, new object[] { "aces.exe" }), "War Thunder (aces.exe) recognized as known game");
+                    AssertTrue((bool)mKnown.Invoke(null, new object[] { "genshinimpact.exe" }), "Genshin Impact recognized as known game");
+                    AssertTrue((bool)mKnown.Invoke(null, new object[] { "javaw.exe" }), "Minecraft (javaw.exe) recognized as known game");
+                    AssertTrue((bool)mKnown.Invoke(null, new object[] { "worldoftanks.exe" }), "World of Tanks recognized as known game");
+                    AssertFalse((bool)mKnown.Invoke(null, new object[] { "notepad.exe" }), "notepad.exe is NOT recognized as known game");
                 }
             }
 

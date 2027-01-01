@@ -36,9 +36,9 @@ using System.Reflection;
 [assembly: AssemblyProduct("Dynamic Island for Windows")]
 [assembly: AssemblyCopyright("Copyright © 2026 Miltanchik & Kayot")]
 [assembly: AssemblyTrademark("Dynamic Island for Windows")]
-[assembly: AssemblyVersion("4.0.3.0")]
-[assembly: AssemblyFileVersion("4.0.3.0")]
-[assembly: AssemblyInformationalVersion("4.0.3")]
+[assembly: AssemblyVersion("4.1.0.0")]
+[assembly: AssemblyFileVersion("4.1.0.0")]
+[assembly: AssemblyInformationalVersion("4.1.0")]
 namespace DynamicIslandWin
 {
     public static class ColorThemeUtils
@@ -427,6 +427,31 @@ namespace DynamicIslandWin
             return Path.Combine(dir, "config.json");
         }
 
+        public static IslandConfigData CreateDefaultConfig()
+        {
+            var def = new IslandConfigData();
+            def.video_autohide_v36_applied = true;
+            def.ignore_video_v375_applied = true;
+            def.pinned_apps.Add(new PinnedAppItem { name = "Explorer", target_path = @"C:\Windows\explorer.exe", kind = "app" });
+            def.pinned_apps.Add(new PinnedAppItem { name = "Notepad", target_path = @"C:\Windows\System32\notepad.exe", kind = "app" });
+            def.pinned_apps.Add(new PinnedAppItem { name = "TaskMgr", target_path = @"C:\Windows\System32\Taskmgr.exe", kind = "app" });
+            def.autostart = IsAutostartEnabled();
+            return def;
+        }
+
+        public static void CopyFieldsInPlace(IslandConfigData dst, IslandConfigData src)
+        {
+            if (dst == null || src == null) return;
+            foreach (System.Reflection.FieldInfo fi in typeof(IslandConfigData).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+            {
+                try { fi.SetValue(dst, fi.GetValue(src)); } catch { }
+            }
+            if (dst.pinned_apps == null) dst.pinned_apps = new List<PinnedAppItem>();
+            if (dst.liked_tracks == null) dst.liked_tracks = new List<string>();
+            if (dst.game_profiles == null) dst.game_profiles = new List<GameProfileRule>();
+            if (dst.notif_whitelist == null) dst.notif_whitelist = new List<string> { "telegram", "discord", "steam" };
+        }
+
         public static IslandConfigData Load()
         {
             string path = GetConfigPath();
@@ -541,6 +566,17 @@ namespace DynamicIslandWin
                         }
                     }
                 }
+                bool regAuto = IsAutostartEnabled();
+                if (cfg.autostart != regAuto)
+                {
+                    cfg.autostart = regAuto;
+                    dirtyMigration = true;
+                }
+                else if (regAuto)
+                {
+                    // Refresh exe path in Registry if moved/reinstalled
+                    SetAutostart(true);
+                }
                 if (dirtyMigration) Save(cfg);
                 return cfg;
             }
@@ -549,15 +585,48 @@ namespace DynamicIslandWin
 
         private static readonly object _saveLock = new object();
         public static readonly object SyncLock = _saveLock;
-        private static IslandConfigData _pendingSaveCfg = null;
+        private static string _pendingSaveJson = null;
         private static System.Threading.Timer _debounceSaveTimer = null;
+
+        private static string SerializeConfigOnCallerThread(IslandConfigData cfg)
+        {
+            if (cfg == null) return null;
+            try
+            {
+                var ser = new JavaScriptSerializer();
+                lock (GameOverlayProfileManager.ProfileSyncLock)
+                {
+                    return ser.Serialize(cfg);
+                }
+            }
+            catch { return null; }
+        }
+
+        private static void WriteAtomicTextFile(string targetPath, string content)
+        {
+            if (string.IsNullOrEmpty(targetPath) || content == null) return;
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+            string tmpPath = targetPath + ".tmp";
+            File.WriteAllText(tmpPath, content, Encoding.UTF8);
+            if (File.Exists(targetPath))
+            {
+                try { File.Replace(tmpPath, targetPath, null); return; }
+                catch { }
+                try { File.Delete(targetPath); } catch { }
+            }
+            File.Move(tmpPath, targetPath);
+        }
 
         public static void SaveDebounced(IslandConfigData cfg, int delayMs = 260)
         {
             if (cfg == null) return;
+            string json = SerializeConfigOnCallerThread(cfg);
+            if (json == null) return;
             lock (_saveLock)
             {
-                _pendingSaveCfg = cfg;
+                _pendingSaveJson = json;
                 if (_debounceSaveTimer == null)
                 {
                     _debounceSaveTimer = new System.Threading.Timer(_ => FlushPendingSave(), null, delayMs, Timeout.Infinite);
@@ -571,14 +640,14 @@ namespace DynamicIslandWin
 
         public static void FlushPendingSave()
         {
-            IslandConfigData toWrite = null;
+            string toWrite = null;
             lock (_saveLock)
             {
-                toWrite = _pendingSaveCfg;
-                _pendingSaveCfg = null;
+                toWrite = _pendingSaveJson;
+                _pendingSaveJson = null;
             }
             if (toWrite != null)
-                WriteConfigSyncCore(toWrite);
+                WriteConfigJsonSyncCore(toWrite);
         }
 
         public static void Save(IslandConfigData cfg)
@@ -589,27 +658,22 @@ namespace DynamicIslandWin
         public static void SaveImmediate(IslandConfigData cfg)
         {
             if (cfg == null) return;
-            lock (_saveLock) { _pendingSaveCfg = null; }
-            WriteConfigSyncCore(cfg);
+            string json = SerializeConfigOnCallerThread(cfg);
+            if (json == null) return;
+            lock (_saveLock) { _pendingSaveJson = null; }
+            WriteConfigJsonSyncCore(json);
         }
 
-        private static void WriteConfigSyncCore(IslandConfigData cfg)
+        private static void WriteConfigJsonSyncCore(string json)
         {
-            if (cfg == null) return;
+            if (string.IsNullOrEmpty(json)) return;
             lock (_saveLock)
             {
                 try
                 {
-                    var ser = new JavaScriptSerializer();
-                    string json;
-                    lock (GameOverlayProfileManager.ProfileSyncLock)
-                    {
-                        json = ser.Serialize(cfg);
-                    }
-                    File.WriteAllText(GetConfigPath(), json, Encoding.UTF8);
+                    WriteAtomicTextFile(GetConfigPath(), json);
                     string altDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DinamicIsland");
-                    if (!Directory.Exists(altDir)) Directory.CreateDirectory(altDir);
-                    File.WriteAllText(Path.Combine(altDir, "settings.json"), json, Encoding.UTF8);
+                    WriteAtomicTextFile(Path.Combine(altDir, "settings.json"), json);
                 }
                 catch { }
             }
@@ -640,6 +704,126 @@ namespace DynamicIslandWin
         }
     }
 
+
+    public static class DeferredBitmapDisposer
+    {
+        private struct RetiredEntry
+        {
+            public Bitmap Bmp;
+            public int RetireTick;
+        }
+
+        private static readonly object _lock = new object();
+        private static readonly Queue<RetiredEntry> _queue = new Queue<RetiredEntry>();
+
+        public static int TickElapsedMs(int now, int prev)
+        {
+            return unchecked(now - prev);
+        }
+
+        public static void Retire(Bitmap bmp)
+        {
+            if (bmp == null) return;
+            lock (_lock)
+            {
+                _queue.Enqueue(new RetiredEntry { Bmp = bmp, RetireTick = Environment.TickCount });
+            }
+        }
+
+        public static void Pump(int minAgeMs = 15000)
+        {
+            List<Bitmap> ready = null;
+            int now = Environment.TickCount;
+            lock (_lock)
+            {
+                while (_queue.Count > 0)
+                {
+                    RetiredEntry head = _queue.Peek();
+                    if (TickElapsedMs(now, head.RetireTick) < minAgeMs)
+                        break;
+                    _queue.Dequeue();
+                    if (ready == null) ready = new List<Bitmap>();
+                    ready.Add(head.Bmp);
+                }
+            }
+            if (ready != null)
+            {
+                for (int i = 0; i < ready.Count; i++)
+                {
+                    try { if (ready[i] != null) ready[i].Dispose(); } catch { }
+                }
+            }
+        }
+
+        public static void DisposeAll()
+        {
+            List<Bitmap> all = null;
+            lock (_lock)
+            {
+                if (_queue.Count > 0)
+                {
+                    all = new List<Bitmap>(_queue.Count);
+                    while (_queue.Count > 0) all.Add(_queue.Dequeue().Bmp);
+                }
+            }
+            if (all != null)
+            {
+                for (int i = 0; i < all.Count; i++)
+                {
+                    try { if (all[i] != null) all[i].Dispose(); } catch { }
+                }
+            }
+        }
+    }
+
+    public sealed class SmoothColor
+    {
+        public float R, G, B, A;
+        private Color _current;
+        public Color Current { get { return _current; } }
+
+        public SmoothColor(Color initial)
+        {
+            Snap(initial);
+        }
+
+        public void Snap(Color c)
+        {
+            R = c.R; G = c.G; B = c.B; A = c.A;
+            _current = c;
+        }
+
+        public bool Step(Color target, float t)
+        {
+            float dr = target.R - R;
+            float dg = target.G - G;
+            float db = target.B - B;
+            float da = target.A - A;
+            if (Math.Abs(dr) < 0.5f && Math.Abs(dg) < 0.5f && Math.Abs(db) < 0.5f && Math.Abs(da) < 0.5f)
+            {
+                if (_current.R != target.R || _current.G != target.G || _current.B != target.B || _current.A != target.A)
+                    Snap(target);
+                return false;
+            }
+            float k = Math.Max(0.01f, Math.Min(1.0f, t));
+            R += dr * k;
+            G += dg * k;
+            B += db * k;
+            A += da * k;
+            if (Math.Abs(target.R - R) < 0.5f && Math.Abs(target.G - G) < 0.5f &&
+                Math.Abs(target.B - B) < 0.5f && Math.Abs(target.A - A) < 0.5f)
+            {
+                Snap(target);
+                return false;
+            }
+            _current = Color.FromArgb(
+                Math.Max(0, Math.Min(255, (int)Math.Round(A))),
+                Math.Max(0, Math.Min(255, (int)Math.Round(R))),
+                Math.Max(0, Math.Min(255, (int)Math.Round(G))),
+                Math.Max(0, Math.Min(255, (int)Math.Round(B))));
+            return true;
+        }
+    }
 
     // =========================================================================
     // 2. HIGH-QUALITY CUSTOM GIF / PHOTO ENGINE
@@ -684,19 +868,9 @@ namespace DynamicIslandWin
                     try { _activeWavStream.Dispose(); } catch { }
                     _activeWavStream = null;
                 }
-                if (_wmpInstance != null)
-                {
-                    try
-                    {
-                        Type wt = _wmpInstance.GetType();
-                        object ctrls = wt.InvokeMember("controls", BindingFlags.GetProperty, null, _wmpInstance, null);
-                        if (ctrls != null)
-                            ctrls.GetType().InvokeMember("stop", BindingFlags.InvokeMethod, null, ctrls, null);
-                        wt.InvokeMember("close", BindingFlags.InvokeMethod, null, _wmpInstance, null);
-                    }
-                    catch { }
-                    _wmpInstance = null;
-                }
+                // Note: WMP COM instance lives on its own STA thread and observes _playGeneration within 25ms.
+                // Do not invoke late-bound methods on _wmpInstance cross-thread; only clear reference safely.
+                _wmpInstance = null;
             }
         }
 
@@ -829,6 +1003,8 @@ namespace DynamicIslandWin
                     if (!playedByMci && Volatile.Read(ref _playGeneration) == myGen)
                     {
                         object localWmp = null;
+                        object settings = null;
+                        object controls = null;
                         Type wmpType = null;
                         try
                         {
@@ -837,11 +1013,11 @@ namespace DynamicIslandWin
                             {
                                 localWmp = Activator.CreateInstance(wmpType);
                                 lock (_soundLock) { _wmpInstance = localWmp; }
-                                object settings = wmpType.InvokeMember("settings", BindingFlags.GetProperty, null, localWmp, null);
+                                settings = wmpType.InvokeMember("settings", BindingFlags.GetProperty, null, localWmp, null);
                                 if (settings != null)
                                     settings.GetType().InvokeMember("volume", BindingFlags.SetProperty, null, settings, new object[] { 100 });
                                 wmpType.InvokeMember("URL", BindingFlags.SetProperty, null, localWmp, new object[] { filePath });
-                                object controls = wmpType.InvokeMember("controls", BindingFlags.GetProperty, null, localWmp, null);
+                                controls = wmpType.InvokeMember("controls", BindingFlags.GetProperty, null, localWmp, null);
                                 if (controls != null)
                                     controls.GetType().InvokeMember("play", BindingFlags.InvokeMethod, null, controls, null);
 
@@ -863,10 +1039,18 @@ namespace DynamicIslandWin
                         catch { }
                         finally
                         {
+                            lock (_soundLock)
+                            {
+                                if (ReferenceEquals(_wmpInstance, localWmp))
+                                    _wmpInstance = null;
+                            }
                             if (localWmp != null && wmpType != null)
                             {
                                 try { wmpType.InvokeMember("close", BindingFlags.InvokeMethod, null, localWmp, null); } catch { }
                             }
+                            if (controls != null && Marshal.IsComObject(controls)) { try { Marshal.ReleaseComObject(controls); } catch { } }
+                            if (settings != null && Marshal.IsComObject(settings)) { try { Marshal.ReleaseComObject(settings); } catch { } }
+                            if (localWmp != null && Marshal.IsComObject(localWmp)) { try { Marshal.ReleaseComObject(localWmp); } catch { } }
                         }
                     }
                 });
@@ -965,7 +1149,7 @@ namespace DynamicIslandWin
         private readonly List<Bitmap> _frames = new List<Bitmap>();
         private readonly List<int> _frameDelaysMs = new List<int>();
         private int _currentFrameIdx = 0;
-        private long _lastFrameSwitchTick = 0;
+        private int _lastFrameSwitchTick = 0;
         private readonly ImageAttributes _wrapAttrs;
 
         public bool HasImage { get { return _frames.Count > 0; } }
@@ -1034,9 +1218,9 @@ namespace DynamicIslandWin
 
                     int targetW = img.Width;
                     int targetH = img.Height;
-                    if (targetW > 1000 || targetH > 500)
+                    if (targetW > 560 || targetH > 280)
                     {
-                        float ratio = Math.Min(1000f / targetW, 500f / targetH);
+                        float ratio = Math.Min(560f / targetW, 280f / targetH);
                         targetW = Math.Max(1, (int)Math.Round(targetW * ratio));
                         targetH = Math.Max(1, (int)Math.Round(targetH * ratio));
                     }
@@ -1070,9 +1254,9 @@ namespace DynamicIslandWin
         public bool AdvanceAnimationFrame()
         {
             if (_frames.Count <= 1) return false;
-            long now = Environment.TickCount;
+            int now = Environment.TickCount;
             int delay = _frameDelaysMs[_currentFrameIdx];
-            if (now - _lastFrameSwitchTick >= delay)
+            if (DeferredBitmapDisposer.TickElapsedMs(now, _lastFrameSwitchTick) >= delay)
             {
                 _currentFrameIdx = (_currentFrameIdx + 1) % _frames.Count;
                 _lastFrameSwitchTick = now;
@@ -1206,11 +1390,42 @@ namespace DynamicIslandWin
         [PreserveSig] int Item(uint nDevice, [MarshalAs(UnmanagedType.Interface)] out IMMDevice ppDevice);
     }
 
+    [ComImport, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMMNotificationClient
+    {
+        [PreserveSig] int OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int newState);
+        [PreserveSig] int OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string pwstrDeviceId);
+        [PreserveSig] int OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+        [PreserveSig] int OnDefaultDeviceChanged(int flow, int role, [MarshalAs(UnmanagedType.LPWStr)] string defaultDeviceId);
+        [PreserveSig] int OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string pwstrDeviceId, PROPERTYKEY key);
+    }
+
+    internal sealed class AudioDeviceNotifySink : IMMNotificationClient
+    {
+        private readonly Action _onDefaultRenderChanged;
+        public AudioDeviceNotifySink(Action onDefaultRenderChanged) { _onDefaultRenderChanged = onDefaultRenderChanged; }
+        public int OnDeviceStateChanged(string deviceId, int newState) { return 0; }
+        public int OnDeviceAdded(string pwstrDeviceId) { return 0; }
+        public int OnDeviceRemoved(string deviceId) { return 0; }
+        public int OnDefaultDeviceChanged(int flow, int role, string defaultDeviceId)
+        {
+            if (flow == 0)
+            {
+                try { if (_onDefaultRenderChanged != null) _onDefaultRenderChanged(); } catch { }
+            }
+            return 0;
+        }
+        public int OnPropertyValueChanged(string pwstrDeviceId, PROPERTYKEY key) { return 0; }
+    }
+
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDeviceEnumerator
     {
         [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, [MarshalAs(UnmanagedType.Interface)] out IMMDeviceCollection ppDevices);
         [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, [MarshalAs(UnmanagedType.Interface)] out IMMDevice ppEndpoint);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string pwstrId, [MarshalAs(UnmanagedType.Interface)] out IMMDevice ppDevice);
+        [PreserveSig] int RegisterEndpointNotificationCallback([MarshalAs(UnmanagedType.Interface)] IMMNotificationClient pClient);
+        [PreserveSig] int UnregisterEndpointNotificationCallback([MarshalAs(UnmanagedType.Interface)] IMMNotificationClient pClient);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -1231,11 +1446,11 @@ namespace DynamicIslandWin
 
     internal sealed class AudioVolumeNotifySink : IAudioEndpointVolumeCallback
     {
-        private readonly Action _onChanged;
-        public AudioVolumeNotifySink(Action onChanged) { _onChanged = onChanged; }
+        private readonly Action<IntPtr> _onChanged;
+        public AudioVolumeNotifySink(Action<IntPtr> onChanged) { _onChanged = onChanged; }
         public int OnNotify(IntPtr pNotifyData)
         {
-            try { if (_onChanged != null) _onChanged(); } catch { }
+            try { if (_onChanged != null) _onChanged(pNotifyData); } catch { }
             return 0;
         }
     }
@@ -1317,6 +1532,9 @@ namespace DynamicIslandWin
         private IAudioMeterInformation _meter;
         private IAudioSessionManager2 _sessionMgr;
         private AudioVolumeNotifySink _renderSink;
+        private IMMDeviceEnumerator _deviceEnumerator;
+        private AudioDeviceNotifySink _deviceNotifySink;
+        private bool _deviceNotifyRegistered = false;
         public event Action OnAudioEndpointChanged;
 
         private volatile int _lastVol = 60;
@@ -1415,6 +1633,12 @@ namespace DynamicIslandWin
             _mtaThread.Start();
         }
 
+        private void SafeWake()
+        {
+            if (_disposed) return;
+            try { _audioWake.Set(); } catch (ObjectDisposedException) { } catch { }
+        }
+
         public void SetPeakSamplingDemand(bool active)
         {
             if (_wantPeakSampling != active)
@@ -1428,7 +1652,7 @@ namespace DynamicIslandWin
                 }
                 else
                 {
-                    _audioWake.Set();
+                    SafeWake();
                 }
             }
         }
@@ -1436,7 +1660,36 @@ namespace DynamicIslandWin
         public void InitializeEndpoint()
         {
             _pendingReinit = true;
-            _audioWake.Set();
+            SafeWake();
+        }
+
+        private void EnsureDeviceEnumeratorOnMta()
+        {
+            if (_deviceEnumerator != null) return;
+            try
+            {
+                _deviceEnumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                _deviceNotifySink = new AudioDeviceNotifySink(() =>
+                {
+                    _pendingReinit = true;
+                    SafeWake();
+                });
+                if (_deviceEnumerator.RegisterEndpointNotificationCallback(_deviceNotifySink) == 0)
+                    _deviceNotifyRegistered = true;
+            }
+            catch { }
+        }
+
+        private void CleanupDeviceEnumeratorUnsafe()
+        {
+            if (_deviceEnumerator != null && _deviceNotifySink != null && _deviceNotifyRegistered)
+            {
+                try { _deviceEnumerator.UnregisterEndpointNotificationCallback(_deviceNotifySink); } catch { }
+                _deviceNotifyRegistered = false;
+            }
+            SafeReleaseCom(_deviceEnumerator);
+            _deviceEnumerator = null;
+            _deviceNotifySink = null;
         }
 
         private void CleanupEndpointUnsafe()
@@ -1451,6 +1704,7 @@ namespace DynamicIslandWin
             _endpoint = null;
             _meter = null;
             _sessionMgr = null;
+            _renderSink = null;
         }
 
         private void InitializeEndpointOnMta()
@@ -1458,21 +1712,37 @@ namespace DynamicIslandWin
             lock (_comLock)
             {
                 CleanupEndpointUnsafe();
-                IMMDeviceEnumerator enumerator = null;
+                EnsureDeviceEnumeratorOnMta();
                 IMMDevice device = null;
                 try
                 {
-                    enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-                    if (enumerator.GetDefaultAudioEndpoint(0, 1, out device) == 0 && device != null)
+                    if (_deviceEnumerator != null && _deviceEnumerator.GetDefaultAudioEndpoint(0, 1, out device) == 0 && device != null)
                     {
                         Guid iidVol = typeof(IAudioEndpointVolume).GUID;
                         object objVol;
                         if (device.Activate(ref iidVol, 23, IntPtr.Zero, out objVol) == 0 && objVol != null)
                         {
                             _endpoint = (IAudioEndpointVolume)objVol;
-                            _renderSink = new AudioVolumeNotifySink(() =>
+                            _renderSink = new AudioVolumeNotifySink((pNotifyData) =>
                             {
-                                RefreshState();
+                                // Lock-free parse of AUDIO_VOLUME_NOTIFICATION_DATA:
+                                // offset 0..15: Guid guidEventContext, offset 16: BOOL bMuted, offset 20: float fMasterVolume
+                                try
+                                {
+                                    if (pNotifyData != IntPtr.Zero)
+                                    {
+                                        bool mutedNow = Marshal.ReadInt32(pNotifyData, 16) != 0;
+                                        int volBits = Marshal.ReadInt32(pNotifyData, 20);
+                                        float scalar = BitConverter.ToSingle(BitConverter.GetBytes(volBits), 0);
+                                        if (!float.IsNaN(scalar) && !float.IsInfinity(scalar))
+                                        {
+                                            int pct = Math.Max(0, Math.Min(100, (int)Math.Round(scalar * 100.0f)));
+                                            if (Volatile.Read(ref _pendingMasterVol) < 0) LastVolume = pct;
+                                        }
+                                        if (Volatile.Read(ref _pendingMasterMute) < 0) LastMuted = mutedNow;
+                                    }
+                                }
+                                catch { }
                                 Action ev = OnAudioEndpointChanged;
                                 if (ev != null) { try { ev(); } catch { } }
                             });
@@ -1498,7 +1768,6 @@ namespace DynamicIslandWin
                 finally
                 {
                     SafeReleaseCom(device);
-                    SafeReleaseCom(enumerator);
                 }
             }
         }
@@ -1555,14 +1824,20 @@ namespace DynamicIslandWin
 
                     if (_wantPeakSampling)
                         SamplePeaksOnMta();
-                }
-                catch { }
 
-                int sleepMs = _wantPeakSampling ? 22 : 2500;
-                _audioWake.WaitOne(sleepMs);
+                    if (_disposed) break;
+                    int sleepMs = _wantPeakSampling ? 22 : Timeout.Infinite;
+                    _audioWake.WaitOne(sleepMs);
+                }
+                catch (ObjectDisposedException) { break; }
+                catch { }
             }
 
-            lock (_comLock) { CleanupEndpointUnsafe(); }
+            lock (_comLock)
+            {
+                CleanupEndpointUnsafe();
+                CleanupDeviceEnumeratorUnsafe();
+            }
         }
 
         private void SamplePeaksOnMta()
@@ -1760,7 +2035,7 @@ namespace DynamicIslandWin
             if (clamped > 0 && LastMusicMuted) LastMusicMuted = false;
             _pendingMusicAppId = targetAppId ?? "";
             Interlocked.Exchange(ref _pendingMusicVol, clamped);
-            _audioWake.Set();
+            SafeWake();
         }
 
         public void ToggleMusicMute(string targetAppId)
@@ -1769,7 +2044,7 @@ namespace DynamicIslandWin
             LastMusicMuted = nextMute;
             _pendingMusicAppId = targetAppId ?? "";
             Interlocked.Exchange(ref _pendingMusicMute, nextMute ? 1 : 0);
-            _audioWake.Set();
+            SafeWake();
         }
 
         public void SampleAudioPeaks(out float masterPeak, out float leftPeak, out float rightPeak)
@@ -1815,7 +2090,7 @@ namespace DynamicIslandWin
             LastVolume = clamped;
             if (clamped > 0 && LastMuted) LastMuted = false;
             Interlocked.Exchange(ref _pendingMasterVol, clamped);
-            _audioWake.Set();
+            SafeWake();
         }
 
         public void ToggleMute()
@@ -1823,7 +2098,7 @@ namespace DynamicIslandWin
             bool nextMute = !LastMuted;
             LastMuted = nextMute;
             Interlocked.Exchange(ref _pendingMasterMute, nextMute ? 1 : 0);
-            _audioWake.Set();
+            SafeWake();
         }
 
         internal static bool MatchesBrowserFamily(string procStem, string browserAppId)
@@ -2084,9 +2359,22 @@ namespace DynamicIslandWin
         {
             _disposed = true;
             try { _audioWake.Set(); } catch { }
-            try { if (_mtaThread != null && _mtaThread.IsAlive) _mtaThread.Join(180); } catch { }
-            lock (_comLock) { CleanupEndpointUnsafe(); }
-            try { _audioWake.Dispose(); } catch { }
+            bool threadExited = true;
+            try
+            {
+                if (_mtaThread != null && _mtaThread.IsAlive)
+                    threadExited = _mtaThread.Join(1500);
+            }
+            catch { threadExited = false; }
+            lock (_comLock)
+            {
+                CleanupEndpointUnsafe();
+                CleanupDeviceEnumeratorUnsafe();
+            }
+            if (threadExited)
+            {
+                try { _audioWake.Dispose(); } catch { }
+            }
         }
     }
 
@@ -2887,6 +3175,11 @@ namespace DynamicIslandWin
             }
         }
 
+        public static bool HasDismissedSessions
+        {
+            get { lock (_dismissLock) { return _dismissedSessions.Count > 0; } }
+        }
+
         public static void ResetDismissedSessions()
         {
             lock (_dismissLock) { _dismissedSessions.Clear(); }
@@ -2932,7 +3225,7 @@ namespace DynamicIslandWin
             else if (low.Contains("foobar")) expectedStems.Add("foobar2000");
             else if (low.Contains("musicbee")) expectedStems.Add("musicbee");
             else if (low.Contains("itunes")) expectedStems.Add("itunes");
-            else if (low.Contains("applemusic")) { expectedStems.Add("applemusic"); expectedStems.Add("amplibraryagent"); }
+            else if (low.Contains("applemusic")) { expectedStems.Add("applemusic"); }
             else if (low.Contains("telegram")) expectedStems.Add("telegram");
             else if (low.EndsWith(".exe", StringComparison.Ordinal) && !low.Contains("!"))
             {
@@ -2947,7 +3240,7 @@ namespace DynamicIslandWin
             int now = Environment.TickCount;
             lock (_procAliveLock)
             {
-                if (_runningProcStems.Count == 0 || unchecked(now - _runningProcStemsTick) >= 1500)
+                if (_runningProcStems.Count == 0 || unchecked(now - _runningProcStemsTick) >= 10000)
                 {
                     var fresh = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     Process[] procs = null;
@@ -3681,6 +3974,7 @@ namespace DynamicIslandWin
                         // If a local player is Paused (5) and its backing process has already exited, drop stale zombie session
                         if (!isBrowserSession && !isPlaying && !sideEffectFreeProbe && !IsKnownPlayerProcessAlive(appId))
                         {
+                            CachedSmtcSession deadEntry = null;
                             lock (_smtcLock)
                             {
                                 entry.Title = "";
@@ -3691,7 +3985,12 @@ namespace DynamicIslandWin
                                 entry.SmtcTypeMusic = false;
                                 entry.PlaybackTypeChecked = false;
                                 entry.PropsDirty = true;
+                                if (_sessionCache.TryGetValue(appId, out deadEntry))
+                                    _sessionCache.Remove(appId);
+                                _sessionsListDirty = true;
                             }
+                            if (deadEntry != null)
+                                UnwireSessionEvents(deadEntry);
                             ClearDismissedSession(appId);
                             InvalidateActiveCoverLoads(appId, false);
                             continue;
@@ -3929,13 +4228,7 @@ namespace DynamicIslandWin
             }
             catch
             {
-                lock (_smtcLock)
-                {
-                    _cachedMgr = null;
-                    _mgrEventsWired = false;
-                    _sessionCache.Clear();
-                    _sessionsListDirty = true;
-                }
+                UnwireAllSmtcSessions();
             }
 
             if (!sideEffectFreeProbe)
@@ -4192,7 +4485,7 @@ namespace DynamicIslandWin
             CachedCoverEntry existing;
             if (_coverCache.TryGetValue(key, out existing) && existing != null && existing.Bitmap != null && !ReferenceEquals(existing.Bitmap, bmp))
             {
-                _retiredCovers.Enqueue(existing.Bitmap);
+                DeferredBitmapDisposer.Retire(existing.Bitmap);
             }
             _coverCache[key] = new CachedCoverEntry
             {
@@ -4227,13 +4520,7 @@ namespace DynamicIslandWin
                 CachedCoverEntry evicted = _coverCache[oldestKey];
                 _coverCache.Remove(oldestKey);
                 if (evicted != null && evicted.Bitmap != null)
-                    _retiredCovers.Enqueue(evicted.Bitmap);
-            }
-
-            while (_retiredCovers.Count > 16)
-            {
-                var oldCover = _retiredCovers.Dequeue();
-                if (oldCover != null) { try { oldCover.Dispose(); } catch { } }
+                    DeferredBitmapDisposer.Retire(evicted.Bitmap);
             }
         }
 
@@ -6843,6 +7130,7 @@ namespace DynamicIslandWin
         private static readonly object _cdpLock = new object();
         private static System.Net.WebSockets.ClientWebSocket _ws = null;
         private static string _connectedWsUrl = "";
+        private static string _connectedKind = "";
         private static int _nextRpcId = 1;
         private static int _lastUnavailableTick = 0;
         private static volatile bool _isConnected = false;
@@ -6867,6 +7155,7 @@ namespace DynamicIslandWin
         {
             _isConnected = false;
             _connectedWsUrl = "";
+            _connectedKind = "";
             if (_ws != null)
             {
                 try { _ws.Abort(); } catch { }
@@ -6971,11 +7260,14 @@ namespace DynamicIslandWin
             if (!_isConnected && lastMiss != 0 && unchecked(nowTick - lastMiss) < 7000)
                 return false;
 
+            string requestedKind = isYandex ? "yandex" : (isSpotify ? "spotify" : "other");
             lock (_cdpLock)
             {
                 try
                 {
-                    if (_ws == null || _ws.State != System.Net.WebSockets.WebSocketState.Open || string.IsNullOrEmpty(_connectedWsUrl))
+                    if (_ws == null || _ws.State != System.Net.WebSockets.WebSocketState.Open ||
+                        string.IsNullOrEmpty(_connectedWsUrl) ||
+                        !string.Equals(_connectedKind, requestedKind, StringComparison.Ordinal))
                     {
                         CloseSocketLocked();
                         string wsUrl = DiscoverTargetWsUrl(isYandex, isSpotify);
@@ -6998,6 +7290,7 @@ namespace DynamicIslandWin
                         }
                         _ws = sock;
                         _connectedWsUrl = wsUrl;
+                        _connectedKind = requestedKind;
                         _isConnected = true;
                         Volatile.Write(ref _lastUnavailableTick, 0);
                     }
@@ -7048,6 +7341,12 @@ namespace DynamicIslandWin
                                 }
                                 ms.Write(recvChunk, 0, r.Count);
                             } while (!r.EndOfMessage && ms.Length < 262144);
+
+                            if (!r.EndOfMessage)
+                            {
+                                CloseSocketLocked();
+                                return false;
+                            }
 
                             string msgText = Encoding.UTF8.GetString(ms.ToArray());
                             var respObj = ser.Deserialize<Dictionary<string, object>>(msgText);
@@ -7643,7 +7942,11 @@ namespace DynamicIslandWin
                 {
                     foreach (System.Management.ManagementBaseObject mo in results)
                     {
-                        cmdLine = mo["CommandLine"] as string ?? "";
+                        try
+                        {
+                            cmdLine = mo["CommandLine"] as string ?? "";
+                        }
+                        finally { try { mo.Dispose(); } catch { } }
                         break;
                     }
                 }
@@ -9949,6 +10252,8 @@ namespace DynamicIslandWin
             }
 
             var done = new ManualResetEvent(false);
+            var doneLock = new object();
+            bool doneDisposed = false;
             var sta = new Thread(() =>
             {
                 object uia = null;
@@ -10128,13 +10433,27 @@ namespace DynamicIslandWin
                 {
                     ReleaseCom(uia);
                     Interlocked.Exchange(ref _playWakeInFlight, 0);
-                    done.Set();
+                    lock (doneLock)
+                    {
+                        if (!doneDisposed)
+                        {
+                            try { done.Set(); } catch { }
+                        }
+                    }
                 }
             })
             { IsBackground = true, Name = "DynamicIslandPlayWakeSTA" };
             sta.SetApartmentState(ApartmentState.STA);
             sta.Start();
-            done.WaitOne(2600);
+            try { done.WaitOne(2600); }
+            finally
+            {
+                lock (doneLock)
+                {
+                    doneDisposed = true;
+                    try { done.Dispose(); } catch { }
+                }
+            }
             debugSummary = localDbg;
             return localOk;
         }
@@ -11044,15 +11363,23 @@ namespace DynamicIslandWin
                 NativeWin32.GetWindowThreadProcessId(fg, out pid);
                 if (pid == 0) return false;
 
-                string stemName;
-                string fullExePath = TryQueryProcessPathFast(pid, out stemName);
-                string exeFile = !string.IsNullOrEmpty(fullExePath)
-                    ? Path.GetFileName(fullExePath)
-                    : (!string.IsNullOrEmpty(stemName) ? (stemName + ".exe") : "");
+                CachedPidClassification info = ClassifyProcessCached(pid);
+                string exeFile = "";
+                if (!string.IsNullOrEmpty(info.ExePathLower))
+                {
+                    try { exeFile = Path.GetFileName(info.ExePathLower); } catch { }
+                }
+                if (string.IsNullOrEmpty(exeFile))
+                {
+                    string stemName;
+                    string fullExePath = TryQueryProcessPathFast(pid, out stemName);
+                    exeFile = !string.IsNullOrEmpty(fullExePath)
+                        ? Path.GetFileName(fullExePath)
+                        : (!string.IsNullOrEmpty(stemName) ? (stemName + ".exe") : "");
+                }
                 bool hasExplicitUserProfile = GameOverlayProfileManager.HasExplicitUserRule(exeFile, cfg);
                 bool hasKnownGamePreset = GameOverlayProfileManager.IsKnownGameExe(exeFile);
 
-                CachedPidClassification info = ClassifyProcessCached(pid);
                 if (info.IsKnownBlacklisted && !hasExplicitUserProfile)
                 {
                     definiteNonGameForeground = true;
@@ -11189,6 +11516,15 @@ namespace DynamicIslandWin
             return s;
         }
 
+        public static void InvalidateBrowserTitleCache()
+        {
+            lock (_browserTitleCacheLock)
+            {
+                _browserTitleCacheInitialized = false;
+                _browserTitleCacheTick = 0;
+            }
+        }
+
         public static string GetBrowserWindowTitleHint(string browserAppId, string smtcTitle, out bool matchedByTitle)
         {
             matchedByTitle = false;
@@ -11198,7 +11534,7 @@ namespace DynamicIslandWin
                 int now = Environment.TickCount;
                 lock (_browserTitleCacheLock)
                 {
-                    if (!_browserTitleCacheInitialized || unchecked(now - _browserTitleCacheTick) >= 450)
+                    if (!_browserTitleCacheInitialized || unchecked(now - _browserTitleCacheTick) >= 3000)
                     {
                         var fresh = new List<KeyValuePair<string, string>>();
                         var pidToStem = new Dictionary<uint, string>();
@@ -11466,11 +11802,11 @@ namespace DynamicIslandWin
         public const int VK_LMENU = 0xA4;
         public const int VK_RMENU = 0xA5;
         public const int WM_APP_VSYNC_FRAME = 0x8021;
-        public const uint QS_INPUT = 0x0407; // QS_MOUSE | QS_KEY | QS_RAWINPUT
+        public const uint QS_KEY_AND_BUTTON = 0x0005; // QS_KEY | QS_MOUSEBUTTON (excludes QS_MOUSEMOVE so 1000Hz mice never starve VSync!)
         [DllImport("user32.dll")] public static extern uint GetQueueStatus(uint flags);
         public static bool HasPendingUserInput()
         {
-            return (GetQueueStatus(QS_INPUT) & 0xFFFFu) != 0;
+            return (GetQueueStatus(QS_KEY_AND_BUTTON) & 0xFFFFu) != 0;
         }
         public const byte VK_MENU = 0x12;
         public const uint KEYEVENTF_KEYUP = 0x0002;
@@ -11724,6 +12060,7 @@ namespace DynamicIslandWin
         public static readonly uint WM_DI_SHUTDOWN = RegisterWindowMessageW("DynamicIslandWin_GracefulShutdown_v3");
         public static readonly uint WM_DI_ACTIVATE = RegisterWindowMessageW("DynamicIslandWin_ActivateExpand_v3");
         public static readonly uint WM_DI_TRIGGER_PLAY = RegisterWindowMessageW("DynamicIslandWin_TriggerPlay_v3");
+        public static readonly uint WM_TASKBARCREATED = RegisterWindowMessageW("TaskbarCreated");
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOACTIVATE = 0x0010;
@@ -11883,6 +12220,9 @@ namespace DynamicIslandWin
         public const uint MOD_ALT = 0x0001;
         public const uint VK_SPACE = 0x20;
         public const int HOTKEY_ID_ISLAND = 0x4449;
+        public const int HOTKEY_ID_CALC = 0x444A;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint VK_C = 0x43;
         public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -11975,6 +12315,13 @@ namespace DynamicIslandWin
             }
         }
 
+        public static float GetEffectiveBorderRadius(Control ctrl, float win10Fallback)
+        {
+            if (ctrl is Form && ctrl.IsHandleCreated && Environment.OSVersion.Version.Major >= 10 && Environment.OSVersion.Version.Build >= 22000)
+                return 8f;
+            return win10Fallback;
+        }
+
         public static void SetRoundedRegionSafe(Control ctrl, int w, int h, int radius)
         {
             if (ctrl == null) return;
@@ -12009,20 +12356,26 @@ namespace DynamicIslandWin
     /// via dwmapi!DwmFlush() ONLY while active, and blocks on ManualResetEventSlim (0% CPU) when idle.
     /// Coalesces WM_APP_VSYNC_FRAME messages so the UI thread queue never backs up.
     /// </summary>
-    internal sealed class DwmVsyncPacer : IDisposable
+    public sealed class DwmVsyncPacer : IDisposable
     {
         private readonly ManualResetEventSlim _activeEvt = new ManualResetEventSlim(false);
-        private readonly Stopwatch _paceWatch = Stopwatch.StartNew();
         private volatile IntPtr _targetHwnd = IntPtr.Zero;
         private volatile bool _running = false;
         private volatile bool _disposed = false;
         private int _pendingMsg = 0;
         private int _targetHz = 60;
-        private int _minIntervalMs = 8; // default ~120 FPS cap for silky layered-window transitions without starving input
-        private long _lastPostMs = 0;
+        private int _vblankDivider = 1;
+        private int _vblankCounter = 0;
         private Thread _thread;
 
         public int TargetHz { get { return Volatile.Read(ref _targetHz); } }
+
+        public static int ComputeVblankDivider(double monitorHz, double targetFps)
+        {
+            double hz = Math.Max(30.0, monitorHz);
+            double fps = Math.Max(1.0, targetFps);
+            return Math.Max(1, (int)Math.Round(hz / fps));
+        }
 
         public void Attach(IntPtr hwnd, int refreshHz)
         {
@@ -12045,9 +12398,27 @@ namespace DynamicIslandWin
             Volatile.Write(ref _targetHz, Math.Max(60, Math.Min(360, refreshHz)));
         }
 
+        public void SetFastTransitionMode(bool fast)
+        {
+            int hz = Math.Max(60, Volatile.Read(ref _targetHz));
+            int div = fast
+                ? (hz >= 240 ? 2 : 1)
+                : ComputeVblankDivider(hz, 60.0);
+            Volatile.Write(ref _vblankDivider, div);
+        }
+
         public void SetMinIntervalMs(int ms)
         {
-            Volatile.Write(ref _minIntervalMs, Math.Max(6, Math.Min(100, ms)));
+            int hz = Math.Max(60, Volatile.Read(ref _targetHz));
+            if (ms <= 10)
+            {
+                SetFastTransitionMode(true);
+            }
+            else
+            {
+                double desiredFps = Math.Max(15.0, Math.Min(60.0, 1000.0 / Math.Max(1, ms)));
+                Volatile.Write(ref _vblankDivider, ComputeVblankDivider(hz, desiredFps));
+            }
         }
 
         public void SetActive(bool active)
@@ -12055,7 +12426,11 @@ namespace DynamicIslandWin
             if (_disposed) return;
             if (active == _running) return;
             _running = active;
-            if (active) _activeEvt.Set();
+            if (active)
+            {
+                _vblankCounter = 0;
+                _activeEvt.Set();
+            }
             else _activeEvt.Reset();
         }
 
@@ -12086,20 +12461,19 @@ namespace DynamicIslandWin
                 if (hr != 0)
                 {
                     int hz = Math.Max(60, Volatile.Read(ref _targetHz));
-                    Thread.Sleep(Math.Max(6, (int)Math.Floor(1000.0 / hz)));
+                    Thread.Sleep(Math.Max(4, (int)Math.Round(1000.0 / hz)));
                 }
 
                 if (!_running || _disposed) continue;
 
-                // Respect minimum frame interval (e.g. ~8ms for high-FPS transitions, ~22ms for continuous EQ)
-                long nowMs = _paceWatch.ElapsedMilliseconds;
-                int minMs = Volatile.Read(ref _minIntervalMs);
-                if (nowMs - _lastPostMs < minMs)
+                int div = Math.Max(1, Volatile.Read(ref _vblankDivider));
+                _vblankCounter++;
+                if (_vblankCounter < div)
                     continue;
+                _vblankCounter = 0;
 
                 if (Interlocked.CompareExchange(ref _pendingMsg, 1, 0) == 0)
                 {
-                    _lastPostMs = nowMs;
                     if (!NativeWin32.PostMessage(h, NativeWin32.WM_APP_VSYNC_FRAME, IntPtr.Zero, IntPtr.Zero))
                         Interlocked.Exchange(ref _pendingMsg, 0);
                 }
@@ -12144,18 +12518,25 @@ namespace DynamicIslandWin
 
         // ---- 1) NVIDIA NVML (in-process, ~0.05 ms per query, zero child processes) ----
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr LoadLibraryW(string lpFileName);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern bool FreeLibrary(IntPtr hModule);
         [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
         [StructLayout(LayoutKind.Sequential)] private struct NvmlUtilization { public uint gpu; public uint memory; }
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlInitFn();
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlShutdownFn();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetHandleFn(uint index, out IntPtr device);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetUtilFn(IntPtr device, out NvmlUtilization util);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NvmlGetTempFn(IntPtr device, int sensorType, out uint temp);
 
         private bool _nvmlTried = false;
         private bool _nvmlReady = false;
+        private IntPtr _nvmlModule = IntPtr.Zero;
         private IntPtr _nvmlDevice = IntPtr.Zero;
+        private NvmlShutdownFn _nvmlShutdown;
         private NvmlGetUtilFn _nvmlGetUtil;
         private NvmlGetTempFn _nvmlGetTemp;
+        private IntPtr _adlModule = IntPtr.Zero;
+        private readonly object _pingLock = new object();
+        private Ping _pingClient = null;
 
         // ---- 2) AMD ADL2 (atiadlxx.dll, in-process, ~0.05 ms, supports Polaris/RX 580, Vega, RDNA, Legacy) ----
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr AdlMallocFn(int size);
@@ -12286,8 +12667,10 @@ namespace DynamicIslandWin
                     if (lib != IntPtr.Zero) break;
                 }
                 if (lib == IntPtr.Zero) return;
+                _nvmlModule = lib;
 
                 IntPtr pInit = GetProcAddress(lib, "nvmlInit_v2");
+                IntPtr pShutdown = GetProcAddress(lib, "nvmlShutdown");
                 IntPtr pHandle = GetProcAddress(lib, "nvmlDeviceGetHandleByIndex_v2");
                 IntPtr pUtil = GetProcAddress(lib, "nvmlDeviceGetUtilizationRates");
                 IntPtr pTemp = GetProcAddress(lib, "nvmlDeviceGetTemperature");
@@ -12296,6 +12679,7 @@ namespace DynamicIslandWin
                 var init = (NvmlInitFn)Marshal.GetDelegateForFunctionPointer(pInit, typeof(NvmlInitFn));
                 var getHandle = (NvmlGetHandleFn)Marshal.GetDelegateForFunctionPointer(pHandle, typeof(NvmlGetHandleFn));
                 if (init() != 0) return;
+                if (pShutdown != IntPtr.Zero) _nvmlShutdown = (NvmlShutdownFn)Marshal.GetDelegateForFunctionPointer(pShutdown, typeof(NvmlShutdownFn));
                 IntPtr dev;
                 if (getHandle(0, out dev) != 0 || dev == IntPtr.Zero) return;
 
@@ -12317,6 +12701,7 @@ namespace DynamicIslandWin
                 IntPtr lib = LoadLibraryW("atiadlxx.dll");
                 if (lib == IntPtr.Zero) lib = LoadLibraryW(@"C:\Windows\System32\atiadlxx.dll");
                 if (lib == IntPtr.Zero) return;
+                _adlModule = lib;
 
                 IntPtr pCreate = GetProcAddress(lib, "ADL2_Main_Control_Create");
                 IntPtr pDestroy = GetProcAddress(lib, "ADL2_Main_Control_Destroy");
@@ -12494,11 +12879,13 @@ namespace DynamicIslandWin
             catch { _pdhGpuReady = false; }
         }
 
+        private IntPtr _pdhReusableBuf = IntPtr.Zero;
+        private int _pdhReusableBufCap = 0;
+
         private bool TrySamplePdhGpuLoad(out int loadPct)
         {
             loadPct = 0;
             if (!_pdhGpuReady || _pdhGpuQuery == IntPtr.Zero || _pdhGpuCounter == IntPtr.Zero) return false;
-            IntPtr buf = IntPtr.Zero;
             try
             {
                 if (PdhCollectQueryData(_pdhGpuQuery) != 0) return false;
@@ -12506,15 +12893,21 @@ namespace DynamicIslandWin
                 uint status = PdhGetFormattedCounterArrayW(_pdhGpuCounter, 0x00000200u /* PDH_FMT_DOUBLE */, ref bufSz, ref itemCnt, IntPtr.Zero);
                 if (status != 0x800007D2u /* PDH_MORE_DATA */ || bufSz == 0 || itemCnt == 0) return false;
 
-                buf = Marshal.AllocHGlobal((int)bufSz);
-                status = PdhGetFormattedCounterArrayW(_pdhGpuCounter, 0x00000200u, ref bufSz, ref itemCnt, buf);
+                if ((int)bufSz > _pdhReusableBufCap || _pdhReusableBuf == IntPtr.Zero)
+                {
+                    if (_pdhReusableBuf != IntPtr.Zero) Marshal.FreeHGlobal(_pdhReusableBuf);
+                    int nextCap = Math.Max((int)bufSz, 4096);
+                    _pdhReusableBuf = Marshal.AllocHGlobal(nextCap);
+                    _pdhReusableBufCap = nextCap;
+                }
+                status = PdhGetFormattedCounterArrayW(_pdhGpuCounter, 0x00000200u, ref bufSz, ref itemCnt, _pdhReusableBuf);
                 if (status != 0) return false;
 
                 double sum = 0.0;
                 int stride = Marshal.SizeOf(typeof(PDH_FMT_COUNTERVALUE_ITEM_64));
                 for (uint i = 0; i < itemCnt; i++)
                 {
-                    IntPtr ptr = new IntPtr(buf.ToInt64() + (long)i * stride);
+                    IntPtr ptr = new IntPtr(_pdhReusableBuf.ToInt64() + (long)i * stride);
                     var item = (PDH_FMT_COUNTERVALUE_ITEM_64)Marshal.PtrToStructure(ptr, typeof(PDH_FMT_COUNTERVALUE_ITEM_64));
                     if (item.CStatus == 0 && !double.IsNaN(item.doubleValue) && item.doubleValue > 0.0)
                         sum += item.doubleValue;
@@ -12523,7 +12916,6 @@ namespace DynamicIslandWin
                 return true;
             }
             catch { return false; }
-            finally { if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf); }
         }
 
         private bool TryReadWmiHardwareMonitorCpuTemp(string wmiNamespace, out int tempC)
@@ -12640,7 +13032,7 @@ namespace DynamicIslandWin
                 return;
             }
             if (_cpuTempMode == 0) return;
-            if (unchecked(nowTick - _lastCpuTempTick) < 2000) return;
+            if (unchecked(nowTick - _lastCpuTempTick) < 5000) return;
             _lastCpuTempTick = nowTick;
 
             int t = 0;
@@ -12681,27 +13073,34 @@ namespace DynamicIslandWin
             SampleHardwareSensorsCore(Environment.TickCount, false);
         }
 
-        private void SampleHardwareSensorsCore(int nowTick, bool allowPing)
+        private void SamplePingUnlocked(int nowTick)
+        {
+            if (_disposed || unchecked(nowTick - _lastPingTick) < 3000) return;
+            _lastPingTick = nowTick;
+            lock (_pingLock)
+            {
+                if (_disposed) return;
+                try
+                {
+                    if (_pingClient == null) _pingClient = new Ping();
+                    PingReply rep = _pingClient.Send("1.1.1.1", 450);
+                    if (rep != null && rep.Status == IPStatus.Success)
+                        PingMs = (int)Math.Max(1, Math.Min(999, rep.RoundtripTime));
+                    else
+                        PingMs = 0;
+                }
+                catch
+                {
+                    PingMs = 0;
+                }
+            }
+        }
+
+        private void SampleHardwareSensorsCore(int nowTick, bool allowPing, bool allowCpuTemp = true)
         {
             if (_disposed) return;
 
-            // 1) Network ping (separate 3000ms cadence so ICMP never stalls 1s GPU/CPU sensor updates)
-            if (allowPing && unchecked(nowTick - _lastPingTick) >= 3000)
-            {
-                _lastPingTick = nowTick;
-                try
-                {
-                    using (var ping = new Ping())
-                    {
-                        PingReply rep = ping.Send("1.1.1.1", 450);
-                        if (rep != null && rep.Status == IPStatus.Success)
-                            PingMs = (int)Math.Max(1, Math.Min(999, rep.RoundtripTime));
-                    }
-                }
-                catch { }
-            }
-
-            // 2) GPU load & temperature from REAL hardware APIs: NVML (NVIDIA) -> ADL2 (AMD) -> Windows PDH GPU Engine (Intel/Any)
+            // 1) GPU load & temperature from REAL hardware APIs: NVML (NVIDIA) -> ADL2 (AMD) -> Windows PDH GPU Engine (Intel/Any)
             bool gotGpuLoad = false;
             bool gotGpuTemp = false;
 
@@ -12753,11 +13152,12 @@ namespace DynamicIslandWin
             HasRealGpuTemp = gotGpuTemp;
             if (!gotGpuTemp) GpuTempC = -1;
 
-            // 3) Real hardware CPU temperature ONLY (never fabricated from CPU %)
-            SampleRealCpuTempIfAvailable(nowTick);
+            // 2) Real hardware CPU temperature ONLY (never fabricated from CPU %)
+            if (allowCpuTemp)
+                SampleRealCpuTempIfAvailable(nowTick);
         }
 
-        public void SampleAsyncIfNeeded(int currentCpuLoad, bool gameMode = false)
+        public void SampleAsyncIfNeeded(int currentCpuLoad, bool gameMode = false, bool allowPing = true, bool allowCpuTemp = true)
         {
             if (_disposed) return;
             CpuLoadPct = Math.Max(0, Math.Min(100, currentCpuLoad));
@@ -12779,11 +13179,15 @@ namespace DynamicIslandWin
             {
                 try
                 {
+                    int tNow = Environment.TickCount;
                     lock (_sensorLock)
                     {
                         if (_disposed) return;
-                        SampleHardwareSensorsCore(Environment.TickCount, true);
+                        SampleHardwareSensorsCore(tNow, false, allowCpuTemp);
                     }
+                    // Run ICMP ping strictly outside _sensorLock so offline timeouts never block sensors or Dispose()
+                    if (allowPing && !_disposed)
+                        SamplePingUnlocked(tNow);
                 }
                 catch { }
                 finally
@@ -12863,30 +13267,85 @@ namespace DynamicIslandWin
             }
         }
 
+        public void ResetGpuBackends()
+        {
+            lock (_sensorLock)
+            {
+                CleanupGpuBackendsLocked();
+                _nvmlTried = false;
+                _adlTried = false;
+                _pdhGpuTried = false;
+                _pdhGpuReady = false;
+                GpuBackendName = "None";
+            }
+        }
+
+        private void CleanupGpuBackendsLocked()
+        {
+            try
+            {
+                if (_nvmlReady && _nvmlShutdown != null)
+                    _nvmlShutdown();
+            }
+            catch { }
+            _nvmlReady = false;
+            _nvmlDevice = IntPtr.Zero;
+            _nvmlShutdown = null;
+            _nvmlGetUtil = null;
+            _nvmlGetTemp = null;
+            if (_nvmlModule != IntPtr.Zero)
+            {
+                try { FreeLibrary(_nvmlModule); } catch { }
+                _nvmlModule = IntPtr.Zero;
+            }
+
+            try
+            {
+                if (_adlCtx != IntPtr.Zero && _adlDestroy != null)
+                {
+                    _adlDestroy(_adlCtx);
+                    _adlCtx = IntPtr.Zero;
+                }
+            }
+            catch { }
+            _adlReady = false;
+            _adlDestroy = null;
+            _adlOd5Temp = null;
+            _adlOd5Act = null;
+            _adlOdnTemp = null;
+            _adlOdnPerf = null;
+            _adlPmLogGet = null;
+            if (_adlModule != IntPtr.Zero)
+            {
+                try { FreeLibrary(_adlModule); } catch { }
+                _adlModule = IntPtr.Zero;
+            }
+
+            try
+            {
+                if (_pdhGpuQuery != IntPtr.Zero)
+                {
+                    PdhCloseQuery(_pdhGpuQuery);
+                    _pdhGpuQuery = IntPtr.Zero;
+                    _pdhGpuCounter = IntPtr.Zero;
+                }
+            }
+            catch { }
+            _pdhGpuReady = false;
+            if (_pdhReusableBuf != IntPtr.Zero)
+            {
+                try { Marshal.FreeHGlobal(_pdhReusableBuf); } catch { }
+                _pdhReusableBuf = IntPtr.Zero;
+                _pdhReusableBufCap = 0;
+            }
+        }
+
         public void Dispose()
         {
             _disposed = true;
             lock (_sensorLock)
             {
-                try
-                {
-                    if (_adlCtx != IntPtr.Zero && _adlDestroy != null)
-                    {
-                        _adlDestroy(_adlCtx);
-                        _adlCtx = IntPtr.Zero;
-                    }
-                }
-                catch { }
-                try
-                {
-                    if (_pdhGpuQuery != IntPtr.Zero)
-                    {
-                        PdhCloseQuery(_pdhGpuQuery);
-                        _pdhGpuQuery = IntPtr.Zero;
-                        _pdhGpuCounter = IntPtr.Zero;
-                    }
-                }
-                catch { }
+                CleanupGpuBackendsLocked();
                 try
                 {
                     if (_pdhCpuTempCounter != null)
@@ -12896,6 +13355,14 @@ namespace DynamicIslandWin
                     }
                 }
                 catch { }
+            }
+            lock (_pingLock)
+            {
+                if (_pingClient != null)
+                {
+                    try { _pingClient.Dispose(); } catch { }
+                    _pingClient = null;
+                }
             }
         }
     }
@@ -12949,6 +13416,7 @@ namespace DynamicIslandWin
         public Bitmap Thumbnail = null;
         public string ContentHash = "";
         public DateTime CapturedAt = DateTime.Now;
+        public bool IsPinned = false;
 
         public void Dispose()
         {
@@ -12961,12 +13429,21 @@ namespace DynamicIslandWin
         public const int MaxItems = 5;
         private readonly object _lock = new object();
         private readonly List<ClipboardShelfItem> _items = new List<ClipboardShelfItem>();
+        private readonly string _pinsFilePath;
         private readonly uint[] _sensitiveFormatIds;
         private readonly uint _canIncludeHistoryFormatId;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private long _suppressUntilMs = -1;
         private string _lastCopiedFeedbackId = "";
         private long _copiedFeedbackUntilMs = -1;
+
+        public static string GetDefaultPinsPath()
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string dir = Path.Combine(appData, "DynamicIslandWin");
+            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
+            return Path.Combine(dir, "clipboard_pins.json");
+        }
 
         private static readonly string[] SensitiveFormatNames = new string[]
         {
@@ -12977,8 +13454,11 @@ namespace DynamicIslandWin
             "KeePassClipboardFormat"
         };
 
-        public ClipboardShelfManager()
+        public ClipboardShelfManager() : this(null) { }
+
+        public ClipboardShelfManager(string pinsFilePath)
         {
+            _pinsFilePath = pinsFilePath;
             var ids = new List<uint>();
             foreach (string fn in SensitiveFormatNames)
             {
@@ -12992,6 +13472,170 @@ namespace DynamicIslandWin
             _sensitiveFormatIds = ids.ToArray();
             try { _canIncludeHistoryFormatId = NativeWin32.RegisterClipboardFormat("CanIncludeInClipboardHistory"); }
             catch { _canIncludeHistoryFormatId = 0; }
+            if (!string.IsNullOrEmpty(_pinsFilePath))
+                LoadPinnedSnippetsSync();
+        }
+
+        public sealed class PinnedClipDto
+        {
+            public string text { get; set; }
+        }
+
+        private readonly object _pinsIoLock = new object();
+
+        public void LoadPinnedSnippetsSync()
+        {
+            string path = string.IsNullOrEmpty(_pinsFilePath) ? GetDefaultPinsPath() : _pinsFilePath;
+            try
+            {
+                if (!File.Exists(path)) return;
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                var ser = new JavaScriptSerializer();
+                var loaded = ser.Deserialize<List<PinnedClipDto>>(json);
+                if (loaded == null) return;
+                lock (_lock)
+                {
+                    for (int i = loaded.Count - 1; i >= 0; i--)
+                    {
+                        var dto = loaded[i];
+                        if (dto == null || string.IsNullOrWhiteSpace(dto.text)) continue;
+                        string text = dto.text;
+                        string hash = HashString(text);
+                        bool dup = false;
+                        for (int j = 0; j < _items.Count; j++)
+                            if (string.Equals(_items[j].ContentHash, hash, StringComparison.Ordinal)) { _items[j].IsPinned = true; dup = true; break; }
+                        if (dup) continue;
+                        string oneLine = text.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ").Replace("\t", " ").Trim();
+                        while (oneLine.Contains("  ")) oneLine = oneLine.Replace("  ", " ");
+                        if (oneLine.Length > 72) oneLine = oneLine.Substring(0, 72) + "…";
+                        _items.Insert(0, new ClipboardShelfItem
+                        {
+                            IsImage = false,
+                            Text = text,
+                            PreviewText = oneLine,
+                            ContentHash = hash,
+                            CapturedAt = DateTime.Now,
+                            IsPinned = true
+                        });
+                    }
+                    ReorderPinnedFirstLocked();
+                }
+            }
+            catch { }
+        }
+
+        public void SavePinnedSnippetsSync()
+        {
+            string path = string.IsNullOrEmpty(_pinsFilePath) ? GetDefaultPinsPath() : _pinsFilePath;
+            lock (_pinsIoLock)
+            {
+                try
+                {
+                    var pins = new List<PinnedClipDto>();
+                    lock (_lock)
+                    {
+                        for (int i = 0; i < _items.Count; i++)
+                        {
+                            var it = _items[i];
+                            if (it != null && it.IsPinned && !it.IsImage && !string.IsNullOrWhiteSpace(it.Text))
+                                pins.Add(new PinnedClipDto { text = it.Text });
+                        }
+                    }
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    var ser = new JavaScriptSerializer();
+                    string json = ser.Serialize(pins);
+                    string tmp = path + ".tmp";
+                    File.WriteAllText(tmp, json, Encoding.UTF8);
+                    if (File.Exists(path)) { try { File.Replace(tmp, path, null); return; } catch { } try { File.Delete(path); } catch { } }
+                    File.Move(tmp, path);
+                }
+                catch { }
+            }
+        }
+
+        private void ReorderPinnedFirstLocked()
+        {
+            var pinned = new List<ClipboardShelfItem>(_items.Count);
+            var normal = new List<ClipboardShelfItem>(_items.Count);
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].IsPinned) pinned.Add(_items[i]);
+                else normal.Add(_items[i]);
+            }
+            _items.Clear();
+            _items.AddRange(pinned);
+            _items.AddRange(normal);
+        }
+
+        private void EnforceCapPreservingPinsLocked()
+        {
+            while (_items.Count > MaxItems)
+            {
+                int evictIdx = -1;
+                for (int i = _items.Count - 1; i >= 0; i--)
+                {
+                    if (!_items[i].IsPinned) { evictIdx = i; break; }
+                }
+                if (evictIdx < 0) break; // all slots pinned — never silently delete pins
+                var old = _items[evictIdx];
+                _items.RemoveAt(evictIdx);
+                if (old != null && old.Thumbnail != null)
+                {
+                    DeferredBitmapDisposer.Retire(old.Thumbnail);
+                    old.Thumbnail = null;
+                }
+            }
+        }
+
+        public bool TogglePin(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            bool changed = false;
+            bool isText = false;
+            lock (_lock)
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    if (string.Equals(_items[i].Id, id, StringComparison.Ordinal))
+                    {
+                        _items[i].IsPinned = !_items[i].IsPinned;
+                        isText = !_items[i].IsImage;
+                        ReorderPinnedFirstLocked();
+                        EnforceCapPreservingPinsLocked();
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed && isText && !string.IsNullOrEmpty(_pinsFilePath))
+                ThreadPool.QueueUserWorkItem(_ => SavePinnedSnippetsSync());
+            return changed;
+        }
+
+        public bool RemoveItem(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            bool removed = false;
+            bool wasPinnedText = false;
+            lock (_lock)
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    if (string.Equals(_items[i].Id, id, StringComparison.Ordinal))
+                    {
+                        var old = _items[i];
+                        wasPinnedText = old.IsPinned && !old.IsImage;
+                        _items.RemoveAt(i);
+                        if (old.Thumbnail != null) { DeferredBitmapDisposer.Retire(old.Thumbnail); old.Thumbnail = null; }
+                        removed = true;
+                        break;
+                    }
+                }
+            }
+            if (removed && wasPinnedText && !string.IsNullOrEmpty(_pinsFilePath))
+                ThreadPool.QueueUserWorkItem(_ => SavePinnedSnippetsSync());
+            return removed;
         }
 
         public static bool IsSensitiveFormatName(string formatName)
@@ -13156,6 +13800,46 @@ namespace DynamicIslandWin
             return false;
         }
 
+        public bool CaptureExternalBitmap(Bitmap srcBmp)
+        {
+            if (srcBmp == null) return false;
+            if (_suppressUntilMs > 0 && _clock.ElapsedMilliseconds < _suppressUntilMs)
+                return false;
+            int w = srcBmp.Width;
+            int h = srcBmp.Height;
+            if (w <= 0 || h <= 0 || (long)w * h > 4000L * 4000L) return false;
+            Bitmap thumb = null;
+            bool thumbTransferred = false;
+            try
+            {
+                thumb = new Bitmap(36, 36, PixelFormat.Format32bppPArgb);
+                using (Graphics g = Graphics.FromImage(thumb))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.DrawImage(srcBmp, new Rectangle(0, 0, 36, 36));
+                }
+                byte[] pngBytes;
+                using (var ms = new MemoryStream())
+                {
+                    srcBmp.Save(ms, ImageFormat.Png);
+                    pngBytes = ms.ToArray();
+                }
+                if (pngBytes.Length <= 6 * 1024 * 1024)
+                {
+                    AddImageEntry(pngBytes, thumb, w, h);
+                    thumbTransferred = true;
+                    return true;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (!thumbTransferred && thumb != null) { try { thumb.Dispose(); } catch { } }
+            }
+            return false;
+        }
+
         public bool AddTextEntry(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return false;
@@ -13188,12 +13872,8 @@ namespace DynamicIslandWin
                     ContentHash = hash,
                     CapturedAt = DateTime.Now
                 });
-                while (_items.Count > MaxItems)
-                {
-                    var old = _items[_items.Count - 1];
-                    _items.RemoveAt(_items.Count - 1);
-                    old.Dispose();
-                }
+                ReorderPinnedFirstLocked();
+                EnforceCapPreservingPinsLocked();
             }
             return true;
         }
@@ -13207,10 +13887,11 @@ namespace DynamicIslandWin
                 {
                     if (string.Equals(_items[i].ContentHash, hash, StringComparison.Ordinal))
                     {
-                        thumb.Dispose();
+                        DeferredBitmapDisposer.Retire(thumb);
                         var existing = _items[i];
                         existing.CapturedAt = DateTime.Now;
                         if (i > 0) { _items.RemoveAt(i); _items.Insert(0, existing); }
+                        ReorderPinnedFirstLocked();
                         return true;
                     }
                 }
@@ -13223,12 +13904,8 @@ namespace DynamicIslandWin
                     ContentHash = hash,
                     CapturedAt = DateTime.Now
                 });
-                while (_items.Count > MaxItems)
-                {
-                    var old = _items[_items.Count - 1];
-                    _items.RemoveAt(_items.Count - 1);
-                    old.Dispose();
-                }
+                ReorderPinnedFirstLocked();
+                EnforceCapPreservingPinsLocked();
             }
             return true;
         }
@@ -13263,6 +13940,74 @@ namespace DynamicIslandWin
             catch { return false; }
         }
 
+        public void RestoreToClipboardAsync(ClipboardShelfItem item, Control invoker, Action<bool> onComplete)
+        {
+            if (item == null)
+            {
+                if (onComplete != null) onComplete(false);
+                return;
+            }
+            if (!item.IsImage)
+            {
+                bool ok = RestoreToClipboard(item);
+                if (onComplete != null) onComplete(ok);
+                return;
+            }
+            byte[] pngBytes = item.ImagePngBytes;
+            if (pngBytes == null || pngBytes.Length == 0 || invoker == null || invoker.IsDisposed || !invoker.IsHandleCreated)
+            {
+                if (onComplete != null) onComplete(false);
+                return;
+            }
+            _suppressUntilMs = _clock.ElapsedMilliseconds + 1200;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Bitmap decoded = null;
+                try
+                {
+                    using (var ms = new MemoryStream(pngBytes))
+                    using (var img = Image.FromStream(ms))
+                    {
+                        decoded = new Bitmap(img);
+                    }
+                }
+                catch { decoded = null; }
+
+                if (decoded == null || invoker.IsDisposed || !invoker.IsHandleCreated)
+                {
+                    if (decoded != null) { try { decoded.Dispose(); } catch { } }
+                    try { if (!invoker.IsDisposed && invoker.IsHandleCreated && onComplete != null) invoker.BeginInvoke((MethodInvoker)delegate { onComplete(false); }); } catch { }
+                    return;
+                }
+
+                try
+                {
+                    invoker.BeginInvoke((MethodInvoker)delegate
+                    {
+                        bool ok = false;
+                        try
+                        {
+                            _suppressUntilMs = _clock.ElapsedMilliseconds + 750;
+                            Clipboard.SetImage(decoded);
+                            lock (_lock)
+                            {
+                                _lastCopiedFeedbackId = item.Id;
+                                _copiedFeedbackUntilMs = _clock.ElapsedMilliseconds + 1400;
+                            }
+                            ok = true;
+                        }
+                        catch { ok = false; }
+                        finally { try { decoded.Dispose(); } catch { } }
+                        if (onComplete != null) onComplete(ok);
+                    });
+                }
+                catch
+                {
+                    try { decoded.Dispose(); } catch { }
+                }
+            });
+        }
+
         public bool HasActiveCopiedFeedback()
         {
             lock (_lock)
@@ -13294,17 +14039,28 @@ namespace DynamicIslandWin
             lock (_lock) { return new List<ClipboardShelfItem>(_items); }
         }
 
-        public void ClearAll()
+        public void ClearAll(bool includePinned = false)
         {
             lock (_lock)
             {
-                for (int i = 0; i < _items.Count; i++) _items[i].Dispose();
-                _items.Clear();
+                for (int i = _items.Count - 1; i >= 0; i--)
+                {
+                    if (includePinned || !_items[i].IsPinned)
+                    {
+                        var old = _items[i];
+                        _items.RemoveAt(i);
+                        if (old != null && old.Thumbnail != null)
+                        {
+                            DeferredBitmapDisposer.Retire(old.Thumbnail);
+                            old.Thumbnail = null;
+                        }
+                    }
+                }
                 _lastCopiedFeedbackId = "";
             }
         }
 
-        public void Dispose() { ClearAll(); }
+        public void Dispose() { ClearAll(true); }
     }
 
     public sealed class QuickNoteItem
@@ -13317,7 +14073,7 @@ namespace DynamicIslandWin
 
     public sealed class QuickNotesStore
     {
-        public const int MaxNotes = 6;
+        public const int MaxNotes = 20;
         private readonly object _lock = new object();
         private readonly string _filePath;
         private readonly List<QuickNoteItem> _notes = new List<QuickNoteItem>();
@@ -13407,15 +14163,73 @@ namespace DynamicIslandWin
         {
             string clean = (text ?? "").Trim();
             if (string.IsNullOrEmpty(clean)) return false;
-            if (clean.Length > 120) clean = clean.Substring(0, 120);
+            if (clean.Length > 140) clean = clean.Substring(0, 140);
             lock (_lock)
             {
-                while (_notes.Count >= MaxNotes)
-                    _notes.RemoveAt(_notes.Count - 1);
+                if (_notes.Count >= MaxNotes)
+                    return false;
                 _notes.Insert(0, new QuickNoteItem { id = Guid.NewGuid().ToString("N"), text = clean, done = false });
             }
             SaveAsync();
             return true;
+        }
+
+        public bool EditNote(int index, string newText)
+        {
+            string clean = (newText ?? "").Trim();
+            if (string.IsNullOrEmpty(clean)) return false;
+            if (clean.Length > 140) clean = clean.Substring(0, 140);
+            lock (_lock)
+            {
+                if (index < 0 || index >= _notes.Count) return false;
+                _notes[index].text = clean;
+            }
+            SaveAsync();
+            return true;
+        }
+
+        public bool MoveToTop(int index)
+        {
+            lock (_lock)
+            {
+                if (index <= 0 || index >= _notes.Count) return false;
+                var item = _notes[index];
+                _notes.RemoveAt(index);
+                _notes.Insert(0, item);
+            }
+            SaveAsync();
+            return true;
+        }
+
+        public int ClearCompleted()
+        {
+            int removed = 0;
+            lock (_lock)
+            {
+                for (int i = _notes.Count - 1; i >= 0; i--)
+                {
+                    if (_notes[i].done)
+                    {
+                        _notes.RemoveAt(i);
+                        removed++;
+                    }
+                }
+            }
+            if (removed > 0) SaveAsync();
+            return removed;
+        }
+
+        public int CompletedCount
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    int c = 0;
+                    for (int i = 0; i < _notes.Count; i++) if (_notes[i].done) c++;
+                    return c;
+                }
+            }
         }
 
         public bool ToggleDone(int index)
@@ -13499,6 +14313,25 @@ namespace DynamicIslandWin
             }
         }
 
+        public bool HasActiveDownloads
+        {
+            get
+            {
+                if (!_enabled) return false;
+                lock (_lock) { return _active.Count > 0; }
+            }
+        }
+
+        public bool HasCompletedToast
+        {
+            get
+            {
+                if (!_enabled) return false;
+                long now = _clock.ElapsedMilliseconds;
+                lock (_lock) { return _completedUntilMs > 0 && now < _completedUntilMs; }
+            }
+        }
+
         public static bool IsTempDownloadFile(string fileNameOrPath)
         {
             if (string.IsNullOrWhiteSpace(fileNameOrPath)) return false;
@@ -13506,7 +14339,10 @@ namespace DynamicIslandWin
             return low.EndsWith(".crdownload", StringComparison.Ordinal) ||
                    low.EndsWith(".part", StringComparison.Ordinal) ||
                    low.EndsWith(".tmp", StringComparison.Ordinal) ||
-                   low.EndsWith(".opdownload", StringComparison.Ordinal);
+                   low.EndsWith(".opdownload", StringComparison.Ordinal) ||
+                   low.EndsWith(".!qb", StringComparison.Ordinal) ||
+                   low.EndsWith(".bc!", StringComparison.Ordinal) ||
+                   low.EndsWith(".aria2", StringComparison.Ordinal);
         }
 
         public static string BuildExplorerSelectArgs(string fullFilePath)
@@ -13546,12 +14382,24 @@ namespace DynamicIslandWin
                 {
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite,
                     IncludeSubdirectories = false,
-                    InternalBufferSize = 16384
+                    InternalBufferSize = 32768
                 };
                 fsw.Created += (s, e) => OnFsActivity(e.FullPath);
                 fsw.Changed += (s, e) => OnFsActivity(e.FullPath);
                 fsw.Deleted += (s, e) => OnFsDeleted(e.FullPath);
                 fsw.Renamed += (s, e) => OnFsRenamed(e.OldFullPath, e.FullPath);
+                fsw.Error += (s, e) =>
+                {
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try
+                        {
+                            Thread.Sleep(2000);
+                            if (_enabled) StartWatcher();
+                        }
+                        catch { }
+                    });
+                };
                 fsw.EnableRaisingEvents = true;
                 _watcher = fsw;
             }
@@ -13904,6 +14752,9 @@ namespace DynamicIslandWin
             return "🎧 " + name + " — подключено";
         }
 
+        private static readonly StringBuilder _fgClsSb = new StringBuilder(64);
+        private static readonly Dictionary<int, string> _langTagCache = new Dictionary<int, string>();
+
         private static uint ResolveEffectiveForegroundThreadId(IntPtr fg)
         {
             if (fg == IntPtr.Zero) return 0;
@@ -13913,9 +14764,9 @@ namespace DynamicIslandWin
             try
             {
                 // UWP ApplicationFrameWindow hosts the real CoreWindow on a child thread
-                var clsSb = new StringBuilder(64);
-                NativeWin32.GetClassName(fg, clsSb, clsSb.Capacity);
-                string cls = clsSb.ToString();
+                _fgClsSb.Length = 0;
+                NativeWin32.GetClassName(fg, _fgClsSb, _fgClsSb.Capacity);
+                string cls = _fgClsSb.ToString();
                 if (string.Equals(cls, "ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase))
                 {
                     uint childTid = 0;
@@ -13964,7 +14815,12 @@ namespace DynamicIslandWin
                 int langId = unchecked((int)(long)hkl) & 0xFFFF;
                 if (langId != 0)
                 {
-                    string tag = System.Globalization.CultureInfo.GetCultureInfo(langId).TwoLetterISOLanguageName.ToUpperInvariant();
+                    string tag;
+                    if (!_langTagCache.TryGetValue(langId, out tag))
+                    {
+                        tag = System.Globalization.CultureInfo.GetCultureInfo(langId).TwoLetterISOLanguageName.ToUpperInvariant();
+                        _langTagCache[langId] = tag;
+                    }
                     if (!_hasInitLang)
                     {
                         _hasInitLang = true;
@@ -14081,6 +14937,60 @@ namespace DynamicIslandWin
             return result;
         }
 
+        private readonly HashSet<string> _btLowBatteryAlerted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public bool HasConnectedBluetoothDevices
+        {
+            get { lock (_btLock) { return _knownBtDevices != null && _knownBtDevices.Count > 0; } }
+        }
+
+        public static string EvaluateLowBatteryAlert(string deviceName, int batteryPct, HashSet<string> alertedSet)
+        {
+            if (string.IsNullOrWhiteSpace(deviceName) || batteryPct < 0 || alertedSet == null) return null;
+            if (batteryPct <= 15)
+            {
+                if (alertedSet.Add(deviceName))
+                    return string.Format("🎧 {0} • {1}% (низкий заряд)", deviceName, batteryPct);
+            }
+            else if (batteryPct >= 25)
+            {
+                alertedSet.Remove(deviceName);
+            }
+            return null;
+        }
+
+        public void PollConnectedBluetoothBatteryAsync(bool enabled, Action<string> onLowBatteryPill)
+        {
+            if (!enabled || !HasConnectedBluetoothDevices) return;
+            if (Interlocked.CompareExchange(ref _btScanInFlight, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var current = ScanPresentBluetoothDevices();
+                    string lowPill = null;
+                    lock (_btLock)
+                    {
+                        var disconnected = new List<string>();
+                        foreach (string name in _btLowBatteryAlerted)
+                            if (!current.ContainsKey(name)) disconnected.Add(name);
+                        for (int i = 0; i < disconnected.Count; i++) _btLowBatteryAlerted.Remove(disconnected[i]);
+
+                        foreach (var kv in current)
+                        {
+                            string candidate = EvaluateLowBatteryAlert(kv.Key, kv.Value, _btLowBatteryAlerted);
+                            if (!string.IsNullOrEmpty(candidate) && lowPill == null) lowPill = candidate;
+                        }
+                        _knownBtDevices = current;
+                    }
+                    if (!string.IsNullOrEmpty(lowPill) && onLowBatteryPill != null)
+                        onLowBatteryPill(lowPill);
+                }
+                catch { }
+                finally { Interlocked.Exchange(ref _btScanInFlight, 0); }
+            });
+        }
+
         public void TriggerBluetoothScanAsync(bool enabled, Action<string> onPill)
         {
             if (!enabled) return;
@@ -14163,12 +15073,18 @@ namespace DynamicIslandWin
             { "tslgame.exe", PresetShooter }, { "escapefromtarkov.exe", PresetShooter }, { "rainbowsix.exe", PresetShooter },
             { "deadlock.exe", PresetShooter }, { "bf2042.exe", PresetShooter }, { "helldivers2.exe", PresetShooter },
             { "rustclient.exe", PresetShooter }, { "marvel-win64-shipping.exe", PresetShooter }, { "pubg.exe", PresetShooter },
+            { "aces.exe", PresetShooter }, { "worldoftanks.exe", PresetShooter }, { "warframe.x64.exe", PresetShooter },
+            { "destiny2.exe", PresetShooter }, { "discovery.exe", PresetShooter }, { "robloxplayerbeta.exe", PresetShooter },
+            { "wow.exe", PresetShooter }, { "ffxiv_dx11.exe", PresetShooter }, { "pathofexile.exe", PresetShooter },
+            { "pathofexilesteam.exe", PresetShooter }, { "javaw.exe", PresetShooter },
             // Single-player / Story
             { "cyberpunk2077.exe", PresetSingle }, { "witcher3.exe", PresetSingle }, { "eldenring.exe", PresetSingle },
             { "rdr2.exe", PresetSingle }, { "gta5.exe", PresetSingle }, { "bg3.exe", PresetSingle },
             { "bg3_dx11.exe", PresetSingle }, { "starfield.exe", PresetSingle }, { "gow.exe", PresetSingle },
             { "hogwartslegacy.exe", PresetSingle }, { "alanwake2.exe", PresetSingle }, { "tlou-i.exe", PresetSingle },
-            { "spider-man.exe", PresetSingle }, { "stalker2-win64-shipping.exe", PresetSingle }, { "skyrimse.exe", PresetSingle }
+            { "spider-man.exe", PresetSingle }, { "stalker2-win64-shipping.exe", PresetSingle }, { "skyrimse.exe", PresetSingle },
+            { "genshinimpact.exe", PresetSingle }, { "starrail.exe", PresetSingle }, { "zenlesszonezero.exe", PresetSingle },
+            { "client-win64-shipping.exe", PresetSingle }
         };
 
         public static string NormalizeExeName(string exeNameOrPath)
@@ -14485,7 +15401,9 @@ namespace DynamicIslandWin
         [DllImport("advapi32.dll")]
         private static extern uint CloseTrace(ulong traceHandle);
 
-        public static bool IsProcessElevated()
+        private static readonly bool _cachedIsElevated = ComputeIsProcessElevated();
+
+        private static bool ComputeIsProcessElevated()
         {
             try
             {
@@ -14496,6 +15414,11 @@ namespace DynamicIslandWin
                 }
             }
             catch { return false; }
+        }
+
+        public static bool IsProcessElevated()
+        {
+            return _cachedIsElevated;
         }
 
         private readonly bool _isAdmin = IsProcessElevated() && IntPtr.Size == 8;
@@ -14627,9 +15550,18 @@ namespace DynamicIslandWin
                 catch { }
                 finally
                 {
-                    if (localTrace != 0)
+                    ulong toClose = 0;
+                    lock (_syncLock)
                     {
-                        try { CloseTrace(localTrace); } catch { }
+                        if (localTrace != 0 && _traceHandle == localTrace)
+                        {
+                            _traceHandle = 0;
+                            toClose = localTrace;
+                        }
+                    }
+                    if (toClose != 0)
+                    {
+                        try { CloseTrace(toClose); } catch { }
                     }
                     if (localSession != 0)
                     {
@@ -14915,6 +15847,12 @@ namespace DynamicIslandWin
             StartHooks(attachUiHook);
         }
 
+        public void RestartWatchers()
+        {
+            if (!_enabled || _disposed) return;
+            StartHooks(_uiHookAttached);
+        }
+
         private void StartHooks(bool attachUiHook)
         {
             StopHooks();
@@ -14932,10 +15870,22 @@ namespace DynamicIslandWin
                     {
                         NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
                         IncludeSubdirectories = false,
-                        InternalBufferSize = 8192
+                        InternalBufferSize = 32768
                     };
                     fsw.Changed += (s, e) => ScheduleWalScan(walPath);
                     fsw.Created += (s, e) => ScheduleWalScan(walPath);
+                    fsw.Error += (s, e) =>
+                    {
+                        ThreadPool.QueueUserWorkItem(_ =>
+                        {
+                            try
+                            {
+                                Thread.Sleep(2000);
+                                if (_enabled && !_disposed) StartHooks(_uiHookAttached);
+                            }
+                            catch { }
+                        });
+                    };
                     fsw.EnableRaisingEvents = true;
                     _walWatcher = fsw;
                 }
@@ -15135,7 +16085,8 @@ namespace DynamicIslandWin
                 string cls = clsSb.ToString();
                 bool maybeToast = cls.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) ||
                                   cls.IndexOf("Qt", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                  cls.IndexOf("SDL_app", StringComparison.OrdinalIgnoreCase) >= 0;
+                                  cls.IndexOf("SDL_app", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  cls.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (!maybeToast) return;
 
                 IntPtr capHwnd = hwnd;
@@ -15180,9 +16131,10 @@ namespace DynamicIslandWin
                     return;
                 }
 
-                if (pLow.Contains("telegram") || pLow.Contains("ayugram") || pLow.Contains("unigram") || pLow.Contains("steam"))
+                if (pLow.Contains("telegram") || pLow.Contains("ayugram") || pLow.Contains("unigram") || pLow.Contains("steam") || pLow.Contains("discord"))
                 {
-                    string title = string.IsNullOrEmpty(wTitle) ? (pLow.Contains("steam") ? "Steam" : "Новое сообщение") : wTitle;
+                    string fallbackTitle = pLow.Contains("steam") ? "Steam" : (pLow.Contains("discord") ? "Discord" : "Новое сообщение");
+                    string title = string.IsNullOrEmpty(wTitle) ? fallbackTitle : wTitle;
                     EmitIfAllowed(procStem, title, "");
                 }
             }
@@ -15322,10 +16274,57 @@ namespace DynamicIslandWin
         private static DateTime _fxLastAttemptUtc = DateTime.MinValue;
         private static string _fxLastSource = "Fallback";
         private static int _fxFetchInFlight = 0;
+        private static readonly object _histLock = new object();
+        private static readonly List<string> _sessionHistory = new List<string>();
+        private static double _lastAnswerVal = 0.0;
+        private static bool _hasLastAnswer = false;
 
         public static event Action OnRatesUpdated;
         public static string LastRatesSource { get { lock (_fxLock) { return _fxLastSource; } } }
         public static DateTime LastRatesUpdatedUtc { get { lock (_fxLock) { return _fxLastFetchUtc; } } }
+
+        public static string FormatFxFreshnessBadge()
+        {
+            string src;
+            DateTime utc;
+            lock (_fxLock) { src = _fxLastSource; utc = _fxLastFetchUtc; }
+            if (utc == DateTime.MinValue || string.Equals(src, "Fallback", StringComparison.OrdinalIgnoreCase))
+                return "Офлайн-кэш";
+            string shortSrc = (src != null && src.IndexOf("CBR", StringComparison.OrdinalIgnoreCase) >= 0) ? "ЦБ РФ" : "Курсы";
+            return shortSrc + " • " + utc.ToLocalTime().ToString("HH:mm");
+        }
+
+        public static void RecordHistory(string expr, string copyVal)
+        {
+            string clean = (expr ?? "").Trim();
+            if (!string.IsNullOrEmpty(copyVal))
+            {
+                double parsed;
+                if (double.TryParse(copyVal.Replace(',', '.'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out parsed) &&
+                    !double.IsNaN(parsed) && !double.IsInfinity(parsed))
+                {
+                    lock (_histLock) { _lastAnswerVal = parsed; _hasLastAnswer = true; }
+                }
+            }
+            if (string.IsNullOrEmpty(clean)) return;
+            lock (_histLock)
+            {
+                for (int i = _sessionHistory.Count - 1; i >= 0; i--)
+                    if (string.Equals(_sessionHistory[i], clean, StringComparison.OrdinalIgnoreCase)) _sessionHistory.RemoveAt(i);
+                _sessionHistory.Insert(0, clean);
+                while (_sessionHistory.Count > 5) _sessionHistory.RemoveAt(_sessionHistory.Count - 1);
+            }
+        }
+
+        public static List<string> GetHistorySnapshot()
+        {
+            lock (_histLock) { return new List<string>(_sessionHistory); }
+        }
+
+        public static void SetLastAnswerForTest(double val)
+        {
+            lock (_histLock) { _lastAnswerVal = val; _hasLastAnswer = true; }
+        }
 
         private static string GetFxCachePath()
         {
@@ -15693,6 +16692,66 @@ namespace DynamicIslandWin
             return Math.Round(val, 4).ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
         }
 
+        private static bool TryEvaluateCompoundCurrency(string s, out string formattedResult, out string copyValue)
+        {
+            formattedResult = "";
+            copyValue = "";
+            string targetCurr = null;
+            string work = s.Trim();
+            var tailM = System.Text.RegularExpressions.Regex.Match(work, @"^(.*?)(?:\s*(?:->|=)\s*|\s+(?:в|to|in)\s+)([a-zA-Zа-яА-ЯёЁ$€₽£¥₸₴]+)\s*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (tailM.Success)
+            {
+                string c = NormalizeCurrency(tailM.Groups[2].Value);
+                if (c != null) { targetCurr = c; work = tailM.Groups[1].Value.Trim(); }
+            }
+            // Replace currency-tagged numbers (e.g. "$25", "50 usd", "20 eur") with their target-currency equivalent
+            bool foundAnyCurr = false;
+            string firstFrom = null;
+            EnsureRatesLoadedAndRefreshAsync();
+            string resolved = System.Text.RegularExpressions.Regex.Replace(
+                work,
+                @"(?:([$€₽£¥₸₴])\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*([a-zA-Zа-яА-ЯёЁ$€₽£¥₸₴]+))",
+                m =>
+                {
+                    string numS = m.Groups[1].Success ? m.Groups[2].Value : m.Groups[3].Value;
+                    string tok = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[4].Value;
+                    string cFrom = NormalizeCurrency(tok);
+                    if (cFrom == null) return m.Value;
+                    double amt;
+                    if (!double.TryParse(numS.Replace(',', '.'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out amt))
+                        return m.Value;
+                    if (firstFrom == null) firstFrom = cFrom;
+                    string cTo = targetCurr ?? (firstFrom == "RUB" ? "USD" : "RUB");
+                    double rFrom, rTo;
+                    lock (_fxLock)
+                    {
+                        if (!_ratesPerUsd.TryGetValue(cFrom, out rFrom)) rFrom = 0;
+                        if (!_ratesPerUsd.TryGetValue(cTo, out rTo)) rTo = 0;
+                    }
+                    if (rFrom <= 0 || rTo <= 0) return m.Value;
+                    foundAnyCurr = true;
+                    double conv = (amt / rFrom) * rTo;
+                    return conv.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                },
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+            if (!foundAnyCurr) return false;
+            string cFinal = targetCurr ?? (firstFrom == "RUB" ? "USD" : "RUB");
+            try
+            {
+                string expr = resolved.Replace(',', '.').Replace("×", "*").Replace("÷", "/").Replace("**", "^").Replace(" ", "");
+                if (expr.Length == 0 || expr.Length > 200) return false;
+                var parser = new MathParser(expr);
+                double val = parser.ParseTop();
+                if (!parser.AtEnd || double.IsNaN(val) || double.IsInfinity(val)) return false;
+                string fNum = Math.Abs(val) < 0.05 ? FormatNumber(val) : Math.Round(val, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                formattedResult = fNum + " " + cFinal;
+                copyValue = fNum;
+                return true;
+            }
+            catch { return false; }
+        }
+
         public static bool TryEvaluate(string input, out string formattedResult, out string copyValue)
         {
             formattedResult = "";
@@ -15700,8 +16759,23 @@ namespace DynamicIslandWin
             if (string.IsNullOrWhiteSpace(input)) return false;
             string s = input.Trim();
 
+            // Substitute 'ans' variable with last computed numeric answer
+            if (s.IndexOf("ans", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                bool hasAns;
+                double ansV;
+                lock (_histLock) { hasAns = _hasLastAnswer; ansV = _lastAnswerVal; }
+                if (hasAns)
+                {
+                    s = System.Text.RegularExpressions.Regex.Replace(
+                        s, @"\bans\b",
+                        ansV.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                }
+            }
+
             var leadSym = System.Text.RegularExpressions.Regex.Match(s, @"^\s*([$€₽£¥₸₴])\s*([-+]?\d+(?:[.,]\d+)?)(.*)$");
-            if (leadSym.Success)
+            if (leadSym.Success && string.IsNullOrWhiteSpace(leadSym.Groups[3].Value) || (leadSym.Success && System.Text.RegularExpressions.Regex.IsMatch(leadSym.Groups[3].Value, @"^\s*(?:->|=|в|to|in)\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
                 s = leadSym.Groups[2].Value + " " + leadSym.Groups[1].Value + leadSym.Groups[3].Value;
 
             var convM = System.Text.RegularExpressions.Regex.Match(
@@ -15766,6 +16840,10 @@ namespace DynamicIslandWin
                     }
                 }
             }
+
+            // Compound currency expressions (e.g., "50 usd + 20 eur", "3 * 15 usd", "$10 + $25 в kzt")
+            if (TryEvaluateCompoundCurrency(s, out formattedResult, out copyValue))
+                return true;
 
             try
             {
@@ -15952,12 +17030,38 @@ namespace DynamicIslandWin
         private bool _sawActiveDownload = false;
         private bool _triggeredByDownload = false;
         private int _idleConfirmStreak = 0;
+        private int _waitNoDownloadTicks = 0;
+        private bool _noDownloadHintEmitted = false;
         private int _remainingSec = 0;
+        private string _actionMode = "Выключение";
 
         public bool IsActive { get { lock (_lock) { return _active; } } }
         public bool IsWaitForDownloads { get { lock (_lock) { return _active && _waitForDownloads; } } }
+        public bool SawActiveDownload { get { lock (_lock) { return _active && _sawActiveDownload; } } }
         public int RemainingSeconds { get { lock (_lock) { return _remainingSec; } } }
         public bool IsWarningPhase { get { lock (_lock) { return _active && !_waitForDownloads && _remainingSec > 0 && _remainingSec <= 60; } } }
+        public string ActionMode
+        {
+            get { lock (_lock) { return _actionMode; } }
+            set
+            {
+                string v = (value == "Сон" || value == "Гибернация") ? value : "Выключение";
+                lock (_lock) { _actionMode = v; }
+            }
+        }
+
+        public bool ConsumeNoDownloadHintIfDue()
+        {
+            lock (_lock)
+            {
+                if (_active && _waitForDownloads && !_sawActiveDownload && !_noDownloadHintEmitted && _waitNoDownloadTicks >= 30)
+                {
+                    _noDownloadHintEmitted = true;
+                    return true;
+                }
+                return false;
+            }
+        }
 
         public void ScheduleMinutes(int minutes)
         {
@@ -15969,6 +17073,8 @@ namespace DynamicIslandWin
                 _sawActiveDownload = false;
                 _triggeredByDownload = false;
                 _idleConfirmStreak = 0;
+                _waitNoDownloadTicks = 0;
+                _noDownloadHintEmitted = false;
                 _remainingSec = mins * 60;
             }
         }
@@ -15982,6 +17088,8 @@ namespace DynamicIslandWin
                 _sawActiveDownload = false;
                 _triggeredByDownload = true;
                 _idleConfirmStreak = 0;
+                _waitNoDownloadTicks = 0;
+                _noDownloadHintEmitted = false;
                 _remainingSec = 0;
             }
         }
@@ -15995,6 +17103,8 @@ namespace DynamicIslandWin
                 _sawActiveDownload = false;
                 _triggeredByDownload = false;
                 _idleConfirmStreak = 0;
+                _waitNoDownloadTicks = 0;
+                _noDownloadHintEmitted = false;
                 _remainingSec = 0;
             }
         }
@@ -16017,6 +17127,7 @@ namespace DynamicIslandWin
                     {
                         _sawActiveDownload = true;
                         _idleConfirmStreak = 0;
+                        _waitNoDownloadTicks = 0;
                         return false;
                     }
                     if (_sawActiveDownload)
@@ -16027,6 +17138,10 @@ namespace DynamicIslandWin
                             _waitForDownloads = false;
                             _remainingSec = 60;
                         }
+                    }
+                    else
+                    {
+                        _waitNoDownloadTicks++;
                     }
                     return false;
                 }
@@ -16048,16 +17163,33 @@ namespace DynamicIslandWin
             }
         }
 
-        public string FormatShortLabel()
+        public string FormatShortLabel(float currentDownMBps = 0f)
         {
             lock (_lock)
             {
                 if (!_active) return "";
-                if (_waitForDownloads) return "Ждёт↓";
+                if (_waitForDownloads)
+                {
+                    if (!_sawActiveDownload) return "Ждёт начала↓";
+                    return currentDownMBps >= 0.15f ? string.Format(System.Globalization.CultureInfo.InvariantCulture, "Активна↓ {0:0.0}М", currentDownMBps) : "Активна↓";
+                }
                 if (_remainingSec <= 60) return _remainingSec + "с";
                 int mins = (_remainingSec + 59) / 60;
                 if (mins >= 60) return (mins / 60) + "ч" + ((mins % 60) > 0 ? ((mins % 60) + "м") : "");
                 return mins + "м";
+            }
+        }
+
+        public void ExecuteConfiguredActionNow()
+        {
+            string mode = ActionMode;
+            if (mode == "Сон" || mode == "Гибернация")
+            {
+                DownloadWatchdogService.ExecutePowerAction(mode);
+            }
+            else
+            {
+                ExecuteShutdownNow();
             }
         }
 
@@ -16095,12 +17227,7 @@ namespace DynamicIslandWin
         private void RetireThumbSafe(Bitmap thumb)
         {
             if (thumb == null) return;
-            _retiredThumbs.Enqueue(thumb);
-            while (_retiredThumbs.Count > 6)
-            {
-                var old = _retiredThumbs.Dequeue();
-                if (old != null) { try { old.Dispose(); } catch { } }
-            }
+            DeferredBitmapDisposer.Retire(thumb);
         }
 
         private void DrainAllRetiredThumbs()
@@ -16110,12 +17237,12 @@ namespace DynamicIslandWin
                 while (_retiredThumbs.Count > 0)
                 {
                     var old = _retiredThumbs.Dequeue();
-                    if (old != null) { try { old.Dispose(); } catch { } }
+                    if (old != null) DeferredBitmapDisposer.Retire(old);
                 }
             }
         }
         private FileSystemWatcher _watcher;
-        private long _lastCaptureTick = 0;
+        private int _lastCaptureTick = 0;
         private long _lastCaptureHash = 0;
         public event Action<string> OnScreenshotCaptured;
 
@@ -16164,21 +17291,42 @@ namespace DynamicIslandWin
         {
             try
             {
+                var prev = _watcher;
+                _watcher = null;
+                if (prev != null) { try { prev.EnableRaisingEvents = false; prev.Dispose(); } catch { } }
                 string pics = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
                 string scDir = Path.Combine(pics, "Screenshots");
                 if (!Directory.Exists(scDir)) return;
 
-                _watcher = new FileSystemWatcher(scDir, "*.png");
-                _watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime | NotifyFilters.LastWrite;
-                _watcher.Created += (s, e) =>
+                var fsw = new FileSystemWatcher(scDir, "*.png");
+                fsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime | NotifyFilters.LastWrite;
+                fsw.InternalBufferSize = 32768;
+                fsw.Created += (s, e) =>
                 {
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        Thread.Sleep(260);
-                        TryImportFromFile(e.FullPath);
+                        try
+                        {
+                            Thread.Sleep(260);
+                            TryImportFromFile(e.FullPath);
+                        }
+                        catch { }
                     });
                 };
-                _watcher.EnableRaisingEvents = true;
+                fsw.Error += (s, e) =>
+                {
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try
+                        {
+                            Thread.Sleep(2000);
+                            StartScreenshotsFolderWatcher();
+                        }
+                        catch { }
+                    });
+                };
+                fsw.EnableRaisingEvents = true;
+                _watcher = fsw;
             }
             catch { }
         }
@@ -16196,6 +17344,12 @@ namespace DynamicIslandWin
                 }
             }
             return h;
+        }
+
+        public bool StoreExternalBitmap(Bitmap bmp)
+        {
+            if (bmp == null || bmp.Width < 32 || bmp.Height < 32) return false;
+            return StoreCapturedBitmap(bmp);
         }
 
         public bool TryCaptureFromClipboard()
@@ -16237,13 +17391,14 @@ namespace DynamicIslandWin
 
         private bool StoreCapturedBitmap(Bitmap bmp)
         {
-            long now = Environment.TickCount;
+            int now = Environment.TickCount;
             long hash = ComputeQuickBitmapHash(bmp);
 
             lock (_lock)
             {
                 // Deduplicate within 550ms or identical pixel hash (Win+Shift+S fires both clipboard and file watcher)
-                if ((now - _lastCaptureTick < 550) || (hash != 0 && hash == _lastCaptureHash && (now - _lastCaptureTick < 4000)))
+                int elapsed = DeferredBitmapDisposer.TickElapsedMs(now, _lastCaptureTick);
+                if (_lastCaptureTick != 0 && ((elapsed >= 0 && elapsed < 550) || (hash != 0 && hash == _lastCaptureHash && elapsed >= 0 && elapsed < 4000)))
                     return false;
                 _lastCaptureTick = now;
                 _lastCaptureHash = hash;
@@ -16376,6 +17531,60 @@ namespace DynamicIslandWin
                 }
             }
             catch { return false; }
+        }
+
+        public void CopyItemToClipboardAsync(VaultCaptureItem item, Control invoker, Action<bool> onComplete)
+        {
+            if (item == null || string.IsNullOrEmpty(item.FilePath) || invoker == null || invoker.IsDisposed || !invoker.IsHandleCreated)
+            {
+                if (onComplete != null) onComplete(false);
+                return;
+            }
+            string path = item.FilePath;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Bitmap decoded = null;
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        byte[] raw = File.ReadAllBytes(path);
+                        using (var ms = new MemoryStream(raw))
+                        using (var img = Image.FromStream(ms))
+                        {
+                            decoded = new Bitmap(img);
+                        }
+                    }
+                }
+                catch { decoded = null; }
+
+                if (decoded == null || invoker.IsDisposed || !invoker.IsHandleCreated)
+                {
+                    if (decoded != null) { try { decoded.Dispose(); } catch { } }
+                    try { if (!invoker.IsDisposed && invoker.IsHandleCreated && onComplete != null) invoker.BeginInvoke((MethodInvoker)delegate { onComplete(false); }); } catch { }
+                    return;
+                }
+                try
+                {
+                    invoker.BeginInvoke((MethodInvoker)delegate
+                    {
+                        bool ok = false;
+                        try
+                        {
+                            lock (_lock) { _lastCaptureTick = Environment.TickCount; }
+                            Clipboard.SetImage(decoded);
+                            ok = true;
+                        }
+                        catch { ok = false; }
+                        finally { try { decoded.Dispose(); } catch { } }
+                        if (onComplete != null) onComplete(ok);
+                    });
+                }
+                catch
+                {
+                    try { decoded.Dispose(); } catch { }
+                }
+            });
         }
 
         public void Dispose()
@@ -16525,7 +17734,7 @@ namespace DynamicIslandWin
 
     public sealed class UpdateManager
     {
-        public const string CurrentVersionStr = "4.0.3";
+        public const string CurrentVersionStr = "4.1.0";
         public const string DefaultRepo = "Miltanchik/DynamicIsland";
 
         public string LatestVersionStr { get; private set; }
@@ -16768,24 +17977,26 @@ namespace DynamicIslandWin
                 }
                 catch (WebException wex)
                 {
-                    HttpWebResponse r = wex.Response as HttpWebResponse;
-                    if (r != null && r.StatusCode == HttpStatusCode.NotFound)
+                    using (var r = wex.Response as HttpWebResponse)
                     {
-                        _hasUpdate = false;
-                        ErrorText = "В ветке main репозитория " + repo + " не найдена папка release/version.json.";
-                        StatusText = "Манифест release/version.json не найден";
-                        State = UpdateCheckState.NoReleases;
+                        if (r != null && r.StatusCode == HttpStatusCode.NotFound)
+                        {
+                            _hasUpdate = false;
+                            ErrorText = "В ветке main репозитория " + repo + " не найдена папка release/version.json.";
+                            StatusText = "Манифест release/version.json не найден";
+                            State = UpdateCheckState.NoReleases;
+                            return;
+                        }
+                        if (r != null && (int)r.StatusCode == 403)
+                        {
+                            SetError("Достигнут лимит запросов GitHub API. Повторите проверку через несколько минут.");
+                            return;
+                        }
+                        SetError(r != null
+                            ? ("GitHub вернул ошибку " + (int)r.StatusCode + " " + r.StatusDescription)
+                            : "Нет соединения с GitHub. Проверьте подключение к интернету.");
                         return;
                     }
-                    if (r != null && (int)r.StatusCode == 403)
-                    {
-                        SetError("Достигнут лимит запросов GitHub API. Повторите проверку через несколько минут.");
-                        return;
-                    }
-                    SetError(r != null
-                        ? ("GitHub вернул ошибку " + (int)r.StatusCode + " " + r.StatusDescription)
-                        : "Нет соединения с GitHub. Проверьте подключение к интернету.");
-                    return;
                 }
             }
 
@@ -17266,7 +18477,8 @@ namespace DynamicIslandWin
             }
             Btn(g, new RectangleF(W - 72, 7, 58, 24), "ЗАКРЫТЬ", 0, delegate { _um.DismissedForSession = true; Close(); });
 
-            using (GraphicsPath outerFrame = RR(new RectangleF(0.5f, 0.5f, W - 1f, H - 1f), 14f))
+            float borderRad = NativeWin32.GetEffectiveBorderRadius(this, 14f);
+            using (GraphicsPath outerFrame = RR(new RectangleF(0.5f, 0.5f, W - 1f, H - 1f), borderRad))
             using (var outerPen = new Pen(Color.FromArgb(46, 255, 255, 255), 1.1f))
             {
                 g.DrawPath(outerPen, outerFrame);
@@ -17289,8 +18501,8 @@ namespace DynamicIslandWin
                 }
                 using (var led = new SolidBrush(ColLime)) g.FillEllipse(led, body.Right - 14, body.Y + 14, 8, 8);
 
-                var box = new RectangleF(body.X, body.Y + 66, body.Width, btnY - body.Y - 78f);
-                using (GraphicsPath bp = RR(box, 5f))
+                var box = new RectangleF(body.X, body.Y + 64, body.Width, btnY - body.Y - 86f);
+                using (GraphicsPath bp = RR(box, 6f))
                 using (var bb = new SolidBrush(ColInset))
                 using (var bpn = new Pen(ColBorder, 1f))
                 {
@@ -17306,31 +18518,34 @@ namespace DynamicIslandWin
                 _maxScroll = Math.Max(0f, sz.Height - view.Height + 6f);
                 _scroll = Math.Max(0f, Math.Min(_maxScroll, _scroll));
 
-                using (Region prev = g.Clip)
+                GraphicsState notesSt = g.Save();
+                try
                 {
                     g.SetClip(view);
                     using (var nb = new SolidBrush(Color.FromArgb(226, 228, 236)))
                         g.DrawString(notes, _fBody, nb, new RectangleF(view.X, view.Y - _scroll, view.Width, sz.Height + 4f));
-                    g.Clip = prev;
                 }
+                finally { g.Restore(notesSt); }
 
                 if (_maxScroll > 1f)
                 {
-                    var track = new RectangleF(box.Right - 9, view.Y, 3, view.Height);
+                    var track = new RectangleF(box.Right - 9, view.Y, 3.5f, view.Height);
                     float th = Math.Max(18f, view.Height * (view.Height / (view.Height + _maxScroll)));
                     float ty = track.Y + (track.Height - th) * (_scroll / _maxScroll);
+                    using (GraphicsPath trP = RR(track, 1.75f))
+                    using (GraphicsPath thP = RR(new RectangleF(track.X, ty, track.Width, th), 1.75f))
                     using (var tr = new SolidBrush(Color.FromArgb(24, 255, 255, 255)))
                     using (var th2 = new SolidBrush(ColAccent))
                     {
-                        g.FillRectangle(tr, track);
-                        g.FillRectangle(th2, track.X, ty, track.Width, th);
+                        g.FillPath(tr, trP);
+                        g.FillPath(th2, thP);
                     }
                 }
 
                 string sha = _um.ExpectedSha256;
                 using (var sb = new SolidBrush(ColDim))
                     g.DrawString(string.IsNullOrEmpty(sha) ? ("ИСТОЧНИК: " + _um.RepoSlug + "/main/release  •  PE-ПРОВЕРКА ВКЛЮЧЕНА") : ("SHA-256: " + sha.Substring(0, 16) + "…  ПРОВЕРКА ВКЛЮЧЕНА"),
-                        _fTiny, sb, new RectangleF(body.X, btnY - 14, body.Width, 12), _sfL);
+                        _fTiny, sb, new RectangleF(body.X, btnY - 17, body.Width, 14), _sfL);
 
                 Btn(g, new RectangleF(body.X, btnY + 2, 226, 32), "ОБНОВИТЬ СЕЙЧАС", 1, delegate { _um.StartDownloadAndApplyAsync(); Invalidate(); });
                 Btn(g, new RectangleF(body.X + 234, btnY + 2, 124, 32), "ПОЗЖЕ", 0, delegate { _um.DismissedForSession = true; Close(); });
@@ -17389,15 +18604,20 @@ namespace DynamicIslandWin
             if (st == UpdateCheckState.Checking)
             {
                 var track = new RectangleF(body.X + 60, body.Y + 190, body.Width - 120, 6);
-                using (var tbk = new SolidBrush(Color.FromArgb(30, 255, 255, 255))) g.FillRectangle(tbk, track);
-                float ph = (Environment.TickCount % 1100) / 1100f;
-                float w = track.Width * 0.30f;
-                float x = track.X + (track.Width + w) * ph - w;
-                using (Region prev = g.Clip)
+                using (GraphicsPath tp = RR(track, 3f))
                 {
-                    g.SetClip(track);
-                    using (var ab = new SolidBrush(ColAccent)) g.FillRectangle(ab, x, track.Y, w, track.Height);
-                    g.Clip = prev;
+                    using (var tbk = new SolidBrush(Color.FromArgb(30, 255, 255, 255))) g.FillPath(tbk, tp);
+                    float ph = (Environment.TickCount % 1100) / 1100f;
+                    float w = track.Width * 0.30f;
+                    float x = track.X + (track.Width + w) * ph - w;
+                    GraphicsState chkSt = g.Save();
+                    try
+                    {
+                        g.SetClip(tp);
+                        using (GraphicsPath barP = RR(new RectangleF(x, track.Y, w, track.Height), 3f))
+                        using (var ab = new SolidBrush(ColAccent)) g.FillPath(ab, barP);
+                    }
+                    finally { g.Restore(chkSt); }
                 }
                 return;
             }
@@ -17440,7 +18660,7 @@ namespace DynamicIslandWin
             {
                 if (h.Rect.Contains(pt)) { h.Click(); return; }
             }
-            if (pt.Y <= 34f) { NativeWin32.BeginNativeCaptionDrag(Handle); }
+            if (pt.Y <= 38f) { NativeWin32.BeginNativeCaptionDrag(Handle); }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -17452,6 +18672,7 @@ namespace DynamicIslandWin
             {
                 if (_hits[i].Rect.Contains(_mouse)) { hovIdx = i; break; }
             }
+            Cursor = hovIdx >= 0 ? Cursors.Hand : Cursors.Default;
             if (hovIdx != _lastHoverIdx)
             {
                 _lastHoverIdx = hovIdx;
@@ -17483,8 +18704,8 @@ namespace DynamicIslandWin
         private Color ColAccent = Color.FromArgb(34, 211, 238);
         private Color ColAccent2 = Color.FromArgb(52, 211, 153);
 
-        private const int LogicalW = 810;
-        private const int LogicalH = 496;
+        private const int LogicalW = 824;
+        private const int LogicalH = 548;
         private float _dpiScale = 1.0f;
         private bool _closingAnim = false;
         private bool _closeRequested = false;
@@ -17556,17 +18777,20 @@ namespace DynamicIslandWin
                     new HotkeyRow(new[] { "RAlt", "ЛКМ" }, "Перетащить метрики в любую точку экрана"),
                     new HotkeyRow(new[] { "RAlt", "Колесо" }, "Прозрачность метрик (20%–100%, шаг 5%)"),
                     new HotkeyRow(new[] { "RAlt", "СКМ" }, "Вернуть окно метрик в центр сверху"),
-                    new HotkeyRow(new[] { "RCtrl", "ЛКМ" }, "Размер оверлея и ползунок прозрачности"),
+                    new HotkeyRow(new[] { "RCtrl", "ЛКМ" }, "Размер оверлея, пресет и прозрачность"),
                     new HotkeyRow(new[] { "RCtrl", "Колесо" }, "Масштаб интерфейса (80%–150%)"),
-                    new HotkeyRow(new[] { "RCtrl", "СКМ" }, "Сбросить размеры и масштаб по умолчанию")
+                    new HotkeyRow(new[] { "RCtrl", "СКМ" }, "Сбросить размеры и масштаб по умолчанию"),
+                    new HotkeyRow(new[] { "1", "2", "3", "4" }, "Переключение 4 вкладок пульта настроек", " ")
                 }),
-                new HotkeyGroup("НАСТРОЙКИ И ДИАЛОГИ", Color.FromArgb(167, 139, 250), new HotkeyRow[]
+                new HotkeyGroup("УТИЛИТЫ, КАЛЬКУЛЯТОР И УВЕДОМЛЕНИЯ", Color.FromArgb(167, 139, 250), new HotkeyRow[]
                 {
-                    new HotkeyRow(new[] { "1", "2", "3", "4" }, "Переключение 4 вкладок пульта настроек", " "),
-                    new HotkeyRow(new[] { "Колесо" }, "Точная подстройка ползунка (±1 / ±5)"),
-                    new HotkeyRow(new[] { "ЛКМ", "число" }, "Ручной ввод значения (Enter / Esc)"),
-                    new HotkeyRow(new[] { "Esc" }, "Закрыть меню, подсказку или обновления"),
-                    new HotkeyRow(new[] { "Клик вне" }, "Закрыть подсказку или контекстное меню")
+                    new HotkeyRow(new[] { "Alt", "Shift", "C" }, "Открыть быстрый калькулятор и конвертер"),
+                    new HotkeyRow(new[] { "F1", "↑↓" }, "Справка и история (5 шт.) в Калькуляторе", "/"),
+                    new HotkeyRow(new[] { "Shift", "ЛКМ" }, "Автовставка (Ctrl+V) из Буфера обмена"),
+                    new HotkeyRow(new[] { "ЛКМ", "ПКМ" }, "Уведомление: открыть окно / смахнуть", "/"),
+                    new HotkeyRow(new[] { "ПКМ", "Таймер" }, "Выбор пресетов и фаз Помодоро"),
+                    new HotkeyRow(new[] { "ПКМ", "Сон" }, "Таймер: Выключение / Сон / Гибернация"),
+                    new HotkeyRow(new[] { "Esc" }, "Закрыть меню, подсказку или диалог")
                 })
             };
 
@@ -17579,16 +18803,18 @@ namespace DynamicIslandWin
                     new HotkeyRow(new[] { "LCtrl", "Колесо" }, "Масштаб интерфейса (80%–150%)"),
                     new HotkeyRow(new[] { "LCtrl", "СКМ" }, "Сбросить размеры и масштаб по умолчанию"),
                     new HotkeyRow(new[] { "LCtrl", "LAlt" }, "Выход из «Призрака» при наведении", "/"),
+                    new HotkeyRow(new[] { "Колесо" }, "Точная подстройка ползунков настроек (±1/±5)"),
                     new HotkeyRow(new[] { "ПКМ" }, "Открыть пульт настроек острова")
                 }),
-                new HotkeyGroup("ПЛЕЕР, ЗВУК И ДОК", Color.FromArgb(56, 189, 248), new HotkeyRow[]
+                new HotkeyGroup("ПЛЕЕР, ЗВУК, БУФЕР И ДОК", Color.FromArgb(56, 189, 248), new HotkeyRow[]
                 {
                     new HotkeyRow(new[] { "Колесо" }, "Общая громкость ПК (±2%)"),
                     new HotkeyRow(new[] { "Колесо", "Муз" }, "Громкость активного плеера (±2%)"),
                     new HotkeyRow(new[] { "Колесо", "Док" }, "Прокрутка закреплённых приложений"),
                     new HotkeyRow(new[] { "ЛКМ", "%" }, "Точный ввод громкости (Enter / Esc)"),
                     new HotkeyRow(new[] { "СКМ" }, "Открыть или переключить плеер"),
-                    new HotkeyRow(new[] { "ПКМ", "зона" }, "Меню плеера, дока или очистка Dropzone")
+                    new HotkeyRow(new[] { "ПКМ", "зона" }, "Меню плеера, дока или очистка Dropzone"),
+                    new HotkeyRow(new[] { "ПКМ", "Зам/Буф" }, "Редактировать заметку / закрепить 📌 сниппет")
                 })
             };
 
@@ -17909,19 +19135,19 @@ namespace DynamicIslandWin
             }
 
             // Two balanced columns of categorized hotkey cards
-            float colW = 384f;
+            float colW = 391f;
             float leftX = 14f;
             float rightX = leftX + colW + 14f;
             float topY = 50f;
 
-            DrawGroupCard(g, new RectangleF(leftX, topY, colW, 186f), _leftGroups[0]);
-            DrawGroupCard(g, new RectangleF(leftX, topY + 196f, colW, 186f), _leftGroups[1]);
+            DrawGroupCard(g, new RectangleF(leftX, topY, colW, 212f), _leftGroups[0]);
+            DrawGroupCard(g, new RectangleF(leftX, topY + 222f, colW, 212f), _leftGroups[1]);
 
-            DrawGroupCard(g, new RectangleF(rightX, topY, colW, 186f), _rightGroups[0]);
-            DrawGroupCard(g, new RectangleF(rightX, topY + 196f, colW, 186f), _rightGroups[1]);
+            DrawGroupCard(g, new RectangleF(rightX, topY, colW, 212f), _rightGroups[0]);
+            DrawGroupCard(g, new RectangleF(rightX, topY + 222f, colW, 212f), _rightGroups[1]);
 
-            // Footer strip (y = 442..480)
-            var footRc = new RectangleF(14f, 442f, LogicalW - 28f, 38f);
+            // Footer strip (y = 494..532)
+            var footRc = new RectangleF(14f, 494f, LogicalW - 28f, 38f);
             using (GraphicsPath fp = RR(footRc, 8f))
             using (var fb = new SolidBrush(Color.FromArgb(18, 21, 31)))
             using (var fPen = new Pen(ColBorder, 1f))
@@ -17944,7 +19170,8 @@ namespace DynamicIslandWin
             }
 
             // Outer rounded window border
-            using (GraphicsPath wp = RR(new RectangleF(0.6f, 0.6f, LogicalW - 1.2f, LogicalH - 1.2f), 14f))
+            float hkRad = NativeWin32.GetEffectiveBorderRadius(this, 14f);
+            using (GraphicsPath wp = RR(new RectangleF(0.6f, 0.6f, LogicalW - 1.2f, LogicalH - 1.2f), hkRad))
             using (var wPen = new Pen(Color.FromArgb(64, 255, 255, 255), 1.2f))
                 g.DrawPath(wPen, wp);
         }
@@ -18191,7 +19418,15 @@ namespace DynamicIslandWin
         private readonly System.Windows.Forms.Timer _stageTimer;
         private readonly DwmVsyncPacer _stageVsync = new DwmVsyncPacer();
         private readonly Stopwatch _stageAnimWatch = new Stopwatch();
-        private readonly CustomBackgroundEngine _stageBgPreview = new CustomBackgroundEngine();
+        private readonly CustomBackgroundEngine _stageBgPreview;
+        private readonly bool _ownsStageBgPreview;
+        private Screen[] _cachedScreens = Screen.AllScreens;
+        private Bitmap _dotGridBmp = null;
+        private TextureBrush _dotGridBrush = null;
+        private int _dotGridColorArgb = 0;
+        private int _vsyncSkips = 0;
+        private bool _applyLivePending = false;
+        private int _lastApplyLiveTick = 0;
         private bool _stageAnimating = false;
         private bool _stageExpanding = true;
         private int _stageAnimDurMs = 330;
@@ -18236,7 +19471,7 @@ namespace DynamicIslandWin
         private RectangleF _stageIslandHitRect = RectangleF.Empty;
 
         // Inline Monospace Numeric & Search Input (Zero system dialogs)
-        private readonly TextBox _inlineBox;
+        private readonly DarkCueTextBox _inlineBox;
         private Action<int> _inlineCommitSetter = null;
         private int _inlineMin = 0, _inlineMax = 100;
         private bool _inlineCommitting = false;
@@ -18268,9 +19503,20 @@ namespace DynamicIslandWin
         private readonly StringFormat _sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
         private readonly StringFormat _sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
 
-        public SettingsForm(IslandConfigData cfg)
+        public SettingsForm(IslandConfigData cfg, CustomBackgroundEngine sharedBg = null)
         {
             _cfg = cfg;
+            if (sharedBg != null)
+            {
+                _stageBgPreview = sharedBg;
+                _ownsStageBgPreview = false;
+            }
+            else
+            {
+                _stageBgPreview = new CustomBackgroundEngine();
+                _ownsStageBgPreview = true;
+            }
+            SystemEvents.DisplaySettingsChanged += OnSettingsDisplayChanged;
             Text = "Dynamic Island — Kinetic Stage & Deck";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -18284,13 +19530,14 @@ namespace DynamicIslandWin
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             SyncSettingsWindowScale(false);
 
-            _inlineBox = new TextBox
+            _inlineBox = new DarkCueTextBox
             {
                 Visible = false,
                 BorderStyle = BorderStyle.None,
-                BackColor = ColDeckInset,
+                BackColor = ColWellBg,
                 ForeColor = ColAccent,
-                Font = new Font("Consolas", 9.6f, FontStyle.Bold),
+                PlaceholderText = "",
+                Font = new Font("Consolas", Math.Max(10f, 12.6f * _renderScale), FontStyle.Bold, GraphicsUnit.Pixel),
                 TextAlign = HorizontalAlignment.Center
             };
             _inlineBox.KeyDown += (s, e) =>
@@ -18482,10 +19729,33 @@ namespace DynamicIslandWin
             Invalidate();
         }
 
+        private void OnSettingsDisplayChanged(object sender, EventArgs e)
+        {
+            try { _cachedScreens = Screen.AllScreens; } catch { }
+        }
+
+        private void EnsureDotGridBrush(Color dotCol)
+        {
+            int argb = dotCol.ToArgb();
+            if (_dotGridBrush != null && _dotGridColorArgb == argb) return;
+            if (_dotGridBrush != null) { try { _dotGridBrush.Dispose(); } catch { } _dotGridBrush = null; }
+            if (_dotGridBmp != null) { try { _dotGridBmp.Dispose(); } catch { } _dotGridBmp = null; }
+            _dotGridBmp = new Bitmap(16, 16, PixelFormat.Format32bppPArgb);
+            using (Graphics dg = Graphics.FromImage(_dotGridBmp))
+            {
+                dg.Clear(Color.Transparent);
+                using (var db = new SolidBrush(dotCol))
+                    dg.FillRectangle(db, 0, 0, 1.4f, 1.4f);
+            }
+            _dotGridBrush = new TextureBrush(_dotGridBmp, WrapMode.Tile);
+            _dotGridColorArgb = argb;
+        }
+
         private void OnStageTick(object sender, EventArgs e)
         {
             if (IsDisposed) return;
             bool dirty = false;
+            bool fullDirty = false;
             bool needVsync = false;
             if (_settingsFadeOpacity < 1.0)
             {
@@ -18500,7 +19770,7 @@ namespace DynamicIslandWin
             float dt = _stageLastTicks > 0 ? Math.Max(0.001f, Math.Min(0.05f, (float)(nowT - _stageLastTicks) / Stopwatch.Frequency)) : 0.008f;
             _stageLastTicks = nowT;
             _stageWavePhase += 9.6f * dt;
-            if (Updater != null && Updater.State != _lastShownUpdState) { _lastShownUpdState = Updater.State; dirty = true; }
+            if (Updater != null && Updater.State != _lastShownUpdState) { _lastShownUpdState = Updater.State; dirty = true; fullDirty = true; }
 
             if (_stageAnimating)
             {
@@ -18553,10 +19823,13 @@ namespace DynamicIslandWin
 
             bool fastStageAnim = (_settingsFadeOpacity < 1.0) || _stageAnimating ||
                                  (Math.Abs(_stageCurW - _stageTargetW) > 0.35f || Math.Abs(_stageCurH - _stageTargetH) > 0.35f);
-            _stageVsync.SetMinIntervalMs(fastStageAnim ? 9 : 24);
+            _stageVsync.SetFastTransitionMode(fastStageAnim);
             _stageVsync.SetActive(needVsync);
             if (dirty)
-                Invalidate(new Rectangle(0, 0, Width, Math.Min(Height, (int)Math.Ceiling(324f * _renderScale))));
+            {
+                if (fullDirty) Invalidate();
+                else Invalidate(new Rectangle(0, 0, Width, Math.Min(Height, (int)Math.Ceiling(262f * _renderScale))));
+            }
         }
 
         private void BeginInlineNumericEdit(RectangleF boxRc, int curVal, int minVal, int maxVal, Action<int> setter)
@@ -18567,6 +19840,7 @@ namespace DynamicIslandWin
             _inlineMax = maxVal;
             _inlineCommitSetter = setter;
 
+            _inlineBox.BackColor = ColWellBg;
             _inlineBox.TextAlign = HorizontalAlignment.Center;
             float sc = Math.Max(0.75f, _renderScale);
             int ih = Math.Max(15, (int)Math.Round(16f * sc));
@@ -18588,6 +19862,7 @@ namespace DynamicIslandWin
             _editingFilter = true;
             _inlineCommitSetter = null;
 
+            _inlineBox.BackColor = ColDeckInset;
             _inlineBox.TextAlign = HorizontalAlignment.Left;
             float sc = Math.Max(0.75f, _renderScale);
             int ih = Math.Max(15, (int)Math.Round(16f * sc));
@@ -18712,8 +19987,15 @@ namespace DynamicIslandWin
             {
                 try
                 {
-                    if (!NativeWin32.HasPendingUserInput())
+                    if (!NativeWin32.HasPendingUserInput() || _vsyncSkips >= 1)
+                    {
+                        _vsyncSkips = 0;
                         OnStageTick(this, EventArgs.Empty);
+                    }
+                    else
+                    {
+                        _vsyncSkips++;
+                    }
                 }
                 finally { _stageVsync.AcknowledgeFrame(); }
                 return;
@@ -18736,8 +20018,27 @@ namespace DynamicIslandWin
         private bool _autostartApplied = false;
         private bool _lastAutostartApplied = false;
 
+        private void ApplyLiveThrottled()
+        {
+            int now = Environment.TickCount;
+            if (DeferredBitmapDisposer.TickElapsedMs(now, _lastApplyLiveTick) >= 16)
+            {
+                _lastApplyLiveTick = now;
+                _applyLivePending = false;
+                ApplyLive();
+            }
+            else
+            {
+                _applyLivePending = true;
+                SyncStageTargetsFromMode(false);
+                Invalidate();
+            }
+        }
+
         private void ApplyLive()
         {
+            _lastApplyLiveTick = Environment.TickCount;
+            _applyLivePending = false;
             _lastModifiedTick = Environment.TickCount;
             RefreshSettingsPalette();
             if (_draggingSlider == null) SyncSettingsWindowScale(true);
@@ -19272,12 +20573,16 @@ namespace DynamicIslandWin
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.ScaleTransform(_renderScale, _renderScale);
 
-            _hits.Clear();
-            _sliderHits.Clear();
-            _spatialPadRect = RectangleF.Empty;
+            bool stageOnlyClip = (_hits.Count > 0) && (e.ClipRectangle.Bottom <= (int)Math.Ceiling(264f * _renderScale));
+            if (!stageOnlyClip)
+            {
+                _hits.Clear();
+                _sliderHits.Clear();
+                _spatialPadRect = RectangleF.Empty;
+            }
 
             using (var bgBr = new SolidBrush(ColChassis))
-                g.FillRectangle(bgBr, 0, 0, LogicalW, LogicalH);
+                g.FillRectangle(bgBr, 0, 0, LogicalW, stageOnlyClip ? 264 : LogicalH);
 
             // -----------------------------------------------------------------
             // TOP CONSOLE HEADER BAR (y = 0..34)
@@ -19298,46 +20603,69 @@ namespace DynamicIslandWin
                 g.DrawString("WHEEL ±1 • CLICK = INPUT", _fMonoTiny, dimBr, new RectangleF(288, 0, 150, 34), _sfLeft);
             }
 
-            DrawHardwareButton(g, new RectangleF(LogicalW - 436, 6, 30, 22), "?", false, false, () =>
+            if (!stageOnlyClip)
             {
-                if (HotkeysHelpRequested != null) HotkeysHelpRequested();
-            });
-            bool updAvail = (Updater != null && Updater.IsUpdateAvailable);
-            bool updBusy = (Updater != null && (Updater.IsChecking || Updater.IsDownloading));
-            string updLabel = updAvail ? ("● ДОСТУПНО v" + Updater.LatestVersionStr) : (updBusy ? "⟳ ПРОВЕРКА..." : "↻ ОБНОВЛЕНИЯ");
-            DrawHardwareButton(g, new RectangleF(LogicalW - 400, 6, 140, 22), updLabel, updAvail, false, () =>
+                DrawHardwareButton(g, new RectangleF(LogicalW - 436, 6, 30, 22), "?", false, false, () =>
+                {
+                    if (HotkeysHelpRequested != null) HotkeysHelpRequested();
+                });
+                bool updAvail = (Updater != null && Updater.IsUpdateAvailable);
+                bool updBusy = (Updater != null && (Updater.IsChecking || Updater.IsDownloading));
+                string updLabel = updAvail ? ("● ДОСТУПНО v" + Updater.LatestVersionStr) : (updBusy ? "⟳ ПРОВЕРКА..." : "↻ ОБНОВЛЕНИЯ");
+                DrawHardwareButton(g, new RectangleF(LogicalW - 400, 6, 140, 22), updLabel, updAvail, false, () =>
+                {
+                    if (ManualUpdateCheckRequested != null) ManualUpdateCheckRequested();
+                });
+                DrawHardwareButton(g, new RectangleF(LogicalW - 252, 6, 76, 22), "ВЫХОД APP", false, true, () => Application.Exit());
+                DrawHardwareButton(g, new RectangleF(LogicalW - 170, 6, 80, 22), "ПРИМЕНИТЬ", false, false, () => ApplyLive());
+                DrawHardwareButton(g, new RectangleF(LogicalW - 84, 6, 70, 22), "ГОТОВО ✕", true, false, () =>
+                {
+                    CommitInlineInput(true);
+                    ApplyLive();
+                    DialogResult = DialogResult.OK;
+                    Close();
+                });
+            }
+            else
             {
-                if (ManualUpdateCheckRequested != null) ManualUpdateCheckRequested();
-            });
-            DrawHardwareButton(g, new RectangleF(LogicalW - 252, 6, 76, 22), "ВЫХОД APP", false, true, () => Application.Exit());
-            DrawHardwareButton(g, new RectangleF(LogicalW - 170, 6, 80, 22), "ПРИМЕНИТЬ", false, false, () => ApplyLive());
-            DrawHardwareButton(g, new RectangleF(LogicalW - 84, 6, 70, 22), "ГОТОВО ✕", true, false, () =>
-            {
-                CommitInlineInput(true);
-                ApplyLive();
-                DialogResult = DialogResult.OK;
-                Close();
-            });
+                // Draw header buttons visually without appending duplicate hitboxes
+                int savedHits = _hits.Count;
+                DrawHardwareButton(g, new RectangleF(LogicalW - 436, 6, 30, 22), "?", false, false, null);
+                bool updAvail = (Updater != null && Updater.IsUpdateAvailable);
+                bool updBusy = (Updater != null && (Updater.IsChecking || Updater.IsDownloading));
+                string updLabel = updAvail ? ("● ДОСТУПНО v" + Updater.LatestVersionStr) : (updBusy ? "⟳ ПРОВЕРКА..." : "↻ ОБНОВЛЕНИЯ");
+                DrawHardwareButton(g, new RectangleF(LogicalW - 400, 6, 140, 22), updLabel, updAvail, false, null);
+                DrawHardwareButton(g, new RectangleF(LogicalW - 252, 6, 76, 22), "ВЫХОД APP", false, true, null);
+                DrawHardwareButton(g, new RectangleF(LogicalW - 170, 6, 80, 22), "ПРИМЕНИТЬ", false, false, null);
+                DrawHardwareButton(g, new RectangleF(LogicalW - 84, 6, 70, 22), "ГОТОВО ✕", true, false, null);
+                if (_hits.Count > savedHits) _hits.RemoveRange(savedHits, _hits.Count - savedHits);
+            }
 
             // -----------------------------------------------------------------
             // ZONE 1: INTERACTIVE STAGE (y = 40..260, ~38% of window height)
             // -----------------------------------------------------------------
+            int stageSavedHits = _hits.Count;
             var stageRc = new RectangleF(14f, 40f, LogicalW - 28f, 220f);
             PaintInteractiveStage(g, stageRc);
+            if (stageOnlyClip && _hits.Count > stageSavedHits)
+                _hits.RemoveRange(stageSavedHits, _hits.Count - stageSavedHits);
 
-            // -----------------------------------------------------------------
-            // ZONE 2: CENTRAL MODE RAIL (y = 266..302)
-            // -----------------------------------------------------------------
-            var railRc = new RectangleF(14f, 266f, LogicalW - 28f, 36f);
-            PaintModeRail(g, railRc);
+            if (!stageOnlyClip)
+            {
+                // -----------------------------------------------------------------
+                // ZONE 2: CENTRAL MODE RAIL (y = 266..302)
+                // -----------------------------------------------------------------
+                var railRc = new RectangleF(14f, 266f, LogicalW - 28f, 36f);
+                PaintModeRail(g, railRc);
 
-            // -----------------------------------------------------------------
-            // ZONE 3: ASYMMETRIC BENTO INSTRUMENT DECK (y = 308..628)
-            // -----------------------------------------------------------------
-            if (_activeTab == 0) PaintDeck01PhysicsAndShape(g);
-            else if (_activeTab == 1) PaintDeck02ModulesAndAudio(g);
-            else if (_activeTab == 2) PaintDeck03ScreenAndModes(g);
-            else PaintDeck04SkinAndSystem(g);
+                // -----------------------------------------------------------------
+                // ZONE 3: ASYMMETRIC BENTO INSTRUMENT DECK (y = 308..628)
+                // -----------------------------------------------------------------
+                if (_activeTab == 0) PaintDeck01PhysicsAndShape(g);
+                else if (_activeTab == 1) PaintDeck02ModulesAndAudio(g);
+                else if (_activeTab == 2) PaintDeck03ScreenAndModes(g);
+                else PaintDeck04SkinAndSystem(g);
+            }
 
             // Crisp 1px Chassis Outer Frame
             using (GraphicsPath framePath = SharpRoundRect(new RectangleF(0.5f, 0.5f, LogicalW - 1f, LogicalH - 1f), 9f))
@@ -19360,16 +20688,14 @@ namespace DynamicIslandWin
             {
                 g.SetClip(clipPath);
 
-                // 1) Dot-Matrix Engineering Grid (16px pitch)
-                using (var dotBr = new SolidBrush(ColInkAlpha(26)))
+                // 1) Dot-Matrix Engineering Grid (cached 16x16 TextureBrush — 1 FillRectangle instead of ~580!)
+                EnsureDotGridBrush(ColInkAlpha(26));
+                if (_dotGridBrush != null)
                 {
-                    for (float gx = stageRc.X + 14f; gx < stageRc.Right - 8f; gx += 16f)
-                    {
-                        for (float gy = stageRc.Y + 12f; gy < stageRc.Bottom - 34f; gy += 16f)
-                        {
-                            g.FillRectangle(dotBr, gx, gy, 1.3f, 1.3f);
-                        }
-                    }
+                    var gridRc = new RectangleF(stageRc.X + 14f, stageRc.Y + 12f, Math.Max(0f, stageRc.Width - 22f), Math.Max(0f, stageRc.Height - 46f));
+                    _dotGridBrush.ResetTransform();
+                    _dotGridBrush.TranslateTransform(gridRc.X, gridRc.Y);
+                    g.FillRectangle(_dotGridBrush, gridRc);
                 }
 
                 // 2) Top Screen Bezel Axis & Vertical Center Axis
@@ -19678,20 +21004,24 @@ namespace DynamicIslandWin
                     g.DrawString(_cfg.theme_preset ?? "Dinasmic Neon", _fSub, mBr, new RectangleF(covRc.Right + 8f, mediaBox.Y + 19f, mediaBox.Width - 95f, 14f), _sfLeft);
                 }
 
-                // Dual Volume + Dock preview row
+                // Dual Volume + Dock preview row (rounded capsules)
                 float row2Y = mediaBox.Bottom + 6f;
                 if (row2Y + 18f < pillRc.Bottom - 8f)
                 {
                     float halfW = (mediaBox.Width - 6f) * 0.5f;
                     var v1 = new RectangleF(mediaBox.X, row2Y, halfW, 15f);
                     var v2 = new RectangleF(mediaBox.X + halfW + 6f, row2Y, halfW, 15f);
+                    using (GraphicsPath vp1 = SharpRoundRect(v1, 7.5f))
+                    using (GraphicsPath vp2 = SharpRoundRect(v2, 7.5f))
+                    using (GraphicsPath f1 = SharpRoundRect(new RectangleF(v1.X + 5f, v1.Y + 6f, Math.Max(6f, (v1.Width - 10f) * 0.68f), 3f), 1.5f))
+                    using (GraphicsPath f2 = SharpRoundRect(new RectangleF(v2.X + 5f, v2.Y + 6f, Math.Max(6f, (v2.Width - 10f) * 0.84f), 3f), 1.5f))
                     using (var vb = new SolidBrush(Color.FromArgb(20, 255, 255, 255)))
                     using (var af = new SolidBrush(tc1))
                     {
-                        g.FillRectangle(vb, v1);
-                        g.FillRectangle(vb, v2);
-                        g.FillRectangle(af, v1.X + 4f, v1.Y + 6f, v1.Width * 0.68f, 3f);
-                        g.FillRectangle(af, v2.X + 4f, v2.Y + 6f, v2.Width * 0.84f, 3f);
+                        g.FillPath(vb, vp1);
+                        g.FillPath(vb, vp2);
+                        g.FillPath(af, f1);
+                        g.FillPath(af, f2);
                     }
                 }
 
@@ -19841,7 +21171,7 @@ namespace DynamicIslandWin
             float bx = railRc.X + 4f;
             float by = railRc.Y + 4f;
             float bh = railRc.Height - 8f;
-            float tabW = 148f;
+            float tabW = 144f;
 
             for (int i = 0; i < _railTitles.Length; i++)
             {
@@ -19880,9 +21210,15 @@ namespace DynamicIslandWin
             {
                 g.FillPath(sb, sp);
                 g.DrawPath(sPen, sp);
-                string fTxt = string.IsNullOrEmpty(_filterQuery) ? "⌕ ПОИСК..." : ("⌕ " + _filterQuery);
-                if (!_editingFilter)
+                if (_editingFilter)
+                {
+                    g.DrawString("⌕", _fMonoTiny, st, new RectangleF(searchRc.X + 6f, searchRc.Y, 16f, bh), _sfLeft);
+                }
+                else
+                {
+                    string fTxt = string.IsNullOrEmpty(_filterQuery) ? "⌕ ПОИСК..." : ("⌕ " + _filterQuery);
                     g.DrawString(fTxt, _fMonoTiny, st, new RectangleF(searchRc.X + 6f, searchRc.Y, searchRc.Width - 10f, bh), _sfLeft);
+                }
             }
             _hits.Add(new HitZone { Rect = searchRc, OnClick = () => BeginInlineFilterEdit(searchRc) });
 
@@ -19984,7 +21320,7 @@ namespace DynamicIslandWin
             float gapY = 6f;
 
             DrawModuleCartridgeSlot(g, new RectangleF(cx, cy, cW, cH),
-                "МЕДИА В КАПСУЛЕ", _cfg.show_compact_cover ? ("АКТИВЕН • EQ " + (_cfg.eq_style ?? "5 Полос")) : "ОТКЛЮЧЕН",
+                "МЕДИА В КАПСУЛЕ", _cfg.show_compact_cover ? ("АКТИВЕН • EQ " + (_cfg.eq_style ?? "Столбики")) : "ОТКЛЮЧЕН",
                 _cfg.show_compact_cover, true, _inspectorSubMode == 1,
                 () => _cfg.show_compact_cover = !_cfg.show_compact_cover, () => _inspectorSubMode = 1);
 
@@ -20431,9 +21767,18 @@ namespace DynamicIslandWin
         private void PaintDeck03ScreenAndModes(Graphics g)
         {
             var padCell = new RectangleF(14f, 308f, 446f, 318f);
-            DrawBentoCell(g, padCell, "SPATIAL MONITOR PAD", "2D COORDINATE DECK");
+            DrawBentoCell(g, padCell, "SPATIAL MONITOR PAD", "");
+            DrawHardwareButton(g, new RectangleF(padCell.Right - 108f, padCell.Y + 3f, 98f, 18f), "ЦЕНТР [0, +8]", false, false, () =>
+            {
+                _cfg.horizontal_offset = 0;
+                _cfg.top_margin = 8;
+                _cfg.game_metrics_custom_pos = false;
+                _cfg.game_metrics_pos_x = 0;
+                _cfg.game_metrics_pos_y = 4;
+                ApplyLive();
+            });
 
-            Screen[] screens = Screen.AllScreens;
+            Screen[] screens = _cachedScreens ?? Screen.AllScreens;
             int monCount = Math.Max(1, screens.Length);
             string[] monVals = new string[monCount];
             string[] monLbls = new string[monCount];
@@ -20451,16 +21796,6 @@ namespace DynamicIslandWin
                 val => { int mi; if (int.TryParse(val, out mi)) _cfg.monitor_index = mi; });
 
             DrawSpatialScreenPad(g, new RectangleF(px, padCell.Y + 62f, pw, 152f));
-
-            DrawHardwareButton(g, new RectangleF(padCell.Right - 118f, padCell.Y + 190f, 102f, 20f), "ЦЕНТР [0, +8]", false, false, () =>
-            {
-                _cfg.horizontal_offset = 0;
-                _cfg.top_margin = 8;
-                _cfg.game_metrics_custom_pos = false;
-                _cfg.game_metrics_pos_x = 0;
-                _cfg.game_metrics_pos_y = 4;
-                ApplyLive();
-            });
 
             float halfW = (pw - 8f) * 0.5f;
             DrawPrecisionTickSlider(g, new RectangleF(px, padCell.Y + 220f, halfW, 46f),
@@ -20722,15 +22057,89 @@ namespace DynamicIslandWin
 
             float bx = sysCell.X + 10f;
             float bw = sysCell.Width - 20f;
-            DrawSegmentedToggle(g, new RectangleF(bx, sysCell.Y + 28f, bw, 24f),
+            DrawSegmentedToggle(g, new RectangleF(bx, sysCell.Y + 27f, bw, 22f),
                 "АВТОЗАПУСК ПРИ ВХОДЕ В WINDOWS", _cfg.autostart, v => _cfg.autostart = v);
-            DrawSegmentedToggle(g, new RectangleF(bx, sysCell.Y + 55f, bw, 24f),
+            DrawSegmentedToggle(g, new RectangleF(bx, sysCell.Y + 52f, bw, 22f),
                 "АВТО-УСТАНОВКА ОБНОВЛЕНИЙ (MAIN/RELEASE)", _cfg.auto_update_enabled, v => _cfg.auto_update_enabled = v);
 
-            DrawHardwareButton(g, new RectangleF(bx, sysCell.Y + 81f, bw, 20f),
-                "↻ ОБНОВИТЬ ПРОГРАММУ — ПРОВЕРИТЬ СЕЙЧАС", true, false, () =>
+            float updW = bw - 120f;
+            DrawHardwareButton(g, new RectangleF(bx, sysCell.Y + 80f, updW, 21f),
+                "↻ ОБНОВИТЬ ПРОГРАММУ", true, false, () =>
                 {
                     if (ManualUpdateCheckRequested != null) ManualUpdateCheckRequested();
+                });
+            RectangleF cfgBtnRc = new RectangleF(bx + updW + 6f, sysCell.Y + 80f, 114f, 21f);
+            DrawHardwareButton(g, cfgBtnRc,
+                "📁 КОНФИГ ▾", false, false, () =>
+                {
+                    var m = new IslandContextMenuForm();
+                    m.AddHeader("Резервная копия и сброс");
+                    m.AddItem("Экспорт копии config.json…", () =>
+                    {
+                        try
+                        {
+                            ConfigManager.Save(_cfg);
+                            using (var sfd = new SaveFileDialog
+                            {
+                                Title = "Экспорт настроек Dynamic Island",
+                                Filter = "JSON настройки (*.json)|*.json",
+                                FileName = "DynamicIsland_config_" + DateTime.Now.ToString("yyyyMMdd") + ".json"
+                            })
+                            {
+                                if (sfd.ShowDialog(this) == DialogResult.OK)
+                                    File.Copy(ConfigManager.GetConfigPath(), sfd.FileName, true);
+                            }
+                        }
+                        catch { }
+                    }, false, "file");
+                    m.AddItem("Импорт config.json…", () =>
+                    {
+                        try
+                        {
+                            using (var ofd = new OpenFileDialog
+                            {
+                                Title = "Импорт настроек Dynamic Island",
+                                Filter = "JSON настройки (*.json)|*.json"
+                            })
+                            {
+                                if (ofd.ShowDialog(this) == DialogResult.OK)
+                                {
+                                    string raw = File.ReadAllText(ofd.FileName, Encoding.UTF8);
+                                    var ser = new JavaScriptSerializer();
+                                    var imported = ser.Deserialize<IslandConfigData>(raw);
+                                    if (imported != null)
+                                    {
+                                        ConfigManager.CopyFieldsInPlace(_cfg, imported);
+                                        ApplyLive();
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }, false, "file");
+                    m.AddItem("Открыть папку настроек", () =>
+                    {
+                        try
+                        {
+                            string dir = Path.GetDirectoryName(ConfigManager.GetConfigPath());
+                            if (!string.IsNullOrEmpty(dir)) Process.Start("explorer.exe", dir);
+                        }
+                        catch { }
+                    }, false, "folder");
+                    m.AddSeparator();
+                    m.AddItem("Полный сброс настроек…", () =>
+                    {
+                        var confirm = new IslandContextMenuForm();
+                        confirm.AddHeader("Сбросить ВСЕ настройки?");
+                        confirm.AddItem("Да, сбросить по умолчанию", () =>
+                        {
+                            ConfigManager.CopyFieldsInPlace(_cfg, ConfigManager.CreateDefaultConfig());
+                            ApplyLive();
+                        }, true, "trash");
+                        confirm.AddItem("Отмена", null, false, "info");
+                        confirm.ShowAt(Cursor.Position, this);
+                    }, true, "trash");
+                    m.ShowAt(PointToScreen(new Point((int)Math.Round(cfgBtnRc.X * _renderScale), (int)Math.Round((cfgBtnRc.Bottom + 4f) * _renderScale))), this);
                 });
         }
 
@@ -20742,7 +22151,7 @@ namespace DynamicIslandWin
             float ratio = Math.Max(0f, Math.Min(1f, (mouseX - left) / width));
             int val = s.MinVal + (int)Math.Round(ratio * (s.MaxVal - s.MinVal));
             s.Setter(val);
-            ApplyLive();
+            ApplyLiveThrottled();
         }
 
         private void UpdateSpatialPadFromPoint(PointF pt)
@@ -20753,7 +22162,7 @@ namespace DynamicIslandWin
             float ry = Math.Max(0f, Math.Min(1f, (pt.Y - (_spatialPadRect.Y + 8f)) / Math.Max(1f, _spatialPadRect.Height - 34f)));
             _cfg.horizontal_offset = (int)Math.Round(-500f + rx * 1000f);
             _cfg.top_margin = (int)Math.Round(ry * 120f);
-            ApplyLive();
+            ApplyLiveThrottled();
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -20838,6 +22247,7 @@ namespace DynamicIslandWin
             }
 
             int sig = -1;
+            bool overPad = _spatialPadRect.Width > 0f && _spatialPadRect.Contains(_mousePt);
             for (int i = 0; i < _hits.Count; i++)
             {
                 if (_hits[i].Rect.Contains(_mousePt)) { sig = i; break; }
@@ -20849,6 +22259,7 @@ namespace DynamicIslandWin
                     if (_sliderHits[i].WheelRect.Contains(_mousePt)) { sig = 1000 + i; break; }
                 }
             }
+            Cursor = overPad ? Cursors.SizeAll : (sig >= 0 ? Cursors.Hand : Cursors.Default);
             if (sig != _lastSettingsHoverSig)
             {
                 _lastSettingsHoverSig = sig;
@@ -20860,21 +22271,26 @@ namespace DynamicIslandWin
         {
             base.OnMouseUp(e);
             bool endedSlider = (_draggingSlider != null);
+            bool endedPad = _draggingSpatialPad;
             _draggingSlider = null;
             _draggingSpatialPad = false;
             _draggingWindow = false;
-            if (endedSlider)
+            if (_applyLivePending || endedSlider || endedPad)
             {
-                SyncSettingsWindowScale(true);
+                if (_applyLivePending) ApplyLive();
+                if (endedSlider) SyncSettingsWindowScale(true);
                 Invalidate();
             }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            try { SystemEvents.DisplaySettingsChanged -= OnSettingsDisplayChanged; } catch { }
             try { _stageVsync.Dispose(); } catch { }
             try { _stageTimer.Stop(); _stageTimer.Dispose(); } catch { }
-            try { _stageBgPreview.Dispose(); } catch { }
+            if (_ownsStageBgPreview) { try { _stageBgPreview.Dispose(); } catch { } }
+            try { if (_dotGridBrush != null) { _dotGridBrush.Dispose(); _dotGridBrush = null; } } catch { }
+            try { if (_dotGridBmp != null) { _dotGridBmp.Dispose(); _dotGridBmp = null; } } catch { }
             try { _fConsoleBrand.Dispose(); _fBentoHeader.Dispose(); _fLabel.Dispose(); _fSub.Dispose(); _fChip.Dispose(); _fChipCompact.Dispose(); _fMonoBig.Dispose(); _fMonoVal.Dispose(); _fMonoTiny.Dispose(); } catch { }
             try { _sfLeft.Dispose(); _sfCenter.Dispose(); _sfRight.Dispose(); } catch { }
             try { if (_inlineBox != null && _inlineBox.Font != null) _inlineBox.Font.Dispose(); } catch { }
@@ -20919,12 +22335,14 @@ namespace DynamicIslandWin
         private Graphics _g;
 
         private System.Windows.Forms.Timer _anim;
-        private readonly DwmVsyncPacer _menuVsync = new DwmVsyncPacer();
+        private static readonly DwmVsyncPacer _sharedMenuVsync = new DwmVsyncPacer();
         private readonly Stopwatch _animWatch = new Stopwatch();
         private bool _animOpening = true;
         private float _animDurMs = 150f;
         private int _alpha = 0;
         private float _yOff = 0f;
+        private int _vsyncSkips = 0;
+        private Bitmap _cachedBgBmp = null;
 
         [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Point pt, uint dwFlags);
         [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
@@ -20962,10 +22380,17 @@ namespace DynamicIslandWin
             {
                 try
                 {
-                    if (!NativeWin32.HasPendingUserInput())
+                    if (!NativeWin32.HasPendingUserInput() || _vsyncSkips >= 1)
+                    {
+                        _vsyncSkips = 0;
                         OnAnimTick(this, EventArgs.Empty);
+                    }
+                    else
+                    {
+                        _vsyncSkips++;
+                    }
                 }
-                finally { _menuVsync.AcknowledgeFrame(); }
+                finally { _sharedMenuVsync.AcknowledgeFrame(); }
                 return;
             }
             if (_isSub && m.Msg == NativeWin32.WM_MOUSEACTIVATE)
@@ -21150,8 +22575,9 @@ namespace DynamicIslandWin
             if (IsHandleCreated)
             {
                 int hz = NativeWin32.GetMonitorRefreshRateHz(Screen.FromControl(this).DeviceName);
-                _menuVsync.Attach(Handle, hz);
-                _menuVsync.SetActive(true);
+                _sharedMenuVsync.Attach(Handle, hz);
+                _sharedMenuVsync.SetFastTransitionMode(true);
+                _sharedMenuVsync.SetActive(true);
             }
             else
             {
@@ -21183,7 +22609,7 @@ namespace DynamicIslandWin
             Present();
             if (t >= 1f)
             {
-                _menuVsync.SetActive(false);
+                if (_childMenu == null) _sharedMenuVsync.SetActive(false);
                 if (_anim != null) _anim.Stop();
                 if (!_animOpening) { try { Close(); } catch { } }
             }
@@ -21309,39 +22735,59 @@ namespace DynamicIslandWin
             return p;
         }
 
+        private void EnsureCachedBg()
+        {
+            if (_cachedBgBmp != null) return;
+            _cachedBgBmp = new Bitmap(_surfW, _surfH, PixelFormat.Format32bppPArgb);
+            using (Graphics bg = Graphics.FromImage(_cachedBgBmp))
+            {
+                bg.SmoothingMode = SmoothingMode.AntiAlias;
+                bg.PixelOffsetMode = PixelOffsetMode.Default;
+                bg.CompositingQuality = CompositingQuality.HighQuality;
+                bg.Clear(Color.Transparent);
+                float s = _s;
+                var body = new RectangleF(_pad, _pad, _bodyW, _bodyH);
+                float R = 14f * s;
+
+                // soft layered drop shadow rendered ONCE per menu open!
+                for (int i = 0; i < 6; i++)
+                {
+                    float grow = i * 2.0f * s;
+                    var sr = new RectangleF(body.X - grow, body.Y - grow * 0.55f + 5f * s, body.Width + grow * 2f, body.Height + grow * 1.3f);
+                    using (GraphicsPath sp = RR(sr, R + grow))
+                    using (var sb = new SolidBrush(Color.FromArgb(13, 0, 0, 0)))
+                        bg.FillPath(sb, sp);
+                }
+
+                var bodyPathRc = new RectangleF(body.X + 0.5f, body.Y + 0.5f, body.Width - 1f, body.Height - 1f);
+                using (GraphicsPath bp = RR(bodyPathRc, R))
+                {
+                    using (var gb = new LinearGradientBrush(body, Color.FromArgb(252, 30, 33, 46), Color.FromArgb(252, 17, 19, 28), 90f))
+                        bg.FillPath(gb, bp);
+                    using (var bd = new Pen(Color.FromArgb(54, 255, 255, 255), 1f))
+                        bg.DrawPath(bd, bp);
+                }
+                var inner = new RectangleF(body.X + 1.5f, body.Y + 1.5f, body.Width - 3f, body.Height - 3f);
+                using (GraphicsPath ip = RR(inner, R - 1f))
+                using (var ipen = new Pen(Color.FromArgb(12, 255, 255, 255), 1f))
+                    bg.DrawPath(ipen, ip);
+            }
+        }
+
         private void Render()
         {
             if (_g == null || _bits == IntPtr.Zero) return;
             NativeWin32.ZeroMemory(_bits, new IntPtr((long)_surfW * _surfH * 4L));
+            EnsureCachedBg();
             Graphics g = _g;
             float s = _s;
-            var body = new RectangleF(_pad, _pad, _bodyW, _bodyH);
-            float R = 14f * s;
-
-            // soft layered drop shadow (no blur effect, just stacked translucent shapes)
-            for (int i = 0; i < 6; i++)
-            {
-                float grow = i * 2.0f * s;
-                var sr = new RectangleF(body.X - grow, body.Y - grow * 0.55f + 5f * s, body.Width + grow * 2f, body.Height + grow * 1.3f);
-                using (GraphicsPath sp = RR(sr, R + grow))
-                using (var sb = new SolidBrush(Color.FromArgb(13, 0, 0, 0)))
-                    g.FillPath(sb, sp);
-            }
-
-            var bodyPathRc = new RectangleF(body.X + 0.5f, body.Y + 0.5f, body.Width - 1f, body.Height - 1f);
-            using (GraphicsPath bp = RR(bodyPathRc, R))
-            {
-                using (var gb = new LinearGradientBrush(body, Color.FromArgb(252, 30, 33, 46), Color.FromArgb(252, 17, 19, 28), 90f))
-                    g.FillPath(gb, bp);
-                using (var bd = new Pen(Color.FromArgb(54, 255, 255, 255), 1f))
-                    g.DrawPath(bd, bp);
-            }
-            var inner = new RectangleF(body.X + 1.5f, body.Y + 1.5f, body.Width - 3f, body.Height - 3f);
-            using (GraphicsPath ip = RR(inner, R - 1f))
-            using (var ipen = new Pen(Color.FromArgb(12, 255, 255, 255), 1f))
-                g.DrawPath(ipen, ip);
-
             var prevInterp = g.InterpolationMode;
+            if (_cachedBgBmp != null)
+            {
+                g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                g.DrawImageUnscaled(_cachedBgBmp, 0, 0);
+                g.InterpolationMode = prevInterp;
+            }
             for (int i = 0; i < _items.Count; i++)
             {
                 var it = _items[i];
@@ -21513,6 +22959,20 @@ namespace DynamicIslandWin
                         g.FillRectangle(br, cx + 2.5f * u, cy - 2.2f * u, 1.8f * u, 1.6f * u);
                         g.FillRectangle(br, cx - 3.5f * u, cy + 1.2f * u, 7.0f * u, 1.6f * u);
                         break;
+                    case "info":
+                        g.DrawEllipse(pen, cx - 5.8f * u, cy - 5.8f * u, 11.6f * u, 11.6f * u);
+                        g.FillEllipse(br, cx - 0.9f * u, cy - 3.5f * u, 1.8f * u, 1.8f * u);
+                        g.DrawLine(pen, cx, cy - 0.6f * u, cx, cy + 3.4f * u);
+                        break;
+                    case "heart":
+                        using (var hp = new GraphicsPath())
+                        {
+                            hp.AddBezier(cx, cy + 5.2f * u, cx - 7.0f * u, cy + 0.6f * u, cx - 5.2f * u, cy - 5.4f * u, cx, cy - 2.0f * u);
+                            hp.AddBezier(cx, cy - 2.0f * u, cx + 5.2f * u, cy - 5.4f * u, cx + 7.0f * u, cy + 0.6f * u, cx, cy + 5.2f * u);
+                            hp.CloseFigure();
+                            g.DrawPath(pen, hp);
+                        }
+                        break;
                 }
             }
         }
@@ -21529,9 +22989,10 @@ namespace DynamicIslandWin
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            try { _menuVsync.Dispose(); } catch { }
+            if (_childMenu == null) { try { _sharedMenuVsync.SetActive(false); } catch { } }
             try { if (_anim != null) { _anim.Stop(); _anim.Dispose(); _anim = null; } } catch { }
             if (_childMenu != null) { var c = _childMenu; _childMenu = null; try { c.Close(); } catch { } }
+            try { if (_cachedBgBmp != null) { _cachedBgBmp.Dispose(); _cachedBgBmp = null; } } catch { }
             try { if (_g != null) { _g.Dispose(); _g = null; } } catch { }
             try { if (_wrap != null) { _wrap.Dispose(); _wrap = null; } } catch { }
             try
@@ -21562,18 +23023,52 @@ namespace DynamicIslandWin
         private readonly StringFormat _sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
         public event Action ProfilesChanged;
 
+        private const int LogicalW = 760;
+        private const int LogicalH = 504;
+        private float _dpiScale = 1.0f;
+
         public GameProfilesDialogForm(IslandConfigData cfg)
         {
             _cfg = cfg ?? new IslandConfigData();
             if (_cfg.game_profiles == null) _cfg.game_profiles = new List<GameProfileRule>();
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterParent;
-            Size = new Size(760, 490);
             BackColor = Color.FromArgb(13, 15, 22);
             DoubleBuffered = true;
             KeyPreview = true;
             ShowInTaskbar = false;
             TopMost = true;
+            ApplyDpiScale();
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        private void ApplyDpiScale()
+        {
+            float dpi = 96f;
+            try { if (IsHandleCreated) { uint d = NativeWin32.GetDpiForWindow(Handle); if (d >= 72 && d <= 384) dpi = d; } } catch { }
+            if (dpi == 96f) { try { using (Graphics g = CreateGraphics()) dpi = g.DpiX; } catch { } }
+            Rectangle wa = Screen.FromControl(this).WorkingArea;
+            float s = Math.Max(0.85f, Math.Min(dpi / 96f, Math.Min((wa.Width - 24f) / LogicalW, (wa.Height - 24f) / LogicalH)));
+            _dpiScale = s;
+            ClientSize = new Size((int)Math.Round(LogicalW * s), (int)Math.Round(LogicalH * s));
+            NativeWin32.SetRoundedRegionSafe(this, Width + 1, Height + 1, (int)Math.Round(12f * s));
+        }
+
+        private PointF ToLogical(Point p) { float s = Math.Max(0.5f, _dpiScale); return new PointF(p.X / s, p.Y / s); }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == NativeWin32.WM_DPICHANGED) { ApplyDpiScale(); Invalidate(); }
         }
 
         private void NotifyChanged()
@@ -21597,42 +23092,41 @@ namespace DynamicIslandWin
             Invalidate();
         }
 
+        private int _lastHoverIdx = -1;
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            _mousePt = e.Location;
-            bool over = false;
-            for (int i = 0; i < _hits.Count; i++) if (_hits[i].Key.Contains(_mousePt)) { over = true; break; }
-            Cursor = over ? Cursors.Hand : Cursors.Default;
-            Invalidate();
+            _mousePt = ToLogical(e.Location);
+            int hitIdx = -1;
+            for (int i = 0; i < _hits.Count; i++) if (_hits[i].Key.Contains(_mousePt)) { hitIdx = i; break; }
+            Cursor = hitIdx >= 0 ? Cursors.Hand : Cursors.Default;
+            if (hitIdx != _lastHoverIdx)
+            {
+                _lastHoverIdx = hitIdx;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
+            PointF pt = ToLogical(e.Location);
             for (int i = _hits.Count - 1; i >= 0; i--)
             {
-                if (_hits[i].Key.Contains(e.Location))
+                if (_hits[i].Key.Contains(pt))
                 {
                     _hits[i].Value();
                     return;
                 }
             }
-            if (e.Y < 56) NativeWin32.BeginNativeCaptionDrag(Handle);
+            if (pt.Y < 56f) NativeWin32.BeginNativeCaptionDrag(Handle);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            try
-            {
-                using (var rp = RoundRc(new RectangleF(0, 0, Width, Height), 14f))
-                {
-                    Region oldR = Region;
-                    Region = new Region(rp);
-                    if (oldR != null) oldR.Dispose();
-                }
-            }
-            catch { }
+            ApplyDpiScale();
+            Invalidate();
         }
 
         private static GraphicsPath RoundRc(RectangleF r, float rad)
@@ -21671,10 +23165,14 @@ namespace DynamicIslandWin
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(_dpiScale, _dpiScale);
             _hits.Clear();
 
-            var outer = new RectangleF(1, 1, Width - 2, Height - 2);
-            using (var bp = RoundRc(outer, 14f))
+            float W = LogicalW;
+            float H = LogicalH;
+            float rad = NativeWin32.GetEffectiveBorderRadius(this, 12f);
+            var outer = new RectangleF(0.6f, 0.6f, W - 1.2f, H - 1.2f);
+            using (var bp = RoundRc(outer, rad))
             using (var bg = new SolidBrush(Color.FromArgb(14, 17, 25)))
             using (var bd = new Pen(Color.FromArgb(55, 255, 255, 255), 1.2f))
             {
@@ -21686,13 +23184,32 @@ namespace DynamicIslandWin
             using (var tb = new SolidBrush(Color.FromArgb(248, 250, 255)))
             using (var sb = new SolidBrush(Color.FromArgb(160, 175, 200)))
             {
-                g.DrawString("ПРОФИЛИ ИГРОВОГО ОВЕРЛЕЯ (.EXE И ПРЕСЕТЫ)", _fTitle, tb, new RectangleF(18, 12, 520, 24), _sfL);
+                g.DrawString("ПРОФИЛИ ИГРОВОГО ОВЕРЛЕЯ (.EXE И ПРЕСЕТЫ)", _fTitle, tb, new RectangleF(18, 12, 480, 24), _sfL);
                 string etwStatus = EtwFpsCounter.IsProcessElevated()
                     ? "ETW FPS: АКТИВЕН (права администратора)"
                     : "ETW FPS: выкл (для FPS запустите от администратора; без инъекций)";
-                g.DrawString(etwStatus, _fSub, sb, new RectangleF(18, 36, 560, 18), _sfL);
+                g.DrawString(etwStatus, _fSub, sb, new RectangleF(18, 36, 470, 18), _sfL);
             }
-            DrawBtn(g, new RectangleF(Width - 96, 16, 78, 26), "ЗАКРЫТЬ", false, false, () => Close());
+            if (!EtwFpsCounter.IsProcessElevated())
+            {
+                DrawBtn(g, new RectangleF(W - 242, 14, 140, 26), "🛡 ОТ АДМИНА (FPS)", true, false, () =>
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = Application.ExecutablePath,
+                            Arguments = "--replace",
+                            UseShellExecute = true,
+                            Verb = "runas"
+                        };
+                        Process.Start(psi);
+                        Application.Exit();
+                    }
+                    catch { }
+                });
+            }
+            DrawBtn(g, new RectangleF(W - 96, 14, 78, 26), "ЗАКРЫТЬ", false, false, () => Close());
 
             // Action toolbar: add from running process / browse .exe / default preset
             float ty = 62f;
@@ -21715,7 +23232,7 @@ namespace DynamicIslandWin
                         }, false, "gear");
                     }
                 }
-                m.ShowAt(PointToScreen(new Point(18, (int)ty + 32)), this);
+                m.ShowAt(PointToScreen(new Point((int)Math.Round(18 * _dpiScale), (int)Math.Round((ty + 32) * _dpiScale))), this);
             });
             DrawBtn(g, new RectangleF(232, ty, 152, 28), "+ ОБЗОР .EXE...", false, false, () =>
             {
@@ -21731,7 +23248,7 @@ namespace DynamicIslandWin
                 }
             });
             string defP = _cfg.game_default_preset ?? GameOverlayProfileManager.PresetShooter;
-            DrawBtn(g, new RectangleF(392, ty, 350, 28), "ПРЕСЕТ ПО УМОЛЧАНИЮ: " + defP.ToUpperInvariant() + " ▾", false, false, () =>
+            DrawBtn(g, new RectangleF(392, ty, W - 410, 28), "ПРЕСЕТ ПО УМОЛЧАНИЮ: " + defP.ToUpperInvariant() + " ▾", false, false, () =>
             {
                 var m = new IslandContextMenuForm();
                 m.AddHeader("Пресет для нераспознанных игр");
@@ -21740,7 +23257,7 @@ namespace DynamicIslandWin
                     string cap = pr;
                     m.AddItem(cap, () => { _cfg.game_default_preset = cap; NotifyChanged(); }, false, "gear", null, cap == defP);
                 }
-                m.ShowAt(PointToScreen(new Point(392, (int)ty + 32)), this);
+                m.ShowAt(PointToScreen(new Point((int)Math.Round(392 * _dpiScale), (int)Math.Round((ty + 32) * _dpiScale))), this);
             });
 
             // Profile rows (up to 5 visible, scrollable)
@@ -21753,13 +23270,13 @@ namespace DynamicIslandWin
             int total = profSnap.Count;
             if (total > 5)
             {
-                string scrTxt = string.Format("Показано {0}–{1} из {2} (колесо мыши)", _scrollIdx + 1, Math.Min(total, _scrollIdx + 5), total);
+                string scrTxt = string.Format("Показано {0}–{1} из {2} (колесо)", _scrollIdx + 1, Math.Min(total, _scrollIdx + 5), total);
                 using (var sb2 = new SolidBrush(Color.FromArgb(140, 210, 240)))
-                    g.DrawString(scrTxt, _fTiny, sb2, new RectangleF(Width - 260, 42, 242, 16), _sfC);
+                    g.DrawString(scrTxt, _fTiny, sb2, new RectangleF(W - 252, 42, 234, 16), _sfC);
             }
             if (total == 0)
             {
-                var emptyRc = new RectangleF(18, ry, Width - 36, 308);
+                var emptyRc = new RectangleF(18, ry, W - 36, 312);
                 using (var ep = RoundRc(emptyRc, 10f))
                 using (var eb = new SolidBrush(Color.FromArgb(20, 24, 34)))
                 using (var ed = new Pen(Color.FromArgb(40, 255, 255, 255), 1f))
@@ -21772,13 +23289,15 @@ namespace DynamicIslandWin
             }
             else
             {
+                bool hasScroll = total > 5;
+                float rowW = W - 36f - (hasScroll ? 10f : 0f);
                 int maxVis = Math.Min(5, total - _scrollIdx);
                 for (int vi = 0; vi < maxVis; vi++)
                 {
                     int idx = _scrollIdx + vi;
                     var rule = _cfg.game_profiles[idx];
                     if (rule == null) continue;
-                    var rowRc = new RectangleF(18, ry + vi * 62f, Width - 36, 56f);
+                    var rowRc = new RectangleF(18, ry + vi * 62f, rowW, 56f);
                     using (var rp = RoundRc(rowRc, 9f))
                     using (var rb = new SolidBrush(Color.FromArgb(22, 26, 38)))
                     using (var rpn = new Pen(Color.FromArgb(44, 255, 255, 255), 1f))
@@ -21793,7 +23312,7 @@ namespace DynamicIslandWin
                         g.DrawString(meta, _fTiny, ob, new RectangleF(rowRc.X + 12, rowRc.Y + 28, 250, 18), _sfL);
                     }
 
-                    // Preset dropdown button
+                    // Preset dropdown button + optional position reset button when custom_pos is active
                     var capRule = rule;
                     var preRc = new RectangleF(rowRc.X + 266, rowRc.Y + 8, 168, 22);
                     DrawBtn(g, preRc, (rule.preset_kind ?? GameOverlayProfileManager.PresetShooter) + " ▾", false, false, () =>
@@ -21804,8 +23323,18 @@ namespace DynamicIslandWin
                             string cp = pr;
                             m.AddItem(cp, () => { GameOverlayProfileManager.ApplyPresetDefaults(capRule, cp); NotifyChanged(); }, false, "gear", null, cp == capRule.preset_kind);
                         }
-                        m.ShowAt(PointToScreen(new Point((int)preRc.X, (int)preRc.Bottom + 4)), this);
+                        m.ShowAt(PointToScreen(new Point((int)Math.Round(preRc.X * _dpiScale), (int)Math.Round((preRc.Bottom + 4) * _dpiScale))), this);
                     });
+                    if (rule.custom_pos)
+                    {
+                        DrawBtn(g, new RectangleF(rowRc.X + 440, rowRc.Y + 8, 56, 22), "↺ Поз.", false, false, () =>
+                        {
+                            capRule.custom_pos = false;
+                            capRule.pos_x = 0;
+                            capRule.pos_y = 4;
+                            NotifyChanged();
+                        });
+                    }
 
                     // Metric toggle chips
                     if (rule.preset_kind != GameOverlayProfileManager.PresetDisabled)
@@ -21845,18 +23374,33 @@ namespace DynamicIslandWin
                         NotifyChanged();
                     });
                 }
+
+                if (hasScroll)
+                {
+                    var trRc = new RectangleF(W - 22f, ry, 4f, 304f);
+                    float thH = Math.Max(28f, trRc.Height * (5f / total));
+                    float thY = trRc.Y + (trRc.Height - thH) * ((float)_scrollIdx / Math.Max(1, total - 5));
+                    using (var trP = RoundRc(trRc, 2f))
+                    using (var thP = RoundRc(new RectangleF(trRc.X, thY, trRc.Width, thH), 2f))
+                    using (var trB = new SolidBrush(Color.FromArgb(24, 255, 255, 255)))
+                    using (var thB = new SolidBrush(Color.FromArgb(180, 34, 211, 238)))
+                    {
+                        g.FillPath(trB, trP);
+                        g.FillPath(thB, thP);
+                    }
+                }
             }
 
-            // Bottom anti-cheat & fullscreen safety note
-            var footRc = new RectangleF(18, Height - 66, Width - 36, 50);
+            // Bottom anti-cheat & fullscreen safety note (generous 62px height so 3 lines never clip)
+            var footRc = new RectangleF(18, H - 76, W - 36, 62);
             using (var fp = RoundRc(footRc, 8f))
             using (var fb = new SolidBrush(Color.FromArgb(20, 24, 34)))
             using (var fpn = new Pen(Color.FromArgb(46, 34, 211, 238), 1f))
             using (var ft = new SolidBrush(Color.FromArgb(182, 204, 232)))
             {
                 g.FillPath(fb, fp); g.DrawPath(fpn, fp);
-                g.DrawString("Безопасно для античитов (Vanguard / EAC / BattlEye / VAC): никаких DLL-инъекций и перехватов DirectX/Vulkan.\nДля старых игр с Legacy Exclusive Fullscreen рекомендуется режим «Окно без рамки» (Borderless) или оптимизация во весь экран Windows.\nИзменения позиции и прозрачности по RAlt в игре автоматически сохраняются в профиль активного .exe.",
-                    _fTiny, ft, new RectangleF(footRc.X + 10, footRc.Y + 5, footRc.Width - 20, footRc.Height - 8));
+                g.DrawString("Безопасно для античитов (Vanguard / EAC / BattlEye / VAC): никаких DLL-инъекций и перехватов DirectX/Vulkan.\nДля старых игр с Legacy Exclusive Fullscreen рекомендуется режим «Окно без рамки» (Borderless).\nИзменения позиции и прозрачности по RAlt в игре автоматически сохраняются в профиль активного .exe.",
+                    _fTiny, ft, new RectangleF(footRc.X + 10, footRc.Y + 6, footRc.Width - 20, footRc.Height - 10));
             }
         }
 
@@ -21864,6 +23408,7 @@ namespace DynamicIslandWin
         {
             if (disposing)
             {
+                try { if (Region != null) { Region r = Region; Region = null; r.Dispose(); } } catch { }
                 try { _fTitle.Dispose(); _fSub.Dispose(); _fMono.Dispose(); _fTiny.Dispose(); _sfL.Dispose(); _sfC.Dispose(); } catch { }
             }
             base.Dispose(disposing);
@@ -21875,7 +23420,12 @@ namespace DynamicIslandWin
         private readonly IslandConfigData _cfg;
         public event Action WhitelistChanged;
         private readonly List<KeyValuePair<RectangleF, Action>> _hits = new List<KeyValuePair<RectangleF, Action>>();
-        private Point _mousePt = new Point(-100, -100);
+        private const int LogicalW = 580;
+        private const int LogicalH = 446;
+        private float _dpiScale = 1.0f;
+        private PointF _mousePt = new PointF(-100, -100);
+        private readonly DarkCueTextBox _manualBox;
+        private readonly RectangleF _rcManualInput = new RectangleF(18f, 158f, 434f, 28f);
         private readonly Font _fTitle = new Font("Segoe UI", 13.5f, FontStyle.Bold, GraphicsUnit.Pixel);
         private readonly Font _fSub = new Font("Segoe UI", 11.2f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _fTiny = new Font("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -21889,12 +23439,92 @@ namespace DynamicIslandWin
             if (_cfg.notif_whitelist == null) _cfg.notif_whitelist = new List<string> { "telegram", "discord", "steam" };
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterParent;
-            Size = new Size(560, 380);
             BackColor = Color.FromArgb(14, 17, 25);
             DoubleBuffered = true;
             KeyPreview = true;
             ShowInTaskbar = false;
             TopMost = true;
+
+            _manualBox = new DarkCueTextBox
+            {
+                BackColor = Color.FromArgb(20, 24, 34),
+                ForeColor = Color.FromArgb(245, 248, 255),
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel),
+                PlaceholderText = "Имя процесса или ключевое слово (напр. slack, mail) + Enter",
+                MaxLength = 64
+            };
+            _manualBox.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    AddManualInputEntry();
+                }
+                else if (e.KeyCode == Keys.Escape)
+                {
+                    e.SuppressKeyPress = true;
+                    Close();
+                }
+            };
+            Controls.Add(_manualBox);
+            ApplyDpiScale();
+        }
+
+        private void AddManualInputEntry()
+        {
+            string raw = (_manualBox != null ? _manualBox.Text : "").Trim().ToLowerInvariant();
+            if (raw.EndsWith(".exe")) raw = raw.Substring(0, raw.Length - 4).Trim();
+            if (string.IsNullOrEmpty(raw)) return;
+            if (!HasEntry(raw))
+            {
+                _cfg.notif_whitelist.Add(raw);
+                NotifyChanged();
+            }
+            if (_manualBox != null) _manualBox.Text = "";
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        private void ApplyDpiScale()
+        {
+            float dpi = 96f;
+            try { if (IsHandleCreated) { uint d = NativeWin32.GetDpiForWindow(Handle); if (d >= 72 && d <= 384) dpi = d; } } catch { }
+            if (dpi == 96f) { try { using (Graphics g = CreateGraphics()) dpi = g.DpiX; } catch { } }
+            Rectangle wa = Screen.FromControl(this).WorkingArea;
+            float s = Math.Max(0.85f, Math.Min(dpi / 96f, Math.Min((wa.Width - 24f) / LogicalW, (wa.Height - 24f) / LogicalH)));
+            _dpiScale = s;
+            ClientSize = new Size((int)Math.Round(LogicalW * s), (int)Math.Round(LogicalH * s));
+            if (_manualBox != null && !_manualBox.IsDisposed)
+            {
+                try
+                {
+                    Font oldF = _manualBox.Font;
+                    _manualBox.Font = new Font("Segoe UI", 11.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+                    if (oldF != null) oldF.Dispose();
+                }
+                catch { }
+                int bh = Math.Max(15, _manualBox.PreferredHeight);
+                int ix = (int)Math.Round((_rcManualInput.X + 10f) * s);
+                int iy = (int)Math.Round(_rcManualInput.Y * s) + Math.Max(2, ((int)Math.Round(_rcManualInput.Height * s) - bh) / 2);
+                _manualBox.SetBounds(ix, iy, Math.Max(100, (int)Math.Round((_rcManualInput.Width - 20f) * s)), bh);
+            }
+            NativeWin32.SetRoundedRegionSafe(this, Width + 1, Height + 1, (int)Math.Round(12f * s));
+        }
+
+        private PointF ToLogical(Point p) { float s = Math.Max(0.5f, _dpiScale); return new PointF(p.X / s, p.Y / s); }
+
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == NativeWin32.WM_DPICHANGED) { ApplyDpiScale(); Invalidate(); }
         }
 
         private void NotifyChanged()
@@ -21913,35 +23543,34 @@ namespace DynamicIslandWin
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            try
-            {
-                using (var rp = RoundRc(new RectangleF(0, 0, Width, Height), 14f))
-                {
-                    Region oldR = Region;
-                    Region = new Region(rp);
-                    if (oldR != null) oldR.Dispose();
-                }
-            }
-            catch { }
+            ApplyDpiScale();
+            Invalidate();
         }
+
+        private int _lastHoverIdx = -1;
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            _mousePt = e.Location;
-            bool over = false;
-            for (int i = 0; i < _hits.Count; i++) if (_hits[i].Key.Contains(_mousePt)) { over = true; break; }
-            Cursor = over ? Cursors.Hand : Cursors.Default;
-            Invalidate();
+            _mousePt = ToLogical(e.Location);
+            int hitIdx = -1;
+            for (int i = 0; i < _hits.Count; i++) if (_hits[i].Key.Contains(_mousePt)) { hitIdx = i; break; }
+            Cursor = hitIdx >= 0 ? Cursors.Hand : Cursors.Default;
+            if (hitIdx != _lastHoverIdx)
+            {
+                _lastHoverIdx = hitIdx;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
+            PointF pt = ToLogical(e.Location);
             for (int i = _hits.Count - 1; i >= 0; i--)
             {
-                if (_hits[i].Key.Contains(e.Location)) { _hits[i].Value(); return; }
+                if (_hits[i].Key.Contains(pt)) { _hits[i].Value(); return; }
             }
-            if (e.Y < 50) NativeWin32.BeginNativeCaptionDrag(Handle);
+            if (pt.Y < 50f) NativeWin32.BeginNativeCaptionDrag(Handle);
         }
 
         private static GraphicsPath RoundRc(RectangleF r, float rad)
@@ -22003,9 +23632,13 @@ namespace DynamicIslandWin
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(_dpiScale, _dpiScale);
             _hits.Clear();
 
-            using (var bp = RoundRc(new RectangleF(1, 1, Width - 2, Height - 2), 14f))
+            float W = LogicalW;
+            float H = LogicalH;
+            float rad = NativeWin32.GetEffectiveBorderRadius(this, 12f);
+            using (var bp = RoundRc(new RectangleF(0.6f, 0.6f, W - 1.2f, H - 1.2f), rad))
             using (var bg = new SolidBrush(Color.FromArgb(14, 17, 25)))
             using (var bd = new Pen(Color.FromArgb(58, 255, 255, 255), 1.2f))
             {
@@ -22015,23 +23648,24 @@ namespace DynamicIslandWin
             using (var tb = new SolidBrush(Color.FromArgb(248, 250, 255)))
             using (var sb = new SolidBrush(Color.FromArgb(165, 180, 206)))
             {
-                g.DrawString("БЕЛЫЙ СПИСОК УВЕДОМЛЕНИЙ ОСТРОВА", _fTitle, tb, new RectangleF(18, 12, 420, 22), _sfL);
-                g.DrawString("Только выбранные приложения показывают пилюлю (0% CPU в простое)", _fSub, sb, new RectangleF(18, 35, Width - 120, 18), _sfL);
+                g.DrawString("БЕЛЫЙ СПИСОК УВЕДОМЛЕНИЙ ОСТРОВА", _fTitle, tb, new RectangleF(18, 12, 440, 22), _sfL);
+                g.DrawString("Только выбранные приложения показывают пилюлю (0% CPU в простое)", _fSub, sb, new RectangleF(18, 35, W - 120, 18), _sfL);
             }
-            DrawBtn(g, new RectangleF(Width - 94, 14, 76, 26), "ЗАКРЫТЬ", false, false, () => Close());
+            DrawBtn(g, new RectangleF(W - 94, 14, 76, 26), "ЗАКРЫТЬ", false, false, () => Close());
 
-            // Quick toggle chips
+            // Quick toggle chips (86px wide so '✓ WHATSAPP' fits cleanly)
             using (var hb = new SolidBrush(Color.FromArgb(145, 165, 195)))
                 g.DrawString("БЫСТРЫЙ ВЫБОР ПРИЛОЖЕНИЙ:", _fTiny, hb, new RectangleF(18, 66, 300, 16), _sfL);
 
             float cx = 18f, cy = 86f;
+            float chipW = (W - 36f - 5f * 6f) / 6f;
             for (int i = 0; i < QuickPresets.Length; i++)
             {
                 string pr = QuickPresets[i];
                 bool on = HasEntry(pr);
-                var rc = new RectangleF(cx, cy, 82f, 26f);
+                var rc = new RectangleF(cx, cy, chipW, 26f);
                 DrawBtn(g, rc, (on ? "✓ " : "+ ") + pr.ToUpperInvariant(), on, false, () => ToggleEntry(pr));
-                cx += 88f;
+                cx += chipW + 6f;
             }
 
             // Add running app button
@@ -22049,19 +23683,31 @@ namespace DynamicIslandWin
                         m.AddItem(ex, () => { if (!HasEntry(stem)) { _cfg.notif_whitelist.Add(stem); NotifyChanged(); } }, false, "gear", null, HasEntry(stem));
                     }
                 }
-                m.ShowAt(PointToScreen(new Point(18, 154)), this);
+                m.ShowAt(PointToScreen(new Point((int)Math.Round(18 * _dpiScale), (int)Math.Round(154 * _dpiScale))), this);
             });
-            DrawBtn(g, new RectangleF(266, 124, 132, 26), "СБРОС (TG/DC/ST)", false, false, () =>
+            DrawBtn(g, new RectangleF(266, 124, 136, 26), "СБРОС (TG/DC/ST)", false, false, () =>
             {
                 _cfg.notif_whitelist = new List<string> { "telegram", "discord", "steam" };
                 NotifyChanged();
             });
 
+            // Manual process/keyword input box + Add button
+            bool manFocused = _manualBox != null && _manualBox.Focused;
+            using (var mp = RoundRc(_rcManualInput, 7f))
+            using (var mb = new SolidBrush(Color.FromArgb(20, 24, 34)))
+            using (var mpn = new Pen(Color.FromArgb(manFocused ? 140 : 48, 34, 211, 238), 1f))
+            {
+                g.FillPath(mb, mp);
+                g.DrawPath(mpn, mp);
+            }
+            DrawBtn(g, new RectangleF(_rcManualInput.Right + 8f, _rcManualInput.Y, W - 18f - (_rcManualInput.Right + 8f), _rcManualInput.Height),
+                "+ ДОБАВИТЬ", true, false, () => AddManualInputEntry());
+
             // Active list
             using (var hb2 = new SolidBrush(Color.FromArgb(145, 165, 195)))
-                g.DrawString("АКТИВНЫЕ ФИЛЬТРЫ (" + _cfg.notif_whitelist.Count + "):", _fTiny, hb2, new RectangleF(18, 162, 300, 16), _sfL);
+                g.DrawString("АКТИВНЫЕ ФИЛЬТРЫ (" + _cfg.notif_whitelist.Count + "):", _fTiny, hb2, new RectangleF(18, 198, 300, 16), _sfL);
 
-            var listRc = new RectangleF(18, 182, Width - 36, 134);
+            var listRc = new RectangleF(18, 218, W - 36, 160);
             using (var lp = RoundRc(listRc, 9f))
             using (var lb = new SolidBrush(Color.FromArgb(20, 24, 34)))
             using (var lpn = new Pen(Color.FromArgb(40, 255, 255, 255), 1f))
@@ -22069,12 +23715,13 @@ namespace DynamicIslandWin
                 g.FillPath(lb, lp); g.DrawPath(lpn, lp);
             }
             float lx = listRc.X + 10, ly = listRc.Y + 10;
+            int hiddenCount = 0;
             for (int i = 0; i < _cfg.notif_whitelist.Count; i++)
             {
                 string item = _cfg.notif_whitelist[i];
-                float w = Math.Max(82f, Math.Min(154f, item.Length * 8.2f + 34f));
+                float w = Math.Max(82f, Math.Min(160f, item.Length * 8.2f + 34f));
                 if (lx + w > listRc.Right - 8) { lx = listRc.X + 10; ly += 30f; }
-                if (ly + 24f > listRc.Bottom - 6) break;
+                if (ly + 24f > listRc.Bottom - 8) { hiddenCount = _cfg.notif_whitelist.Count - i; break; }
                 var chipRc = new RectangleF(lx, ly, w, 24f);
                 int capI = i;
                 DrawBtn(g, chipRc, item + "  ×", false, false, () =>
@@ -22083,16 +23730,26 @@ namespace DynamicIslandWin
                 });
                 lx += w + 8f;
             }
+            if (hiddenCount > 0)
+            {
+                using (var mb = new SolidBrush(Color.FromArgb(140, 210, 240)))
+                    g.DrawString("+" + hiddenCount + " ещё", _fTiny, mb, new RectangleF(listRc.Right - 66, listRc.Bottom - 20, 58, 16), _sfC);
+            }
 
             // Footer hint
             using (var ft = new SolidBrush(Color.FromArgb(165, 185, 215)))
                 g.DrawString("ЛКМ по пилюле уведомления — открыть окно приложения • ПКМ / × / свайп — смахнуть.\nПоддерживаются Telegram (вкл. AyuGram/Unigram), Discord, Steam и любые другие приложения.",
-                    _fSub, ft, new RectangleF(18, Height - 52, Width - 36, 40));
+                    _fSub, ft, new RectangleF(18, H - 52, W - 36, 40));
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { try { _fTitle.Dispose(); _fSub.Dispose(); _fTiny.Dispose(); _sfL.Dispose(); _sfC.Dispose(); } catch { } }
+            if (disposing)
+            {
+                try { if (Region != null) { Region r = Region; Region = null; r.Dispose(); } } catch { }
+                try { if (_manualBox != null && _manualBox.Font != null) _manualBox.Font.Dispose(); } catch { }
+                try { _fTitle.Dispose(); _fSub.Dispose(); _fTiny.Dispose(); _sfL.Dispose(); _sfC.Dispose(); } catch { }
+            }
             base.Dispose(disposing);
         }
     }
@@ -22129,19 +23786,25 @@ namespace DynamicIslandWin
 
         protected override void WndProc(ref Message m)
         {
+            // Suppress bright light-mode Win32 Edit context menu (WM_CONTEXTMENU = 0x007B)
+            if (m.Msg == 0x007B)
+            {
+                return;
+            }
             base.WndProc(ref m);
-            // WM_PAINT (0x000F): render crisp monotone dark-theme placeholder without relying on OS COLOR_GRAYTEXT or focus rectangle
+            // WM_PAINT (0x000F): render crisp monotone dark-theme placeholder without clobbering the blinking caret at x=0..1
             if (m.Msg == 0x000F && TextLength == 0 && !string.IsNullOrEmpty(PlaceholderText))
             {
                 try
                 {
                     using (Graphics g = CreateGraphics())
                     {
+                        int padL = Focused ? 4 : 2;
                         TextRenderer.DrawText(
                             g,
                             PlaceholderText,
                             Font,
-                            new Rectangle(2, 0, Math.Max(10, Width - 3), Height),
+                            new Rectangle(padL, 0, Math.Max(10, Width - padL - 2), Height),
                             PlaceholderColor,
                             BackColor,
                             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
@@ -22194,6 +23857,13 @@ namespace DynamicIslandWin
             return path;
         }
 
+        private static readonly Font _fHelpSec = new Font("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private static readonly Font _fHelpMeta = new Font("Segoe UI", 9.8f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private static readonly Font _fHelpChip = new Font("Consolas", 10.2f, FontStyle.Regular, GraphicsUnit.Pixel);
+        private static readonly StringFormat _sfHelpL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private static readonly StringFormat _sfHelpR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        private static readonly StringFormat _sfHelpC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
+
         public static void DrawQuickExampleChips(
             Graphics g,
             RectangleF container,
@@ -22206,8 +23876,8 @@ namespace DynamicIslandWin
             if (outChipRects != null) outChipRects.Clear();
             if (container.Width < 120f || container.Height < 18f) return;
 
-            using (var sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
-            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            var sfL = _sfHelpL;
+            var sfC = _sfHelpC;
             using (var lblBrush = new SolidBrush(Color.FromArgb((int)(alpha * 0.60f), 178, 186, 204)))
             {
                 float curX = container.X + 10f;
@@ -22261,12 +23931,12 @@ namespace DynamicIslandWin
             List<KeyValuePair<RectangleF, string>> outChipRects)
         {
             if (outChipRects != null) outChipRects.Clear();
-            using (var fSec = new Font("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var fMeta = new Font("Segoe UI", 9.8f, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var fChip = new Font("Consolas", 10.2f, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-            using (var sfR = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-            using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            var fSec = _fHelpSec;
+            var fMeta = _fHelpMeta;
+            var fChip = _fHelpChip;
+            var sfL = _sfHelpL;
+            var sfR = _sfHelpR;
+            var sfC = _sfHelpC;
             using (var brCard = new SolidBrush(Color.FromArgb(20, 22, 29)))
             using (var penCard = new Pen(Color.FromArgb(34, 255, 255, 255), 1f))
             using (var brHead = new SolidBrush(Color.FromArgb(234, 238, 246)))
@@ -22343,7 +24013,10 @@ namespace DynamicIslandWin
         private readonly Action<string> _onExamplePicked;
         private readonly List<KeyValuePair<RectangleF, string>> _chipRects = new List<KeyValuePair<RectangleF, string>>();
         private RectangleF _rcCloseBtn = RectangleF.Empty;
-        private Point _hoverPt = new Point(-999, -999);
+        private const int LogicalW = 448;
+        private const int LogicalH = 228;
+        private float _dpiScale = 1.0f;
+        private PointF _hoverPt = new PointF(-999, -999);
         private readonly Font _fTitle = new Font("Segoe UI Semibold", 10.8f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly Font _fSub = new Font("Segoe UI", 10.0f, FontStyle.Regular, GraphicsUnit.Pixel);
         private readonly StringFormat _sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
@@ -22356,49 +24029,69 @@ namespace DynamicIslandWin
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Location = screenPos;
-            Size = new Size(448, 228);
             BackColor = WindowBg;
             DoubleBuffered = true;
             TopMost = true;
             ShowInTaskbar = false;
             KeyPreview = true;
-            _rcCloseBtn = new RectangleF(Width - 32f, 5f, 20f, 18f);
+            _rcCloseBtn = new RectangleF(LogicalW - 32f, 5f, 20f, 18f);
+            ApplyDpiScale();
 
             KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) { e.SuppressKeyPress = true; Close(); } };
             Deactivate += (s, e) => { try { Close(); } catch { } };
         }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        private void ApplyDpiScale()
+        {
+            float dpi = 96f;
+            try { if (IsHandleCreated) { uint d = NativeWin32.GetDpiForWindow(Handle); if (d >= 72 && d <= 384) dpi = d; } } catch { }
+            if (dpi == 96f) { try { using (Graphics g = CreateGraphics()) dpi = g.DpiX; } catch { } }
+            _dpiScale = Math.Max(0.85f, Math.Min(2.0f, dpi / 96f));
+            ClientSize = new Size((int)Math.Round(LogicalW * _dpiScale), (int)Math.Round(LogicalH * _dpiScale));
+            NativeWin32.SetRoundedRegionSafe(this, Width + 1, Height + 1, (int)Math.Round(12f * _dpiScale));
+        }
+
+        private PointF ToLogical(Point p) { float s = Math.Max(0.5f, _dpiScale); return new PointF(p.X / s, p.Y / s); }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            try
-            {
-                NativeWin32.TryEnableDwmRoundedCorners(Handle);
-                using (GraphicsPath p = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0, 0, Width, Height), 13f))
-                {
-                    Region oldR = Region; Region = new Region(p); if (oldR != null) oldR.Dispose();
-                }
-            }
-            catch { }
+            ApplyDpiScale();
             NativeWin32.ForceForegroundWindow(Handle);
             Activate();
         }
 
+        private int _lastHoverIdx = -2;
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            _hoverPt = e.Location;
-            bool hand = _rcCloseBtn.Contains(e.Location);
-            for (int i = 0; !hand && i < _chipRects.Count; i++)
-                if (_chipRects[i].Key.Contains(e.Location)) hand = true;
-            Cursor = hand ? Cursors.Hand : Cursors.Default;
-            Invalidate();
+            _hoverPt = ToLogical(e.Location);
+            int idx = _rcCloseBtn.Contains(_hoverPt) ? -1 : -2;
+            for (int i = 0; idx == -2 && i < _chipRects.Count; i++)
+                if (_chipRects[i].Key.Contains(_hoverPt)) idx = i;
+            Cursor = idx != -2 ? Cursors.Hand : Cursors.Default;
+            if (idx != _lastHoverIdx)
+            {
+                _lastHoverIdx = idx;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            _hoverPt = new Point(-999, -999);
+            _hoverPt = new PointF(-999, -999);
             Cursor = Cursors.Default;
             Invalidate();
         }
@@ -22407,10 +24100,11 @@ namespace DynamicIslandWin
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (_rcCloseBtn.Contains(e.Location)) { Close(); return; }
+            PointF pt = ToLogical(e.Location);
+            if (_rcCloseBtn.Contains(pt)) { Close(); return; }
             for (int i = 0; i < _chipRects.Count; i++)
             {
-                if (_chipRects[i].Key.Contains(e.Location))
+                if (_chipRects[i].Key.Contains(pt))
                 {
                     string picked = _chipRects[i].Value;
                     Close();
@@ -22418,7 +24112,7 @@ namespace DynamicIslandWin
                     return;
                 }
             }
-            if (e.Y < 26) NativeWin32.BeginNativeCaptionDrag(Handle);
+            if (pt.Y < 26f) NativeWin32.BeginNativeCaptionDrag(Handle);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -22426,8 +24120,10 @@ namespace DynamicIslandWin
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(_dpiScale, _dpiScale);
 
-            using (GraphicsPath outer = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 13f))
+            float rad = NativeWin32.GetEffectiveBorderRadius(this, 12f);
+            using (GraphicsPath outer = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0.5f, 0.5f, LogicalW - 1.5f, LogicalH - 1.5f), rad))
             using (var pen = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
                 g.DrawPath(pen, outer);
 
@@ -22435,7 +24131,7 @@ namespace DynamicIslandWin
             using (var mb = new SolidBrush(Color.FromArgb(136, 144, 162)))
             {
                 g.DrawString("Как пользоваться калькулятором", _fTitle, hb, new RectangleF(14, 5, 230, 18), _sfL);
-                g.DrawString("Клик по примеру вставит его", _fSub, mb, new RectangleF(240, 5, Width - 280, 18), _sfR);
+                g.DrawString("Клик по примеру вставит его", _fSub, mb, new RectangleF(240, 5, LogicalW - 280, 18), _sfR);
             }
 
             bool closeHov = _rcCloseBtn.Contains(_hoverPt);
@@ -22447,13 +24143,14 @@ namespace DynamicIslandWin
                 g.DrawString("×", _fTitle, ct, _rcCloseBtn, _sfC);
             }
 
-            CalcHelpSheetRenderer.DrawHelpBlocks(g, new RectangleF(12f, 29f, Width - 24f, Height - 40f), _hoverPt, _chipRects);
+            CalcHelpSheetRenderer.DrawHelpBlocks(g, new RectangleF(12f, 29f, LogicalW - 24f, LogicalH - 40f), Point.Round(_hoverPt), _chipRects);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                try { if (Region != null) { Region r = Region; Region = null; r.Dispose(); } } catch { }
                 try { _fTitle.Dispose(); _fSub.Dispose(); _sfL.Dispose(); _sfC.Dispose(); _sfR.Dispose(); } catch { }
             }
             base.Dispose(disposing);
@@ -22462,8 +24159,11 @@ namespace DynamicIslandWin
 
     public sealed class QuickCalcPopupForm : Form
     {
+        private const int LogicalW = 448;
         private const int CollapsedHeight = 118;
         private const int ExpandedHeight = 314;
+        private float _dpiScale = 1.0f;
+        private float _curLogicalH = CollapsedHeight;
         private static readonly Color WindowBg = Color.FromArgb(14, 16, 21);
         private static readonly Color BlockSurface = Color.FromArgb(22, 24, 31);
         private readonly DarkCueTextBox _inputBox;
@@ -22473,9 +24173,12 @@ namespace DynamicIslandWin
         private bool _copiedFlash = false;
         private bool _showHelpPanel = false;
         private RectangleF _rcInputBox = RectangleF.Empty;
+        private RectangleF _rcClearBtn = RectangleF.Empty;
         private RectangleF _rcResultBox = RectangleF.Empty;
         private RectangleF _rcHelpBtn = RectangleF.Empty;
-        private Point _hoverPt = new Point(-999, -999);
+        private int _histIdx = -1;
+        private string _histDraft = "";
+        private PointF _hoverPt = new PointF(-999, -999);
         private readonly List<KeyValuePair<RectangleF, string>> _quickChipRects = new List<KeyValuePair<RectangleF, string>>();
         private readonly List<KeyValuePair<RectangleF, string>> _helpChipRects = new List<KeyValuePair<RectangleF, string>>();
         private readonly Font _fTitle = new Font("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -22494,29 +24197,27 @@ namespace DynamicIslandWin
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Location = screenPos;
-            Size = new Size(448, CollapsedHeight);
             BackColor = WindowBg;
             DoubleBuffered = true;
             TopMost = true;
             ShowInTaskbar = false;
             KeyPreview = true;
 
-            _rcHelpBtn = new RectangleF(Width - 34f, 5f, 22f, 18f);
-            _rcInputBox = new RectangleF(12f, 28f, Width - 24f, 34f);
-            _rcResultBox = new RectangleF(12f, 68f, Width - 24f, 38f);
+            _rcHelpBtn = new RectangleF(LogicalW - 34f, 5f, 22f, 18f);
+            _rcInputBox = new RectangleF(12f, 28f, LogicalW - 24f, 34f);
+            _rcClearBtn = new RectangleF(_rcInputBox.Right - 26f, _rcInputBox.Y + 7f, 20f, 20f);
+            _rcResultBox = new RectangleF(12f, 68f, LogicalW - 24f, 38f);
 
             _inputBox = new DarkCueTextBox
             {
                 BackColor = BlockSurface,
                 ForeColor = Color.FromArgb(248, 250, 255),
                 Font = new Font("Segoe UI", 13.0f, FontStyle.Regular, GraphicsUnit.Pixel),
-                PlaceholderText = "Введите выражение или валюту: 50 usd, 200+15%",
+                PlaceholderText = "Введите выражение или валюту: 50 usd + 20 eur, ans*2",
                 MaxLength = 120
             };
-            int boxH = Math.Max(16, _inputBox.PreferredHeight);
-            _inputBox.Location = new Point((int)_rcInputBox.X + 12, (int)_rcInputBox.Y + Math.Max(2, ((int)_rcInputBox.Height - boxH) / 2));
-            _inputBox.Width = (int)_rcInputBox.Width - 24;
-            _inputBox.Height = boxH;
+            Controls.Add(_inputBox);
+            ApplyDpiScale();
 
             _inputBox.TextChanged += (s, e) => EvaluateLive();
             _inputBox.KeyDown += (s, e) =>
@@ -22524,8 +24225,28 @@ namespace DynamicIslandWin
                 if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CopyResultToClipboard(); }
                 else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; Close(); }
                 else if (e.KeyCode == Keys.F1) { e.SuppressKeyPress = true; ToggleHelpPanel(); }
+                else if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down)
+                {
+                    var hist = QuickCalcEngine.GetHistorySnapshot();
+                    if (hist.Count > 0)
+                    {
+                        e.SuppressKeyPress = true;
+                        if (e.KeyCode == Keys.Up)
+                        {
+                            if (_histIdx < 0) { _histDraft = _inputBox.Text; _histIdx = 0; }
+                            else if (_histIdx + 1 < hist.Count) _histIdx++;
+                            _inputBox.Text = hist[_histIdx];
+                        }
+                        else
+                        {
+                            if (_histIdx > 0) { _histIdx--; _inputBox.Text = hist[_histIdx]; }
+                            else if (_histIdx == 0) { _histIdx = -1; _inputBox.Text = _histDraft; }
+                        }
+                        _inputBox.SelectionStart = _inputBox.TextLength;
+                        _inputBox.SelectionLength = 0;
+                    }
+                }
             };
-            Controls.Add(_inputBox);
 
             _flashTimer = new System.Windows.Forms.Timer { Interval = 1100 };
             _flashTimer.Tick += (s, e) => { _flashTimer.Stop(); _copiedFlash = false; Invalidate(); };
@@ -22544,16 +24265,42 @@ namespace DynamicIslandWin
             QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
         }
 
-        private void ApplyRoundedRegion()
+        protected override CreateParams CreateParams
         {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        private void ApplyDpiScale()
+        {
+            float dpi = 96f;
+            try { if (IsHandleCreated) { uint d = NativeWin32.GetDpiForWindow(Handle); if (d >= 72 && d <= 384) dpi = d; } } catch { }
+            if (dpi == 96f) { try { using (Graphics g = CreateGraphics()) dpi = g.DpiX; } catch { } }
+            _dpiScale = Math.Max(0.85f, Math.Min(2.0f, dpi / 96f));
+            ClientSize = new Size((int)Math.Round(LogicalW * _dpiScale), (int)Math.Round(_curLogicalH * _dpiScale));
             try
             {
-                using (GraphicsPath p = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0, 0, Width, Height), 13f))
-                {
-                    Region oldR = Region; Region = new Region(p); if (oldR != null) oldR.Dispose();
-                }
+                Font oldF = _inputBox.Font;
+                _inputBox.Font = new Font("Segoe UI", 13.0f * _dpiScale, FontStyle.Regular, GraphicsUnit.Pixel);
+                if (oldF != null) oldF.Dispose();
             }
             catch { }
+            int boxH = Math.Max(16, _inputBox.PreferredHeight);
+            int inX = (int)Math.Round((_rcInputBox.X + 12f) * _dpiScale);
+            int inY = (int)Math.Round(_rcInputBox.Y * _dpiScale) + Math.Max(2, ((int)Math.Round(_rcInputBox.Height * _dpiScale) - boxH) / 2);
+            _inputBox.SetBounds(inX, inY, Math.Max(80, (int)Math.Round((_rcInputBox.Width - 42f) * _dpiScale)), boxH);
+            ApplyRoundedRegion();
+        }
+
+        private PointF ToLogical(Point p) { float s = Math.Max(0.5f, _dpiScale); return new PointF(p.X / s, p.Y / s); }
+
+        private void ApplyRoundedRegion()
+        {
+            NativeWin32.SetRoundedRegionSafe(this, Width + 1, Height + 1, (int)Math.Round(12f * _dpiScale));
         }
 
         public void ToggleHelpPanel()
@@ -22564,8 +24311,9 @@ namespace DynamicIslandWin
                 try
                 {
                     Rectangle mon = NativeWin32.GetLiveMonitorBoundsForScreen(Screen.FromPoint(Location));
-                    if (Top + ExpandedHeight > mon.Bottom - 8)
-                        Top = Math.Max(mon.Top + 8, mon.Bottom - ExpandedHeight - 8);
+                    int expPx = (int)Math.Round(ExpandedHeight * _dpiScale);
+                    if (Top + expPx > mon.Bottom - 8)
+                        Top = Math.Max(mon.Top + 8, mon.Bottom - expPx - 8);
                 }
                 catch { }
             }
@@ -22575,19 +24323,21 @@ namespace DynamicIslandWin
 
         private void StepHelpHeightAnimation()
         {
-            int targetH = _showHelpPanel ? ExpandedHeight : CollapsedHeight;
-            int diff = targetH - Height;
-            if (Math.Abs(diff) <= 4)
+            float targetH = _showHelpPanel ? ExpandedHeight : CollapsedHeight;
+            float diff = targetH - _curLogicalH;
+            if (Math.Abs(diff) <= 4f)
             {
-                Height = targetH;
+                _curLogicalH = targetH;
+                Height = (int)Math.Round(_curLogicalH * _dpiScale);
                 _expandTimer.Stop();
                 ApplyRoundedRegion();
                 Invalidate();
                 return;
             }
-            int step = (int)Math.Round(diff * 0.36);
-            if (step == 0) step = diff > 0 ? 4 : -4;
-            Height += step;
+            float step = diff * 0.36f;
+            if (Math.Abs(step) < 4f) step = diff > 0 ? 4f : -4f;
+            _curLogicalH += step;
+            Height = (int)Math.Round(_curLogicalH * _dpiScale);
             ApplyRoundedRegion();
             Invalidate();
         }
@@ -22628,6 +24378,7 @@ namespace DynamicIslandWin
             if (!_hasValidResult || string.IsNullOrEmpty(_copyValue)) return;
             try
             {
+                QuickCalcEngine.RecordHistory(_inputBox.Text, _copyValue);
                 Clipboard.SetText(_copyValue);
                 _copiedFlash = true;
                 _flashTimer.Stop();
@@ -22640,30 +24391,38 @@ namespace DynamicIslandWin
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            try { NativeWin32.TryEnableDwmRoundedCorners(Handle); } catch { }
-            ApplyRoundedRegion();
+            ApplyDpiScale();
             NativeWin32.ForceForegroundWindow(Handle);
             Activate();
             _inputBox.Focus();
         }
 
+        private int _lastHoverKey = -999;
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            _hoverPt = e.Location;
-            bool hand = _rcHelpBtn.Contains(e.Location) || (_hasValidResult && _rcResultBox.Contains(e.Location));
-            for (int i = 0; !hand && i < _quickChipRects.Count; i++)
-                if (_quickChipRects[i].Key.Contains(e.Location)) hand = true;
-            for (int i = 0; !hand && i < _helpChipRects.Count; i++)
-                if (_helpChipRects[i].Key.Contains(e.Location)) hand = true;
-            Cursor = hand ? Cursors.Hand : Cursors.Default;
-            Invalidate();
+            _hoverPt = ToLogical(e.Location);
+            int hKey = -1;
+            if (_rcHelpBtn.Contains(_hoverPt)) hKey = 1000;
+            else if (_inputBox != null && _inputBox.TextLength > 0 && _rcClearBtn.Contains(_hoverPt)) hKey = 1002;
+            else if (_hasValidResult && _rcResultBox.Contains(_hoverPt)) hKey = 1001;
+            for (int i = 0; hKey < 0 && i < _quickChipRects.Count; i++)
+                if (_quickChipRects[i].Key.Contains(_hoverPt)) hKey = 2000 + i;
+            for (int i = 0; hKey < 0 && i < _helpChipRects.Count; i++)
+                if (_helpChipRects[i].Key.Contains(_hoverPt)) hKey = 3000 + i;
+            Cursor = hKey >= 0 ? Cursors.Hand : Cursors.Default;
+            if (hKey != _lastHoverKey)
+            {
+                _lastHoverKey = hKey;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            _hoverPt = new Point(-999, -999);
+            _hoverPt = new PointF(-999, -999);
             Cursor = Cursors.Default;
             Invalidate();
         }
@@ -22672,13 +24431,23 @@ namespace DynamicIslandWin
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (_rcHelpBtn.Contains(e.Location))
+            PointF pt = ToLogical(e.Location);
+            if (_rcHelpBtn.Contains(pt))
             {
                 ToggleHelpPanel();
                 _inputBox.Focus();
                 return;
             }
-            if (_rcInputBox.Contains(e.Location))
+            if (_inputBox != null && _inputBox.TextLength > 0 && _rcClearBtn.Contains(pt))
+            {
+                _inputBox.Text = "";
+                _histIdx = -1;
+                _histDraft = "";
+                _inputBox.Focus();
+                EvaluateLive();
+                return;
+            }
+            if (_rcInputBox.Contains(pt))
             {
                 _inputBox.Focus();
                 return;
@@ -22687,27 +24456,27 @@ namespace DynamicIslandWin
             {
                 for (int i = 0; i < _quickChipRects.Count; i++)
                 {
-                    if (_quickChipRects[i].Key.Contains(e.Location))
+                    if (_quickChipRects[i].Key.Contains(pt))
                     {
                         InsertExampleExpression(_quickChipRects[i].Value);
                         return;
                     }
                 }
             }
-            if (_showHelpPanel || Height > CollapsedHeight + 24)
+            if (_showHelpPanel || _curLogicalH > CollapsedHeight + 24f)
             {
                 for (int i = 0; i < _helpChipRects.Count; i++)
                 {
-                    if (_helpChipRects[i].Key.Contains(e.Location))
+                    if (_helpChipRects[i].Key.Contains(pt))
                     {
                         InsertExampleExpression(_helpChipRects[i].Value);
                         return;
                     }
                 }
             }
-            if (_rcResultBox.Contains(e.Location) && _hasValidResult)
+            if (_rcResultBox.Contains(pt) && _hasValidResult)
                 CopyResultToClipboard();
-            else if (e.Y < 26)
+            else if (pt.Y < 26f)
                 NativeWin32.BeginNativeCaptionDrag(Handle);
         }
 
@@ -22716,16 +24485,20 @@ namespace DynamicIslandWin
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.ScaleTransform(_dpiScale, _dpiScale);
 
-            using (GraphicsPath outerPath = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 13f))
+            float rad = NativeWin32.GetEffectiveBorderRadius(this, 12f);
+            using (GraphicsPath outerPath = CalcHelpSheetRenderer.BuildRoundedPath(new RectangleF(0.5f, 0.5f, LogicalW - 1.5f, _curLogicalH - 1.5f), rad))
             using (var bd = new Pen(Color.FromArgb(44, 255, 255, 255), 1.0f))
                 g.DrawPath(bd, outerPath);
 
             using (var hb = new SolidBrush(Color.FromArgb(232, 236, 244)))
             using (var mb = new SolidBrush(Color.FromArgb(136, 144, 162)))
             {
-                g.DrawString("Калькулятор и конвертер", _fTitle, hb, new RectangleF(14, 5, 196, 18), _sfL);
-                g.DrawString("Enter: копия • Esc: закрыть", _fHint, mb, new RectangleF(212, 5, _rcHelpBtn.Left - 220, 18), _sfR);
+                string fxBadge = QuickCalcEngine.FormatFxFreshnessBadge();
+                string titleStr = string.IsNullOrEmpty(fxBadge) ? "Калькулятор и конвертер" : ("Калькулятор  •  " + fxBadge);
+                g.DrawString(titleStr, _fTitle, hb, new RectangleF(14, 5, 224, 18), _sfL);
+                g.DrawString("↑↓ история • Enter: копия", _fHint, mb, new RectangleF(238, 5, _rcHelpBtn.Left - 244, 18), _sfR);
             }
 
             // Sleek '?' toggle button for interactive help guide
@@ -22751,6 +24524,17 @@ namespace DynamicIslandWin
                 g.FillPath(ib, inPath);
                 g.DrawPath(ip, inPath);
             }
+            if (_inputBox != null && _inputBox.TextLength > 0)
+            {
+                bool clrHov = _rcClearBtn.Contains(_hoverPt);
+                using (GraphicsPath cp = CalcHelpSheetRenderer.BuildRoundedPath(_rcClearBtn, 5f))
+                using (var cb = new SolidBrush(clrHov ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(18, 255, 255, 255)))
+                using (var ct = new SolidBrush(clrHov ? Color.FromArgb(250, 252, 255) : Color.FromArgb(165, 174, 194)))
+                {
+                    g.FillPath(cb, cp);
+                    g.DrawString("×", _fTitle, ct, _rcClearBtn, _sfC);
+                }
+            }
 
             // Monotone rounded result capsule (unified surface & corner radius)
             Color resBorderCol = _copiedFlash
@@ -22768,7 +24552,7 @@ namespace DynamicIslandWin
             if (_copiedFlash)
             {
                 using (var cb = new SolidBrush(Color.FromArgb(134, 239, 195)))
-                    g.DrawString("✓ Скопировано в буфер: " + _copyValue, _fResult, cb, new RectangleF(_rcResultBox.X + 12, _rcResultBox.Y, _rcResultBox.Width - 24, _rcResultBox.Height), _sfL);
+                    g.DrawString("✓ Скопировано: " + _copyValue, _fResult, cb, new RectangleF(_rcResultBox.X + 12, _rcResultBox.Y, _rcResultBox.Width - 24, _rcResultBox.Height), _sfL);
             }
             else if (_hasValidResult)
             {
@@ -22790,14 +24574,15 @@ namespace DynamicIslandWin
             }
 
             _helpChipRects.Clear();
-            if (Height > CollapsedHeight + 18)
+            if (_curLogicalH > CollapsedHeight + 18f)
             {
-                using (var prevClip = g.Clip)
+                GraphicsState helpSt = g.Save();
+                try
                 {
-                    g.SetClip(new RectangleF(10f, 112f, Width - 20f, Math.Max(0f, Height - 120f)));
-                    CalcHelpSheetRenderer.DrawHelpBlocks(g, new RectangleF(12f, 114f, Width - 24f, ExpandedHeight - 126f), _hoverPt, _helpChipRects);
-                    g.Clip = prevClip;
+                    g.SetClip(new RectangleF(10f, 112f, LogicalW - 20f, Math.Max(0f, _curLogicalH - 120f)));
+                    CalcHelpSheetRenderer.DrawHelpBlocks(g, new RectangleF(12f, 114f, LogicalW - 24f, ExpandedHeight - 126f), Point.Round(_hoverPt), _helpChipRects);
                 }
+                finally { g.Restore(helpSt); }
             }
         }
 
@@ -22805,6 +24590,7 @@ namespace DynamicIslandWin
         {
             if (disposing)
             {
+                try { if (Region != null) { Region r = Region; Region = null; r.Dispose(); } } catch { }
                 try { QuickCalcEngine.OnRatesUpdated -= _fxUpdatedHandler; } catch { }
                 try { _flashTimer.Stop(); _flashTimer.Dispose(); } catch { }
                 try { _expandTimer.Stop(); _expandTimer.Dispose(); } catch { }
@@ -22854,7 +24640,7 @@ namespace DynamicIslandWin
         private readonly ScreenshotVaultManager _screenshotVault = new ScreenshotVaultManager();
         private readonly DownloadWatchdogService _watchdog = new DownloadWatchdogService();
         private readonly UpdateManager _updater = new UpdateManager();
-        private readonly ClipboardShelfManager _clipboardShelf = new ClipboardShelfManager();
+        private readonly ClipboardShelfManager _clipboardShelf = new ClipboardShelfManager(ClipboardShelfManager.GetDefaultPinsPath());
         private readonly QuickNotesStore _quickNotes = new QuickNotesStore();
         private readonly SmartDownloadsWatcher _smartDownloads = new SmartDownloadsWatcher();
         private readonly SystemEventsMonitor _sysEvents = new SystemEventsMonitor();
@@ -22887,8 +24673,37 @@ namespace DynamicIslandWin
         private QuickCalcPopupForm _quickCalcDialog = null;
         private QuickCalcHelpPopupForm _calcHelpDialog = null;
 
-        private Color _ambientCurColor = Color.FromArgb(255, 34, 211, 238);
+        private readonly SmoothColor _ambientSmooth = new SmoothColor(Color.FromArgb(255, 34, 211, 238));
+        private Color _ambientCurColor { get { return _ambientSmooth.Current; } }
         private float _ambientIntensity = 0f;
+        private int _vsyncSkips = 0;
+        private int _winEventGen = 0;
+        private IntPtr _ulwStructBuf = IntPtr.Zero;
+        private float _page2SubTabFade = 1.0f;
+        private GraphicsPath _pomoPerimPath = null;
+        private Pen _pomoPerimPen = null;
+        private string _pomoPerimKey = "";
+        private string _clkMeasureKey = "";
+        private float _clkMeasureW = 42f;
+        private string _clkBoldMeasureKey = "";
+        private float _clkBoldMeasureW = 54f;
+        private string _pomoMeasureKey = "";
+        private float _pomoMeasureW = 48f;
+        private string _playerLblMeasureKey = "";
+        private float _playerLblMeasureW = 50f;
+        private readonly object _gameStateLock = new object();
+        private long _islandHwndRaw = 0;
+        private int _lastBitmapPumpTick = 0;
+        private Action _onFxRatesUpdatedHandler = null;
+        private Action _onSmtcChangedHandler = null;
+        private Action _onCoverArtReadyHandler = null;
+        private SessionEndingEventHandler _onSessionEndingHandler = null;
+
+        private IntPtr GetIslandHwndSafe()
+        {
+            return new IntPtr(Interlocked.Read(ref _islandHwndRaw));
+        }
+
         private string _activeGameExe = "";
         private uint _activeGamePid = 0;
         private GameProfileRule _activeGameProfile = null;
@@ -22899,6 +24714,14 @@ namespace DynamicIslandWin
         private RectangleF _rcGamePresetBtn = RectangleF.Empty;
         private RectangleF _rcPage2Tab0, _rcPage2Tab1, _rcPage2Tab2;
         private RectangleF _rcClipClearBtn = RectangleF.Empty;
+        private readonly Queue<InterceptedNotification> _notifQueue = new Queue<InterceptedNotification>();
+        private bool _pomoAwaitClickPhaseStart = false;
+        private int _notesScrollOffset = 0;
+        private int _lastBtBatteryPollTick = Environment.TickCount;
+        private RectangleF _rcNotesClearDoneBtn = RectangleF.Empty;
+        private RectangleF _rcCalcClearBtn = RectangleF.Empty;
+        private readonly List<KeyValuePair<RectangleF, ClipboardShelfItem>> _clipPinRects = new List<KeyValuePair<RectangleF, ClipboardShelfItem>>();
+        private readonly List<KeyValuePair<RectangleF, ClipboardShelfItem>> _clipDelRects = new List<KeyValuePair<RectangleF, ClipboardShelfItem>>();
         private readonly List<KeyValuePair<RectangleF, ClipboardShelfItem>> _clipRowRects = new List<KeyValuePair<RectangleF, ClipboardShelfItem>>();
         private readonly List<KeyValuePair<RectangleF, ClipboardShelfItem>> _clipPasteRects = new List<KeyValuePair<RectangleF, ClipboardShelfItem>>();
         private RectangleF _rcNoteAddBar = RectangleF.Empty;
@@ -22947,12 +24770,12 @@ namespace DynamicIslandWin
         private bool _ghostUnlockedByUser = false;
         private float _ghostOpacityFactor = 1.0f;
         private float _ghostLiftOffsetY = 0.0f;
-        private long _centerHoverStartTick = 0;
+        private int _centerHoverStartTick = 0;
         private float _fullscreenAutoHideFactor = 1.0f;
         private float _fullscreenLiftOffsetY = 0.0f;
         private float _downloadWavePhase = 0.0f;
-        private readonly long _startupTick = Environment.TickCount;
-        private long _lastAutoUpdateCheckTick = 0;
+        private readonly int _startupTick = Environment.TickCount;
+        private int _lastAutoUpdateCheckTick = 0;
         private bool _initialUpdateCheckDone = false;
 
         private RectangleF _rcPageLeftArrow, _rcPageRightArrow;
@@ -23126,14 +24949,17 @@ namespace DynamicIslandWin
         private volatile bool _bgStateDirty = false;
         private volatile bool _forceImmediatePoll = false;
         private volatile string _pendingLiveActivityBanner = null;
-        private long _lastExpandedProgressRedrawTick = 0;
+        private int _lastExpandedProgressRedrawTick = 0;
 
         private readonly float[] _eqBars = new float[12] { 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f };
         private readonly float[] _expEqBars = new float[48];
         private float _eqPhase = 0f;
-        private Color _smoothCoverEq1 = Color.FromArgb(34, 211, 238);
-        private Color _smoothCoverEq2 = Color.FromArgb(236, 72, 153);
-        private Color _smoothCoverEq3 = Color.FromArgb(168, 85, 247);
+        private readonly SmoothColor _smoothCoverEq1Obj = new SmoothColor(Color.FromArgb(34, 211, 238));
+        private readonly SmoothColor _smoothCoverEq2Obj = new SmoothColor(Color.FromArgb(236, 72, 153));
+        private readonly SmoothColor _smoothCoverEq3Obj = new SmoothColor(Color.FromArgb(168, 85, 247));
+        private Color _smoothCoverEq1 { get { return _smoothCoverEq1Obj.Current; } }
+        private Color _smoothCoverEq2 { get { return _smoothCoverEq2Obj.Current; } }
+        private Color _smoothCoverEq3 { get { return _smoothCoverEq3Obj.Current; } }
         private float _layoutScale = 1.0f;
         private int _dockScrollOffset = 0;
         private float _dockStepPx = 40f;
@@ -23184,7 +25010,7 @@ namespace DynamicIslandWin
         private int _displayVolume = -1;    // Instant display value during drag, -1 = use _audio.LastVolume
         private int _displayMusicVolume = -1;
         private int _pendingVolumeSetMs = 0; // Last tick when volume was queued to WASAPI
-        private TextBox _volInputBox = null;
+        private Form _volPopupForm = null;
         private bool _volInputIsMusic = false;
         private bool _volInputCommitting = false;
 
@@ -23213,6 +25039,13 @@ namespace DynamicIslandWin
             {
                 if (_lctrlHeld || _isResizingWithLCtrl || _isDraggingDockApp || Volatile.Read(ref _ownDialogOrMenuDepth) > 0) return;
                 _collapseTimer.Stop();
+                if (_activeNotifPill != null && !_isHovered && _notifQueue.Count > 0)
+                {
+                    var nextNotif = _notifQueue.Dequeue();
+                    ShowNotificationPillImmediate(nextNotif);
+                    return;
+                }
+                _pomoAwaitClickPhaseStart = false;
                 if (!_isHovered) CollapseToIdle();
             };
 
@@ -23371,15 +25204,34 @@ namespace DynamicIslandWin
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             _disposing = true;
+            Interlocked.Exchange(ref _islandHwndRaw, 0);
             try { _vsyncPacer.Dispose(); } catch { }
             SetHighResTimerActive(false);
             Program.CleanupTrayIconSafe();
             try { _bgWakeEvent.Set(); } catch { }
-            try { _frameTimer.Stop(); _collapseTimer.Stop(); _pomoTimer.Stop(); } catch { }
+            try { _frameTimer.Stop(); _frameTimer.Dispose(); } catch { }
+            try { _collapseTimer.Stop(); _collapseTimer.Dispose(); } catch { }
+            try { _pomoTimer.Stop(); _pomoTimer.Dispose(); } catch { }
             try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+            try { if (_onSessionEndingHandler != null) { SystemEvents.SessionEnding -= _onSessionEndingHandler; _onSessionEndingHandler = null; } } catch { }
+            try { if (_onFxRatesUpdatedHandler != null) { QuickCalcEngine.OnRatesUpdated -= _onFxRatesUpdatedHandler; _onFxRatesUpdatedHandler = null; } } catch { }
+            try { if (_onSmtcChangedHandler != null) { MultiPlayerMediaController.OnSmtcSessionOrMediaChanged -= _onSmtcChangedHandler; _onSmtcChangedHandler = null; } } catch { }
+            try { if (_onCoverArtReadyHandler != null) { MultiPlayerMediaController.OnAsyncCoverArtReady -= _onCoverArtReadyHandler; _onCoverArtReadyHandler = null; } } catch { }
             try { if (_winEventHook != IntPtr.Zero) { NativeWin32.UnhookWinEvent(_winEventHook); _winEventHook = IntPtr.Zero; } } catch { }
             try { if (IsHandleCreated) NativeWin32.RemoveClipboardFormatListener(Handle); } catch { }
             try { if (IsHandleCreated) NativeWin32.UnregisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND); } catch { }
+            try { if (IsHandleCreated) NativeWin32.UnregisterHotKey(Handle, NativeWin32.HOTKEY_ID_CALC); } catch { }
+            bool bgJoined = true;
+            try
+            {
+                if (_bgWorkerThread != null && _bgWorkerThread.IsAlive)
+                    bgJoined = _bgWorkerThread.Join(1500);
+            }
+            catch { bgJoined = false; }
+            if (bgJoined)
+            {
+                try { _bgWakeEvent.Dispose(); } catch { }
+            }
             try { _screenshotVault.Dispose(); } catch { }
             try { _clipboardShelf.Dispose(); } catch { }
             try { _quickNotes.SaveSync(); } catch { }
@@ -23391,6 +25243,9 @@ namespace DynamicIslandWin
             try { _bgEngine.Dispose(); } catch { }
             try { MultiPlayerMediaController.DisposeCoverCaches(); } catch { }
             try { if (_cachedCapsuleBmp != null) { _cachedCapsuleBmp.Dispose(); _cachedCapsuleBmp = null; } } catch { }
+            try { if (_pomoPerimPath != null) { _pomoPerimPath.Dispose(); _pomoPerimPath = null; } } catch { }
+            try { if (_pomoPerimPen != null) { _pomoPerimPen.Dispose(); _pomoPerimPen = null; } } catch { }
+            try { if (_ulwStructBuf != IntPtr.Zero) { Marshal.FreeHGlobal(_ulwStructBuf); _ulwStructBuf = IntPtr.Zero; } } catch { }
             try { if (_thumbWrapAttrs != null) { _thumbWrapAttrs.Dispose(); _thumbWrapAttrs = null; } } catch { }
             try { _sfCenter.Dispose(); _sfLeft.Dispose(); _sfRight.Dispose(); } catch { }
             try { if (Icon != null) { Icon oldIco = Icon; Icon = null; oldIco.Dispose(); } } catch { }
@@ -23404,8 +25259,14 @@ namespace DynamicIslandWin
             try { CancelLikeVerificationCts(); } catch { }
             try { PlayerCdpBridge.ResetConnection(); } catch { }
             try { PlayerFavoriteEngine.DwmThumbHostHwnd = IntPtr.Zero; if (_dwmThumbHostWin != null) { _dwmThumbHostWin.DestroyHandle(); _dwmThumbHostWin = null; } } catch { }
-            try { if (_fontClockIdleBold != null) _fontClockIdleBold.Dispose(); } catch { }
-            try { if (_volInputBox != null && _volInputBox.Font != null) _volInputBox.Font.Dispose(); } catch { }
+            try { if (_fontCompact != null) { _fontCompact.Dispose(); _fontCompact = null; } } catch { }
+            try { if (_fontTitle != null) { _fontTitle.Dispose(); _fontTitle = null; } } catch { }
+            try { if (_fontSub != null) { _fontSub.Dispose(); _fontSub = null; } } catch { }
+            try { if (_fontSmall != null) { _fontSmall.Dispose(); _fontSmall = null; } } catch { }
+            try { if (_fontMono != null) { _fontMono.Dispose(); _fontMono = null; } } catch { }
+            try { if (_fontMonoCompact != null) { _fontMonoCompact.Dispose(); _fontMonoCompact = null; } } catch { }
+            try { if (_fontClockIdleBold != null) { _fontClockIdleBold.Dispose(); _fontClockIdleBold = null; } } catch { }
+            try { if (_volPopupForm != null && !_volPopupForm.IsDisposed) { _volPopupForm.Close(); _volPopupForm.Dispose(); _volPopupForm = null; } } catch { }
             lock (_iconLock)
             {
                 foreach (var kv in _iconCache)
@@ -23414,6 +25275,7 @@ namespace DynamicIslandWin
                 }
                 _iconCache.Clear();
             }
+            try { DeferredBitmapDisposer.DisposeAll(); } catch { }
             try
             {
                 if (_dibGraphics != null) { _dibGraphics.Dispose(); _dibGraphics = null; }
@@ -23442,6 +25304,7 @@ namespace DynamicIslandWin
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            Interlocked.Exchange(ref _islandHwndRaw, Handle.ToInt64());
             EnsureCachedFonts();
             if (!_isAnimating && _mode == IslandMode.Idle)
             {
@@ -23449,6 +25312,12 @@ namespace DynamicIslandWin
                 _targetW = _curW;
                 _targetH = _curH;
             }
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            Interlocked.Exchange(ref _islandHwndRaw, 0);
+            base.OnHandleDestroyed(e);
         }
 
         protected override void OnShown(EventArgs e)
@@ -23478,6 +25347,7 @@ namespace DynamicIslandWin
             _vsyncPacer.Attach(Handle, _monitorRefreshHz);
             try { NativeWin32.AddClipboardFormatListener(Handle); } catch { }
             try { NativeWin32.RegisterHotKey(Handle, NativeWin32.HOTKEY_ID_ISLAND, NativeWin32.MOD_ALT, NativeWin32.VK_SPACE); } catch { }
+            try { NativeWin32.RegisterHotKey(Handle, NativeWin32.HOTKEY_ID_CALC, NativeWin32.MOD_ALT | NativeWin32.MOD_SHIFT, NativeWin32.VK_C); } catch { }
 
             _screenshotVault.OnScreenshotCaptured += timeStr =>
             {
@@ -23496,9 +25366,9 @@ namespace DynamicIslandWin
             _sysLangCapsTimer.Tick += (s, ev) =>
             {
                 if (_disposing || _isSystemSuspended || !_config.enable_sys_lang_caps_pills) return;
+                if (_config.sys_pills_hide_fullscreen && (_isFullscreenAppActive || _isVideoPlayingActive)) return;
                 string sysPill = _sysEvents.PollLanguageAndCaps(true);
-                if (!string.IsNullOrEmpty(sysPill) &&
-                    (!_config.sys_pills_hide_fullscreen || (!_isFullscreenAppActive && !_isVideoPlayingActive)))
+                if (!string.IsNullOrEmpty(sysPill))
                 {
                     TriggerLiveActivity(sysPill, 2200);
                     WakeRenderLoop();
@@ -23530,20 +25400,24 @@ namespace DynamicIslandWin
                 if (fireNow)
                 {
                     _shutdownTickTimer.Stop();
-                    ShutdownTimerService.ExecuteShutdownNow();
+                    _shutdownTimer.ExecuteConfiguredActionNow();
+                }
+                else if (_shutdownTimer.ConsumeNoDownloadHintIfDue() && _mode != IslandMode.Expanded)
+                {
+                    TriggerLiveActivity("↓ Загрузка не найдена — жду начала...", 2600);
                 }
                 if ((!_hiddenByFullscreen && !_hiddenByVideo) || _shutdownTimer.IsWarningPhase)
                     RenderLayeredFrame();
             };
             QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
-            QuickCalcEngine.OnRatesUpdated += () =>
+            _onFxRatesUpdatedHandler = () =>
             {
                 if (_disposing || !IsHandleCreated) return;
                 try
                 {
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        if (_disposing || string.IsNullOrEmpty(_calcExprText)) return;
+                        if (_disposing || IsDisposed || string.IsNullOrEmpty(_calcExprText)) return;
                         string fmt, copy;
                         if (QuickCalcEngine.TryEvaluate(_calcExprText, out fmt, out copy))
                         {
@@ -23556,6 +25430,7 @@ namespace DynamicIslandWin
                 }
                 catch { }
             };
+            QuickCalcEngine.OnRatesUpdated += _onFxRatesUpdatedHandler;
             _updater.OnStateChanged += () => { _bgStateDirty = true; WakeRenderLoop(); };
             _updater.UpdateAvailableDetected += () => { _pendingUpdatePopup = true; WakeRenderLoop(); };
             _updater.RestartRequested += () =>
@@ -23564,8 +25439,9 @@ namespace DynamicIslandWin
                 catch { Application.Exit(); }
             };
             _audio.OnAudioEndpointChanged += () => { _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
-            MultiPlayerMediaController.OnSmtcSessionOrMediaChanged += () => { _forceImmediatePoll = true; _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
-            MultiPlayerMediaController.OnAsyncCoverArtReady += () =>
+            _onSmtcChangedHandler = () => { _forceImmediatePoll = true; _bgStateDirty = true; _bgWakeEvent.Set(); WakeRenderLoop(); };
+            MultiPlayerMediaController.OnSmtcSessionOrMediaChanged += _onSmtcChangedHandler;
+            _onCoverArtReadyHandler = () =>
             {
                 lock (_stateLock)
                 {
@@ -23580,16 +25456,18 @@ namespace DynamicIslandWin
                 _bgStateDirty = true;
                 _bgWakeEvent.Set();
                 WakeRenderLoop();
-                if (IsHandleCreated && !_disposing)
+                if (GetIslandHwndSafe() != IntPtr.Zero && !_disposing)
                 {
-                    try { BeginInvoke((MethodInvoker)delegate { RenderLayeredFrame(); }); } catch { }
+                    try { BeginInvoke((MethodInvoker)delegate { if (!_disposing && !IsDisposed) RenderLayeredFrame(); }); } catch { }
                 }
             };
+            MultiPlayerMediaController.OnAsyncCoverArtReady += _onCoverArtReadyHandler;
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-            SystemEvents.SessionEnding += (s, args) =>
+            _onSessionEndingHandler = (s, args) =>
             {
                 try { _screenshotVault.Dispose(); } catch { }
             };
+            SystemEvents.SessionEnding += _onSessionEndingHandler;
 
             _winEventProc = (hHook, evType, hwnd, idObj, idChild, thread, time) =>
             {
@@ -23614,23 +25492,19 @@ namespace DynamicIslandWin
                 WakeRenderLoop();
                 if (!_disposing && IsHandleCreated)
                 {
+                    int myWinEvGen = Interlocked.Increment(ref _winEventGen);
                     IntPtr islandHwnd = Handle;
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
                         try
                         {
+                            Thread.Sleep(60);
+                            if (_disposing || Volatile.Read(ref _winEventGen) != myWinEvGen || !IsHandleCreated) return;
                             EvaluateForegroundVideoAndGameFast(islandHwnd);
-                            Thread.Sleep(95);
-                            if (!_disposing && IsHandleCreated)
-                            {
-                                EvaluateForegroundVideoAndGameFast(islandHwnd);
-                                try { BeginInvoke((MethodInvoker)delegate { AssertIslandTopMostSafe(false, false); WakeRenderLoop(); }); } catch { }
-                            }
-                            Thread.Sleep(225);
-                            if (!_disposing && IsHandleCreated)
-                            {
-                                EvaluateForegroundVideoAndGameFast(islandHwnd);
-                            }
+                            try { BeginInvoke((MethodInvoker)delegate { AssertIslandTopMostSafe(false, false); WakeRenderLoop(); }); } catch { }
+                            Thread.Sleep(220);
+                            if (_disposing || Volatile.Read(ref _winEventGen) != myWinEvGen || !IsHandleCreated) return;
+                            EvaluateForegroundVideoAndGameFast(islandHwnd);
                         }
                         catch { }
                     });
@@ -23703,8 +25577,18 @@ namespace DynamicIslandWin
             {
                 try
                 {
-                    if (!_disposing && !NativeWin32.HasPendingUserInput())
-                        OnFrameTick(this, EventArgs.Empty);
+                    if (!_disposing)
+                    {
+                        if (!NativeWin32.HasPendingUserInput() || _vsyncSkips >= 1)
+                        {
+                            _vsyncSkips = 0;
+                            OnFrameTick(this, EventArgs.Empty);
+                        }
+                        else
+                        {
+                            _vsyncSkips++;
+                        }
+                    }
                 }
                 finally { _vsyncPacer.AcknowledgeFrame(); }
                 return;
@@ -23766,9 +25650,48 @@ namespace DynamicIslandWin
                 bool skipClipboard = _clipboardShelf.IsSuppressedOrConfidential();
                 if (!skipClipboard)
                 {
-                    if (_config.enable_screenshot_vault && _screenshotVault.TryCaptureFromClipboard())
-                        clipDirty = true;
-                    if (_config.enable_clipboard_shelf && _clipboardShelf.TryCaptureFromClipboard())
+                    bool wantVault = _config.enable_screenshot_vault;
+                    bool wantShelf = _config.enable_clipboard_shelf;
+                    bool handledImage = false;
+                    if (wantVault || wantShelf)
+                    {
+                        try
+                        {
+                            if (Clipboard.ContainsImage())
+                            {
+                                handledImage = true;
+                                Bitmap ownedBmp = null;
+                                using (Image rawImg = Clipboard.GetImage())
+                                {
+                                    if (rawImg != null && rawImg.Width > 0 && rawImg.Height > 0 && (long)rawImg.Width * rawImg.Height <= 4000L * 4000L)
+                                        ownedBmp = new Bitmap(rawImg);
+                                }
+                                if (ownedBmp != null)
+                                {
+                                    ThreadPool.QueueUserWorkItem(_ =>
+                                    {
+                                        bool anyAdded = false;
+                                        try
+                                        {
+                                            if (wantVault && ownedBmp.Width >= 32 && ownedBmp.Height >= 32)
+                                                anyAdded |= _screenshotVault.StoreExternalBitmap(ownedBmp);
+                                            if (wantShelf)
+                                                anyAdded |= _clipboardShelf.CaptureExternalBitmap(ownedBmp);
+                                        }
+                                        catch { }
+                                        finally { try { ownedBmp.Dispose(); } catch { } }
+                                        if (anyAdded)
+                                        {
+                                            _bgStateDirty = true;
+                                            WakeRenderLoop();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                    if (!handledImage && wantShelf && _clipboardShelf.TryCaptureFromClipboard())
                         clipDirty = true;
                 }
                 if (clipDirty)
@@ -23795,6 +25718,12 @@ namespace DynamicIslandWin
             {
                 _bgWakeEvent.Set();
             }
+            else if (m.Msg == NativeWin32.WM_HOTKEY && m.WParam.ToInt32() == NativeWin32.HOTKEY_ID_CALC)
+            {
+                if (_config.enable_quick_calc)
+                    ShowQuickCalcPopup();
+                return;
+            }
             else if (m.Msg == NativeWin32.WM_HOTKEY && m.WParam.ToInt32() == NativeWin32.HOTKEY_ID_ISLAND)
             {
                 // Conscious activation via Global Hotkey (Alt + Space): exit Ghost Mode and toggle island
@@ -23814,6 +25743,20 @@ namespace DynamicIslandWin
                 RenderLayeredFrame();
                 return;
             }
+            else if (NativeWin32.WM_TASKBARCREATED != 0 && (uint)m.Msg == NativeWin32.WM_TASKBARCREATED)
+            {
+                try
+                {
+                    AssertIslandTopMostSafe(true, false);
+                    MultiPlayerMediaController.UnwireAllSmtcSessions();
+                    _notifInterceptor.RestartWatchers();
+                    _forceImmediatePoll = true;
+                    _bgStateDirty = true;
+                    _bgWakeEvent.Set();
+                    WakeRenderLoop();
+                }
+                catch { }
+            }
             else if (m.Msg == NativeWin32.WM_POWERBROADCAST)
             {
                 int pbt = m.WParam.ToInt32();
@@ -23821,11 +25764,17 @@ namespace DynamicIslandWin
                 {
                     _isSystemSuspended = true;
                     _frameTimer.Stop();
+                    try { _vsyncPacer.SetActive(false); } catch { }
+                    try { if (_sysLangCapsTimer != null) _sysLangCapsTimer.Stop(); } catch { }
                 }
                 else if (pbt == NativeWin32.PBT_APMRESUMEAUTOMATIC || pbt == NativeWin32.PBT_APMRESUMESUSPEND)
                 {
                     _isSystemSuspended = false;
+                    try { PlayerCdpBridge.ResetConnection(); } catch { }
+                    try { MultiPlayerMediaController.UnwireAllSmtcSessions(); } catch { }
+                    try { _microTelemetry.ResetGpuBackends(); } catch { }
                     _audio.InitializeEndpoint();
+                    try { if (_sysLangCapsTimer != null && _config.enable_sys_lang_caps_pills) _sysLangCapsTimer.Start(); } catch { }
                     PositionOnMonitor(_config.monitor_index);
                     TriggerPostGameOrVisibilityRecovery("PowerResume");
                     _bgWakeEvent.Set();
@@ -24036,11 +25985,13 @@ namespace DynamicIslandWin
             }
             if (_frameTimer != null)
             {
+                if (!_frameTimer.Enabled || _frameTimer.Interval > 40)
+                    _lastFrameTicks = _frameDtWatch.ElapsedTicks;
                 bool modalOpen = Volatile.Read(ref _ownDialogOrMenuDepth) > 0;
-                bool wantBurst = !modalOpen && (_isAnimating || _isResizingWithLCtrl || _expandedPageFade < 0.995f);
+                bool wantBurst = !modalOpen && (_isAnimating || _isResizingWithLCtrl || _expandedPageFade < 0.995f || _page2SubTabFade < 0.995f);
                 if (wantBurst)
                 {
-                    _vsyncPacer.SetMinIntervalMs(8);
+                    _vsyncPacer.SetFastTransitionMode(true);
                     _vsyncPacer.SetActive(true);
                 }
                 if (_frameTimer.Interval > 24) _frameTimer.Interval = 24;
@@ -24169,31 +26120,48 @@ namespace DynamicIslandWin
                 bool fsRaw = SystemSensors.IsForegroundFullscreenGame(islandHwnd, monScr, _config, out defNonGame, out gameExeNow, out gamePidNow);
                 if (fsRaw)
                 {
-                    _fsLastTrueTick = Environment.TickCount;
-                    if (!string.IsNullOrEmpty(gameExeNow)) _activeGameExe = gameExeNow;
-                    if (gamePidNow != 0) _activeGamePid = gamePidNow;
-                    _activeGameProfile = GameOverlayProfileManager.ResolveEffectiveProfile(_activeGameExe, _config);
-                    uint etwPid = (_activeGameProfile != null && _activeGameProfile.show_fps &&
-                                   _activeGameProfile.preset_kind != GameOverlayProfileManager.PresetDisabled) ? _activeGamePid : 0u;
-                    _etwFps.SetTargetGamePid(etwPid);
-                    if (!_isFullscreenAppActive) { _isFullscreenAppActive = true; _bgStateDirty = true; WakeRenderLoop(); }
+                    bool enteredFs = false;
+                    lock (_gameStateLock)
+                    {
+                        _fsLastTrueTick = Environment.TickCount;
+                        if (!string.IsNullOrEmpty(gameExeNow)) _activeGameExe = gameExeNow;
+                        if (gamePidNow != 0) _activeGamePid = gamePidNow;
+                        _activeGameProfile = GameOverlayProfileManager.ResolveEffectiveProfile(_activeGameExe, _config);
+                        uint etwPid = (_activeGameProfile != null && _activeGameProfile.show_fps &&
+                                       _activeGameProfile.preset_kind != GameOverlayProfileManager.PresetDisabled) ? _activeGamePid : 0u;
+                        _etwFps.SetTargetGamePid(etwPid);
+                        if (!_isFullscreenAppActive) { _isFullscreenAppActive = true; enteredFs = true; }
+                    }
+                    if (enteredFs) { _bgStateDirty = true; WakeRenderLoop(); }
                 }
                 else if (_isFullscreenAppActive && defNonGame && !NativeWin32.IsAltTabHeld() && !SystemSensors.IsTransientShellForeground())
                 {
-                    _isFullscreenAppActive = false;
-                    _hiddenByFullscreen = false;
-                    _activeGameExe = "";
-                    _activeGamePid = 0;
-                    _activeGameProfile = null;
-                    _etwFps.SetTargetGamePid(0);
-                    TriggerPostGameOrVisibilityRecovery("ExitFullscreenFast");
-                    _bgStateDirty = true;
-                    WakeRenderLoop();
+                    bool exitedFs = false;
+                    lock (_gameStateLock)
+                    {
+                        if (_isFullscreenAppActive)
+                        {
+                            _isFullscreenAppActive = false;
+                            _hiddenByFullscreen = false;
+                            _activeGameExe = "";
+                            _activeGamePid = 0;
+                            _activeGameProfile = null;
+                            _etwFps.SetTargetGamePid(0);
+                            exitedFs = true;
+                        }
+                    }
+                    if (exitedFs)
+                    {
+                        TriggerPostGameOrVisibilityRecovery("ExitFullscreenFast");
+                        _bgStateDirty = true;
+                        WakeRenderLoop();
+                    }
                 }
 
-                bool needVideoCheck = _config.hide_on_video_playback ||
-                                      (_config.sys_pills_hide_fullscreen && (_config.enable_sys_lang_caps_pills || _config.enable_sys_bluetooth_pills)) ||
-                                      (_config.notif_hide_fullscreen && _config.enable_notif_interceptor);
+                bool needVideoCheck = !_isFullscreenAppActive &&
+                                      (_config.hide_on_video_playback ||
+                                       (_config.sys_pills_hide_fullscreen && (_config.enable_sys_lang_caps_pills || _config.enable_sys_bluetooth_pills)) ||
+                                       (_config.notif_hide_fullscreen && _config.enable_notif_interceptor));
                 bool vidNow = needVideoCheck && SystemSensors.IsUniversalVideoPlaying(islandHwnd, monScr, _audio);
                 if (vidNow != _isVideoPlayingActive)
                 {
@@ -24252,7 +26220,7 @@ namespace DynamicIslandWin
 
             // Smooth Ambient Glow color & intensity interpolation (lightweight, zero BlurEffect)
             bool wantAmbient = _config.enable_ambient_glow && !IsNeonTelemetryGameModeActive();
-            Color targetAmbColor = _ambientCurColor;
+            Color targetAmbColor = _ambientSmooth.Current;
             bool hasLiveCoverColor = false;
             lock (_stateLock)
             {
@@ -24262,7 +26230,7 @@ namespace DynamicIslandWin
                     hasLiveCoverColor = true;
                 }
             }
-            float targetAmbAlpha = (wantAmbient && hasLiveCoverColor) ? 1.0f : 0.0f;
+            float targetAmbAlpha = (wantAmbient && hasLiveCoverColor && (_currentMedia.IsPlaying || _mode == IslandMode.Expanded)) ? 1.0f : 0.0f;
             bool ambientAnimating = false;
             if (Math.Abs(_ambientIntensity - targetAmbAlpha) > 0.008f)
             {
@@ -24270,10 +26238,16 @@ namespace DynamicIslandWin
                 ambientAnimating = true;
             }
             else _ambientIntensity = targetAmbAlpha;
-            if (hasLiveCoverColor && (Math.Abs(_ambientCurColor.R - targetAmbColor.R) > 1 || Math.Abs(_ambientCurColor.G - targetAmbColor.G) > 1 || Math.Abs(_ambientCurColor.B - targetAmbColor.B) > 1))
+            if (hasLiveCoverColor)
             {
-                _ambientCurColor = AmbientGlowController.LerpColor(_ambientCurColor, targetAmbColor, 0.14f);
-                ambientAnimating = true;
+                if (!wantAmbient || _ambientIntensity <= 0.001f)
+                {
+                    _ambientSmooth.Snap(targetAmbColor);
+                }
+                else if (_ambientSmooth.Step(targetAmbColor, 0.14f))
+                {
+                    ambientAnimating = true;
+                }
             }
             if (ambientAnimating) _bgStateDirty = true;
 
@@ -24317,9 +26291,8 @@ namespace DynamicIslandWin
             if (_isSystemSuspended) return;
 
             long nowFrameTicks = _frameDtWatch.ElapsedTicks;
-            float dt = _lastFrameTicks > 0
-                ? Math.Max(0.001f, Math.Min(0.05f, (float)(nowFrameTicks - _lastFrameTicks) / Stopwatch.Frequency))
-                : 0.016f;
+            float rawDt = _lastFrameTicks > 0 ? (float)(nowFrameTicks - _lastFrameTicks) / Stopwatch.Frequency : 0.016f;
+            float dt = (rawDt > 0.08f) ? 0.016f : Math.Max(0.001f, Math.Min(0.05f, rawDt));
             _lastFrameTicks = nowFrameTicks;
 
             Point localPt = PointToClient(Cursor.Position);
@@ -24403,7 +26376,7 @@ namespace DynamicIslandWin
             // Track Smart Downloads toast, Clipboard copied feedback & Idle Centered Clock smooth slide
             bool notifPillVisibleNow = (_mode == IslandMode.LiveActivity && _activeNotifPill != null);
             bool dlToastVisibleNow = _config.enable_smart_downloads && _mode != IslandMode.Expanded && !neonGameNow &&
-                                     _smartDownloads.GetSnapshot().ShowCompletedToast;
+                                     _smartDownloads.HasCompletedToast;
             if (dlToastVisibleNow != _wasShowingSmartDlToast)
             {
                 _wasShowingSmartDlToast = dlToastVisibleNow;
@@ -24437,7 +26410,7 @@ namespace DynamicIslandWin
                 }
             }
             bool hasLeftBadgeNow = _pomoRunning ||
-                                   (_config.enable_smart_downloads && _smartDownloads.GetSnapshot().IsActive) ||
+                                   (_config.enable_smart_downloads && _smartDownloads.HasActiveDownloads) ||
                                    (_watchdog.IsActiveDownloadDetected && _watchdog.CurrentDownMBps >= 0.5f);
             float targetClockCenter = (_config.center_idle_clock && _config.show_clock && _mode == IslandMode.Idle &&
                                        !neonGameNow && !hasCompactMediaNow && !hasLeftBadgeNow && !dlToastVisibleNow &&
@@ -24476,7 +26449,7 @@ namespace DynamicIslandWin
                         {
                             if (_centerHoverStartTick == 0)
                                 _centerHoverStartTick = Environment.TickCount;
-                            else if ((Environment.TickCount - _centerHoverStartTick) >= 500)
+                            else if (DeferredBitmapDisposer.TickElapsedMs(Environment.TickCount, _centerHoverStartTick) >= 500)
                             {
                                 _ghostUnlockedByUser = true;
                                 _ghostModeActive = false;
@@ -24578,6 +26551,12 @@ namespace DynamicIslandWin
                 if (_expandedPageFade > 0.995f) _expandedPageFade = 1.0f;
                 needsRedraw = true;
             }
+            if (_page2SubTabFade < 0.995f)
+            {
+                _page2SubTabFade = Damp(_page2SubTabFade, 1.0f, 20f, dt);
+                if (_page2SubTabFade > 0.995f) _page2SubTabFade = 1.0f;
+                needsRedraw = true;
+            }
 
             if (_isAnimating && !_isResizingWithLCtrl)
             {
@@ -24654,13 +26633,12 @@ namespace DynamicIslandWin
                         GetThemeAccentColors(255, out targetC1, out targetC2);
                     }
                     Color targetC3 = ColorThemeUtils.BoostVibrance(ColorThemeUtils.Blend(targetC1, targetC2, 0.5f), 0.62f);
-                    if (Math.Abs(_smoothCoverEq1.R - targetC1.R) + Math.Abs(_smoothCoverEq1.G - targetC1.G) + Math.Abs(_smoothCoverEq1.B - targetC1.B) > 3 ||
-                        Math.Abs(_smoothCoverEq2.R - targetC2.R) + Math.Abs(_smoothCoverEq2.G - targetC2.G) + Math.Abs(_smoothCoverEq2.B - targetC2.B) > 3)
+                    float colorStep = 1.0f - (float)Math.Pow(1.0f - 0.16f, dt60);
+                    bool eqColMoved = _smoothCoverEq1Obj.Step(targetC1, colorStep);
+                    eqColMoved |= _smoothCoverEq2Obj.Step(targetC2, colorStep);
+                    eqColMoved |= _smoothCoverEq3Obj.Step(targetC3, colorStep);
+                    if (eqColMoved)
                     {
-                        float colorStep = 1.0f - (float)Math.Pow(1.0f - 0.16f, dt60);
-                        _smoothCoverEq1 = ColorThemeUtils.Blend(_smoothCoverEq1, targetC1, colorStep);
-                        _smoothCoverEq2 = ColorThemeUtils.Blend(_smoothCoverEq2, targetC2, colorStep);
-                        _smoothCoverEq3 = ColorThemeUtils.Blend(_smoothCoverEq3, targetC3, colorStep);
                         needsRedraw = true;
                     }
                 }
@@ -24736,14 +26714,23 @@ namespace DynamicIslandWin
                 }
             }
 
-            if (_mode == IslandMode.Expanded && _expandedPage == 0 && !_isAnimating && _currentMedia.IsPlaying && _currentMedia.DurationSec > 0)
+            MediaSessionSnapshot curMediaForProg;
+            lock (_stateLock) { curMediaForProg = _currentMedia; }
+            if (_mode == IslandMode.Expanded && _expandedPage == 0 && !_isAnimating && curMediaForProg != null && curMediaForProg.IsPlaying && curMediaForProg.DurationSec > 0)
             {
-                long nowTick = Environment.TickCount;
-                if (nowTick - _lastExpandedProgressRedrawTick >= 180)
+                int nowTick = Environment.TickCount;
+                if (DeferredBitmapDisposer.TickElapsedMs(nowTick, _lastExpandedProgressRedrawTick) >= 180)
                 {
                     _lastExpandedProgressRedrawTick = nowTick;
                     needsRedraw = true;
                 }
+            }
+
+            int nowPump = Environment.TickCount;
+            if (DeferredBitmapDisposer.TickElapsedMs(nowPump, _lastBitmapPumpTick) >= 2000)
+            {
+                _lastBitmapPumpTick = nowPump;
+                DeferredBitmapDisposer.Pump();
             }
 
             if (_pendingUpdatePopup)
@@ -24803,7 +26790,7 @@ namespace DynamicIslandWin
                 _audio.SetPeakSamplingDemand(false);
                 _vsyncPacer.SetActive(false);
                 SetHighResTimerActive(false);
-                if (_frameTimer.Interval != 400) _frameTimer.Interval = 400;
+                if (_frameTimer.Enabled) _frameTimer.Stop();
                 return;
             }
 
@@ -24820,11 +26807,10 @@ namespace DynamicIslandWin
                                      Math.Abs(_fullscreenAutoHideFactor - targetFsAlpha) > 0.008f;
             bool tipMoving = Math.Abs(_dockTooltipAlpha - targetTipAlpha) > 0.015f;
             bool activeDrag = _draggingVolume || _draggingMusicVolume || _draggingSeek || _isDraggingDockApp || _isResizingWithLCtrl || _isDraggingGameMetrics || _isDraggingGameOpacity;
-            bool fastTransition = _isAnimating || _expandedPageFade < 0.995f || tipMoving || _dockSettleAnimating ||
+            bool fastTransition = _isAnimating || _expandedPageFade < 0.995f || _page2SubTabFade < 0.995f || tipMoving || _dockSettleAnimating ||
                                   ghostOrHideMoving || clockCenterMoving || activeDrag;
 
-            // Continuous ambient visuals (wave/bar equalizer, animated GIF, watchdog wave, notif pill bar): smooth ~45 FPS (22ms)
-            // so GDI+ + UpdateLayeredWindow NEVER saturate the UI thread or delay Play/Pause & window clicks!
+            // Continuous ambient visuals (wave/bar equalizer, animated GIF, watchdog wave, notif pill bar): vblank-divided ~60 FPS
             bool continuousVisual = (_currentMedia.IsPlaying && eqVisible) ||
                                     (customBgVisible && _bgEngine.IsAnimated) ||
                                     (notifPillVisibleNow && !_isHovered) ||
@@ -24835,8 +26821,7 @@ namespace DynamicIslandWin
 
             if (useVsync)
             {
-                // ~110-120 FPS (8ms) during fast transitions; ~45 FPS (22ms) during continuous EQ/GIF
-                _vsyncPacer.SetMinIntervalMs(fastTransition ? 8 : 22);
+                _vsyncPacer.SetFastTransitionMode(fastTransition);
                 _vsyncPacer.SetActive(true);
             }
             else
@@ -24847,7 +26832,8 @@ namespace DynamicIslandWin
             SetHighResTimerActive(fastTransition && !gameThrottle);
             int desiredInterval = useVsync ? 80
                                 : (gameThrottle ? 180
-                                : ((_isHovered || _mode == IslandMode.Expanded || cursorInHoverZone || _lctrlHeld || _raltGameMetricsHeld) ? 24 : 260));
+                                : ((_isHovered || cursorInHoverZone || _lctrlHeld || _raltGameMetricsHeld) ? 24
+                                : (_mode == IslandMode.Expanded ? 100 : 260)));
             if (_frameTimer.Interval != desiredInterval)
                 _frameTimer.Interval = desiredInterval;
         }
@@ -24869,7 +26855,8 @@ namespace DynamicIslandWin
                 catch { cpuCounter = null; }
             }
 
-            long lastBytesRecv = 0, lastBytesSent = 0, lastNetTick = Environment.TickCount;
+            long lastBytesRecv = 0, lastBytesSent = 0;
+            int lastNetTick = Environment.TickCount;
             SampleNetworkTotals(out lastBytesRecv, out lastBytesSent);
 
             while (!_disposing)
@@ -24898,10 +26885,11 @@ namespace DynamicIslandWin
                         batPct = hasBat ? Math.Max(0, Math.Min(100, (int)sps.BatteryLifePercent)) : 100;
                     }
 
-                    if (IsHandleCreated)
+                    IntPtr islandHwnd = GetIslandHwndSafe();
+                    if (islandHwnd != IntPtr.Zero)
                     {
                         IntPtr fgNow = NativeWin32.GetForegroundWindow();
-                        if (fgNow != IntPtr.Zero && fgNow != Handle)
+                        if (fgNow != IntPtr.Zero && fgNow != islandHwnd)
                         {
                             uint fgPid;
                             NativeWin32.GetWindowThreadProcessId(fgNow, out fgPid);
@@ -24914,38 +26902,43 @@ namespace DynamicIslandWin
                             bool definiteNonGameFg;
                             string gameExeNow;
                             uint gamePidNow;
-                            bool fsRaw = SystemSensors.IsForegroundFullscreenGame(Handle, monScreen, _config, out definiteNonGameFg, out gameExeNow, out gamePidNow);
+                            bool fsRaw = SystemSensors.IsForegroundFullscreenGame(islandHwnd, monScreen, _config, out definiteNonGameFg, out gameExeNow, out gamePidNow);
                             int nowFs = Environment.TickCount;
                             bool fsNow;
-                            if (fsRaw)
+                            bool wasFs;
+                            bool fsChanged;
+                            lock (_gameStateLock)
                             {
-                                _fsLastTrueTick = nowFs;
-                                fsNow = true;
-                                if (!string.IsNullOrEmpty(gameExeNow)) _activeGameExe = gameExeNow;
-                                if (gamePidNow != 0) _activeGamePid = gamePidNow;
-                            }
-                            else if (_isFullscreenAppActive &&
-                                     (NativeWin32.IsAltTabHeld() || SystemSensors.IsTransientShellForeground() ||
-                                      (!definiteNonGameFg && unchecked(nowFs - _fsLastTrueTick) < 450)))
-                            {
-                                fsNow = true;
-                            }
-                            else
-                            {
-                                fsNow = false;
-                                _activeGameExe = "";
-                                _activeGamePid = 0;
-                            }
-                            _activeGameProfile = fsNow ? GameOverlayProfileManager.ResolveEffectiveProfile(_activeGameExe, _config) : null;
-                            uint etwTargetPid = (fsNow && _activeGameProfile != null && _activeGameProfile.show_fps &&
-                                                 _activeGameProfile.preset_kind != GameOverlayProfileManager.PresetDisabled)
-                                ? _activeGamePid : 0u;
-                            _etwFps.SetTargetGamePid(etwTargetPid);
+                                if (fsRaw)
+                                {
+                                    _fsLastTrueTick = nowFs;
+                                    fsNow = true;
+                                    if (!string.IsNullOrEmpty(gameExeNow)) _activeGameExe = gameExeNow;
+                                    if (gamePidNow != 0) _activeGamePid = gamePidNow;
+                                }
+                                else if (_isFullscreenAppActive &&
+                                         (NativeWin32.IsAltTabHeld() || SystemSensors.IsTransientShellForeground() ||
+                                          (!definiteNonGameFg && unchecked(nowFs - _fsLastTrueTick) < 450)))
+                                {
+                                    fsNow = true;
+                                }
+                                else
+                                {
+                                    fsNow = false;
+                                    _activeGameExe = "";
+                                    _activeGamePid = 0;
+                                }
+                                _activeGameProfile = fsNow ? GameOverlayProfileManager.ResolveEffectiveProfile(_activeGameExe, _config) : null;
+                                uint etwTargetPid = (fsNow && _activeGameProfile != null && _activeGameProfile.show_fps &&
+                                                     _activeGameProfile.preset_kind != GameOverlayProfileManager.PresetDisabled)
+                                    ? _activeGamePid : 0u;
+                                _etwFps.SetTargetGamePid(etwTargetPid);
 
-                            bool wasFs = _isFullscreenAppActive;
-                            bool fsChanged = (fsNow != wasFs);
-                            _isFullscreenAppActive = fsNow;
-                            if (!fsNow) _hiddenByFullscreen = false;
+                                wasFs = _isFullscreenAppActive;
+                                fsChanged = (fsNow != wasFs);
+                                _isFullscreenAppActive = fsNow;
+                                if (!fsNow) _hiddenByFullscreen = false;
+                            }
                             if (wasFs && !fsNow)
                             {
                                 TriggerPostGameOrVisibilityRecovery("ExitFullscreenPoll");
@@ -24959,12 +26952,15 @@ namespace DynamicIslandWin
                     }
                     else
                     {
-                        _isFullscreenAppActive = false;
-                        _hiddenByFullscreen = false;
-                        _activeGameExe = "";
-                        _activeGamePid = 0;
-                        _activeGameProfile = null;
-                        _etwFps.SetTargetGamePid(0);
+                        lock (_gameStateLock)
+                        {
+                            _isFullscreenAppActive = false;
+                            _hiddenByFullscreen = false;
+                            _activeGameExe = "";
+                            _activeGamePid = 0;
+                            _activeGameProfile = null;
+                            _etwFps.SetTargetGamePid(0);
+                        }
                     }
 
                     // Module 3: Smart Downloads speed polling & completed toast expiration (0% CPU when idle)
@@ -24974,106 +26970,108 @@ namespace DynamicIslandWin
                         WakeRenderLoop();
                     }
 
-                    if (_audio.RefreshState() && _mode != IslandMode.Expanded)
+                    if (!_hiddenByFullscreen)
                     {
-                        _pendingLiveActivityBanner = "Громкость  " + (_audio.LastMuted ? "Выкл" : (_audio.LastVolume + "%"));
-                    }
+                        if (_audio.RefreshState() && _mode != IslandMode.Expanded)
+                        {
+                            _pendingLiveActivityBanner = "Громкость  " + (_audio.LastMuted ? "Выкл" : (_audio.LastVolume + "%"));
+                        }
 
-                    if (!_draggingSeek)
-                    {
-                        MediaSessionSnapshot activeSnap;
-                        int activeIdx;
-                        var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out activeSnap, out activeIdx, _config.ignore_browser_video, _audio);
+                        if (!_draggingSeek)
+                        {
+                            MediaSessionSnapshot activeSnap;
+                            int activeIdx;
+                            var players = MultiPlayerMediaController.QueryAllPlayers(_config.prefer_music_players, out activeSnap, out activeIdx, _config.ignore_browser_video, _audio);
 
-                        string sig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist;
-                        if (!string.IsNullOrEmpty(_lastTrackSignature) &&
-                            !string.Equals(sig, _lastTrackSignature, StringComparison.Ordinal) &&
-                            activeSnap.IsPlaying &&
-                            _mode != IslandMode.Expanded)
-                        {
-                            _pendingLiveActivityBanner = string.IsNullOrEmpty(activeSnap.Artist)
-                                ? activeSnap.Title
-                                : (activeSnap.Title + " — " + activeSnap.Artist);
-                        }
-                        _lastTrackSignature = sig;
-
-                        if (!_draggingMusicVolume)
-                        {
-                            _audio.RefreshMusicVolume(activeSnap.AppId);
-                        }
-                        if (unchecked(_optimisticPlayStateUntilTick - Environment.TickCount) > 0 && activeSnap != null && activeSnap.NativeSession != null)
-                        {
-                            activeSnap.IsPlaying = _optimisticPlayValue;
-                        }
-                        string prevMediaSig;
-                        lock (_stateLock)
-                        {
-                            int prevCovId = (_currentMedia != null && _currentMedia.CoverBitmap != null)
-                                ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_currentMedia.CoverBitmap)
-                                : 0;
-                            prevMediaSig = _currentMedia != null
-                                ? (_currentMedia.AppId + "::" + _currentMedia.Title + "::" + _currentMedia.Artist + "::" + _currentMedia.IsPlaying + "::" + prevCovId)
-                                : "";
-                            _allPlayers = players;
-                            _currentMedia = activeSnap;
-                            _currentPlayerIdx = activeIdx;
-                        }
-                        int newCovId = (activeSnap != null && activeSnap.CoverBitmap != null)
-                            ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(activeSnap.CoverBitmap)
-                            : 0;
-                        string newMediaSig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist + "::" + activeSnap.IsPlaying + "::" + newCovId;
-                        if (!string.Equals(prevMediaSig, newMediaSig, StringComparison.Ordinal))
-                        {
-                            _bgStateDirty = true;
-                            WakeRenderLoop();
-                        }
-                        InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
-
-                        // Off-UI STA 2-Way Favorite Sync:
-                        // 1) Pause only when the island is actually hidden during fullscreen (_hiddenByFullscreen); keep syncing in Neon Telemetry / visible modes!
-                        // 2) On track change: invalidate cached HWNDs/stale queue, reset displayed heart, and run full retry burst (300 -> 800 -> 1800 -> 3000 ms) without locking in early 'false';
-                        // 3) Lightweight background STA verification during Playing (off UI thread).
-                        int nowSync = Environment.TickCount;
-                        QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
-                        string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
-                        if (_hiddenByFullscreen)
-                        {
-                            _lastLikeSyncSig = "";
-                        }
-                        else
-                        {
-                            bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
-                            if (trackChangedForLike)
+                            string sig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist;
+                            if (!string.Equals(sig, _lastTrackSignature, StringComparison.Ordinal))
                             {
-                                _lastLikeSyncSig = sig;
-                                _initialLikeSyncAttempts = 0;
-                                int settleGen = Interlocked.Increment(ref _likeActionGeneration);
-                                PlayerFavoriteEngine.NotifyTrackTransition(activeTrackKey, settleGen);
-                                ResetLikeDisplayForTrackTransition(activeTrackKey);
-                                // Defer passive BackgroundPollingLoop check so it does not collide with the 300ms/800ms/1800ms verification burst
-                                _lastLikeSyncTick = nowSync + 1900;
-                                _bgStateDirty = true;
-                                WakeRenderLoop();
-
-                                if (!string.IsNullOrEmpty(activeTrackKey))
+                                SystemSensors.InvalidateBrowserTitleCache();
+                                if (!string.IsNullOrEmpty(_lastTrackSignature) &&
+                                    activeSnap.IsPlaying &&
+                                    _mode != IslandMode.Expanded)
                                 {
-                                    ScheduleTrackFavoriteVerificationPasses(activeTrackKey, settleGen);
+                                    _pendingLiveActivityBanner = string.IsNullOrEmpty(activeSnap.Artist)
+                                        ? activeSnap.Title
+                                        : (activeSnap.Title + " — " + activeSnap.Artist);
                                 }
                             }
-                            else if (!string.IsNullOrEmpty(activeTrackKey))
+                            _lastTrackSignature = sig;
+
+                            if (_mode == IslandMode.Expanded && !_draggingMusicVolume)
                             {
-                                bool knownInSession;
-                                lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
-                                int syncIntervalMs = PlayerFavoriteEngine.IsInDeferredDomBackoff
-                                    ? 6000
-                                    : ((_mode == IslandMode.Expanded && _expandedPage == 0)
-                                        ? 1200
-                                        : (_isFullscreenAppActive ? 4000 : (!knownInSession && _initialLikeSyncAttempts < 14 ? 1400 : (activeSnap.IsPlaying ? 2000 : 4000))));
-                                if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
+                                _audio.RefreshMusicVolume(activeSnap.AppId);
+                            }
+                            if (unchecked(_optimisticPlayStateUntilTick - Environment.TickCount) > 0 && activeSnap != null && activeSnap.NativeSession != null)
+                            {
+                                activeSnap.IsPlaying = _optimisticPlayValue;
+                            }
+                            string prevMediaSig;
+                            lock (_stateLock)
+                            {
+                                int prevCovId = (_currentMedia != null && _currentMedia.CoverBitmap != null)
+                                    ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_currentMedia.CoverBitmap)
+                                    : 0;
+                                prevMediaSig = _currentMedia != null
+                                    ? (_currentMedia.AppId + "::" + _currentMedia.Title + "::" + _currentMedia.Artist + "::" + _currentMedia.IsPlaying + "::" + prevCovId)
+                                    : "";
+                                _allPlayers = players;
+                                _currentMedia = activeSnap;
+                                _currentPlayerIdx = activeIdx;
+                            }
+                            int newCovId = (activeSnap != null && activeSnap.CoverBitmap != null)
+                                ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(activeSnap.CoverBitmap)
+                                : 0;
+                            string newMediaSig = activeSnap.AppId + "::" + activeSnap.Title + "::" + activeSnap.Artist + "::" + activeSnap.IsPlaying + "::" + newCovId;
+                            if (!string.Equals(prevMediaSig, newMediaSig, StringComparison.Ordinal))
+                            {
+                                _bgStateDirty = true;
+                                WakeRenderLoop();
+                            }
+                            InstalledMusicPlayerDiscovery.RememberFromActiveSession(_config, activeSnap);
+
+                            // Off-UI STA 2-Way Favorite Sync (paused during fullscreen games)
+                            int nowSync = Environment.TickCount;
+                            QuickCalcEngine.EnsureRatesLoadedAndRefreshAsync();
+                            string activeTrackKey = PlayerFavoriteEngine.BuildTrackKey(activeSnap);
+                            if (_hiddenByFullscreen || _isFullscreenAppActive)
+                            {
+                                _lastLikeSyncSig = "";
+                            }
+                            else
+                            {
+                                bool trackChangedForLike = !string.Equals(sig, _lastLikeSyncSig, StringComparison.Ordinal);
+                                if (trackChangedForLike)
                                 {
-                                    _lastLikeSyncTick = nowSync;
-                                    if (!knownInSession) _initialLikeSyncAttempts++;
-                                    PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false, false);
+                                    _lastLikeSyncSig = sig;
+                                    _initialLikeSyncAttempts = 0;
+                                    int settleGen = Interlocked.Increment(ref _likeActionGeneration);
+                                    PlayerFavoriteEngine.NotifyTrackTransition(activeTrackKey, settleGen);
+                                    ResetLikeDisplayForTrackTransition(activeTrackKey);
+                                    _lastLikeSyncTick = nowSync + 1900;
+                                    _bgStateDirty = true;
+                                    WakeRenderLoop();
+
+                                    if (!string.IsNullOrEmpty(activeTrackKey))
+                                    {
+                                        ScheduleTrackFavoriteVerificationPasses(activeTrackKey, settleGen);
+                                    }
+                                }
+                                else if (!string.IsNullOrEmpty(activeTrackKey))
+                                {
+                                    bool knownInSession;
+                                    lock (_likeCacheLock) { knownInSession = _sessionLikedByTrack.ContainsKey(activeTrackKey); }
+                                    int syncIntervalMs = PlayerFavoriteEngine.IsInDeferredDomBackoff
+                                        ? 6000
+                                        : ((_mode == IslandMode.Expanded && _expandedPage == 0)
+                                            ? 1200
+                                            : (!knownInSession && _initialLikeSyncAttempts < 14 ? 1400 : (activeSnap.IsPlaying ? 2000 : 4000)));
+                                    if (unchecked(nowSync - _lastLikeSyncTick) >= syncIntervalMs)
+                                    {
+                                        _lastLikeSyncTick = nowSync;
+                                        if (!knownInSession) _initialLikeSyncAttempts++;
+                                        PlayerFavoriteEngine.RequestSyncStateAsync(activeSnap, Volatile.Read(ref _likeActionGeneration), ApplySyncedFavoriteResult, false, false);
+                                    }
                                 }
                             }
                         }
@@ -25107,15 +27105,17 @@ namespace DynamicIslandWin
                         catch { }
                     }
 
-                    if (_config.show_telemetry || _shutdownTimer.IsWaitForDownloads || _watchdog.IsWatchdogArmed)
+                    bool needNetSample = (!_hiddenByFullscreen && _config.show_telemetry && _mode == IslandMode.Expanded && _expandedPage == 0) ||
+                                         _shutdownTimer.IsWaitForDownloads || _watchdog.IsWatchdogArmed || _watchdog.IsActiveDownloadDetected;
+                    if (needNetSample)
                     {
                         try
                         {
 
                             long recv, sent;
                             SampleNetworkTotals(out recv, out sent);
-                            long now = Environment.TickCount;
-                            float dtNet = Math.Max(0.2f, (now - lastNetTick) / 1000f);
+                            int now = Environment.TickCount;
+                            float dtNet = Math.Max(0.2f, DeferredBitmapDisposer.TickElapsedMs(now, lastNetTick) / 1000f);
                             float downBps = Math.Max(0f, (recv - lastBytesRecv) / dtNet);
                             float upBps = Math.Max(0f, (sent - lastBytesSent) / dtNet);
                             lastBytesRecv = recv; lastBytesSent = sent; lastNetTick = now;
@@ -25143,10 +27143,14 @@ namespace DynamicIslandWin
                     // MODULE 1: Async Micro-Telemetry (only when actually displayed — saves ~1600 pings/hr & dGPU wakeups!)
                     if (IsNeonTelemetryGameModeActive() || (_mode == IslandMode.Expanded && _expandedPage == 1))
                     {
+                        GameProfileRule profSnap;
+                        lock (_gameStateLock) { profSnap = _activeGameProfile; }
+                        bool wantPing = (profSnap == null || profSnap.show_ping);
+                        bool wantTemp = (profSnap == null || profSnap.show_temp);
                         _microTelemetry.RamUsagePct = ramVal;
                         _microTelemetry.FpsValue = _etwFps.CurrentFps;
                         _microTelemetry.HasLiveFps = _etwFps.HasLiveFps;
-                        _microTelemetry.SampleAsyncIfNeeded(cpuVal, _isFullscreenAppActive);
+                        _microTelemetry.SampleAsyncIfNeeded(cpuVal, _isFullscreenAppActive, wantPing, wantTemp);
                     }
 
                     // Universal Video Playback Auto-Hide detection (SMTC MediaPlaybackType.Video + Local Video Players + Fullscreen Browser Video)
@@ -25154,10 +27158,10 @@ namespace DynamicIslandWin
                     bool needVideoPoll = _config.hide_on_video_playback ||
                                          (_config.sys_pills_hide_fullscreen && (_config.enable_sys_lang_caps_pills || _config.enable_sys_bluetooth_pills)) ||
                                          (_config.notif_hide_fullscreen && _config.enable_notif_interceptor);
-                    if (needVideoPoll && IsHandleCreated)
+                    if (needVideoPoll && islandHwnd != IntPtr.Zero && !_isFullscreenAppActive)
                     {
                         Screen monScr = _cachedActiveScreen ?? Screen.PrimaryScreen;
-                        videoPlayingNow = SystemSensors.IsUniversalVideoPlaying(Handle, monScr, _audio);
+                        videoPlayingNow = SystemSensors.IsUniversalVideoPlaying(islandHwnd, monScr, _audio);
                     }
                     else
                     {
@@ -25171,17 +27175,33 @@ namespace DynamicIslandWin
                         WakeRenderLoop();
                     }
 
+                    int nowTick = Environment.TickCount;
+
+                    // MODULE 5B (v4.1.0): Lazy 3-min Bluetooth low-battery poll ONLY while BT devices are connected
+                    if (_config.enable_sys_bluetooth_pills && !_isFullscreenAppActive && !_isVideoPlayingActive &&
+                        _sysEvents.HasConnectedBluetoothDevices &&
+                        DeferredBitmapDisposer.TickElapsedMs(nowTick, _lastBtBatteryPollTick) >= 180000)
+                    {
+                        _lastBtBatteryPollTick = nowTick;
+                        _sysEvents.PollConnectedBluetoothBatteryAsync(true, pill =>
+                        {
+                            if (_config.sys_pills_hide_fullscreen && (_isFullscreenAppActive || _isVideoPlayingActive)) return;
+                            _pendingLiveActivityBanner = pill;
+                            _bgStateDirty = true;
+                            WakeRenderLoop();
+                        });
+                    }
+
                     // MODULE 6: Unobtrusive main/release/version.json check (4.5s after start, then every 6 hours, deferred during fullscreen games & video)
-                    long nowTick = Environment.TickCount;
                     if (!_isFullscreenAppActive && !_isVideoPlayingActive)
                     {
-                        if (!_initialUpdateCheckDone && (nowTick - _startupTick >= 4500))
+                        if (!_initialUpdateCheckDone && DeferredBitmapDisposer.TickElapsedMs(nowTick, _startupTick) >= 4500)
                         {
                             _initialUpdateCheckDone = true;
                             _lastAutoUpdateCheckTick = nowTick;
                             _updater.CheckForUpdatesAsync(_config, false);
                         }
-                        else if (_initialUpdateCheckDone && (nowTick - _lastAutoUpdateCheckTick >= 6 * 3600 * 1000))
+                        else if (_initialUpdateCheckDone && DeferredBitmapDisposer.TickElapsedMs(nowTick, _lastAutoUpdateCheckTick) >= 6 * 3600 * 1000)
                         {
                             _lastAutoUpdateCheckTick = nowTick;
                             _updater.CheckForUpdatesAsync(_config, false);
@@ -25285,6 +27305,19 @@ namespace DynamicIslandWin
             if (_config.notif_hide_fullscreen && (_isFullscreenAppActive || _isVideoPlayingActive)) return;
             if (_hiddenByFullscreen || _hiddenByVideo) return;
 
+            if (_mode == IslandMode.LiveActivity && _activeNotifPill != null)
+            {
+                if (_notifQueue.Count >= 3) _notifQueue.Dequeue();
+                _notifQueue.Enqueue(notif);
+                RenderLayeredFrame();
+                return;
+            }
+            ShowNotificationPillImmediate(notif);
+        }
+
+        private void ShowNotificationPillImmediate(InterceptedNotification notif)
+        {
+            if (notif == null) return;
             _activeNotifPill = notif;
             _notifHoverPausedElapsedMs = -1;
             _liveBannerText = "";
@@ -25304,6 +27337,14 @@ namespace DynamicIslandWin
 
         private void DismissRichNotificationPill()
         {
+            if (_notifQueue.Count > 0)
+            {
+                var nextNotif = _notifQueue.Dequeue();
+                _isDraggingNotifPill = false;
+                _isMousePressed = false;
+                ShowNotificationPillImmediate(nextNotif);
+                return;
+            }
             _activeNotifPill = null;
             _rcNotifCloseBtn = RectangleF.Empty;
             _isDraggingNotifPill = false;
@@ -25329,6 +27370,7 @@ namespace DynamicIslandWin
                 TimerSoundEngine.PlayAlert(_config);
                 if (_config.pomodoro_auto_cycle)
                 {
+                    _pomoAwaitClickPhaseStart = false;
                     _pomoIsBreak = !_pomoIsBreak;
                     int nextMins = _pomoIsBreak ? Math.Max(1, _config.pomodoro_break_minutes) : Math.Max(1, _config.pomodoro_minutes);
                     _pomoTotalSec = nextMins * 60;
@@ -25345,7 +27387,8 @@ namespace DynamicIslandWin
                     _pomoIsBreak = !_pomoIsBreak;
                     _pomoTotalSec = (_pomoIsBreak ? Math.Max(1, _config.pomodoro_break_minutes) : Math.Max(1, _config.pomodoro_minutes)) * 60;
                     _pomoRemainingSec = _pomoTotalSec;
-                    TriggerLiveActivity(_pomoIsBreak ? "🔔 Фокус завершён! (клик — Отдых)" : "🔔 Отдых завершён! (клик — Фокус)", 3400);
+                    _pomoAwaitClickPhaseStart = true;
+                    TriggerLiveActivity(_pomoIsBreak ? "🔔 Фокус завершён! (клик — Отдых)" : "🔔 Отдых завершён! (клик — Фокус)", 5200);
                 }
                 if (!_hiddenByFullscreen && !_hiddenByVideo) RenderLayeredFrame();
             }
@@ -25353,6 +27396,8 @@ namespace DynamicIslandWin
 
         private void TogglePomodoro()
         {
+            TimerSoundEngine.StopAlert();
+            _pomoAwaitClickPhaseStart = false;
             if (_pomoRunning) { _pomoRunning = false; _pomoTimer.Stop(); }
             else
             {
@@ -25405,7 +27450,7 @@ namespace DynamicIslandWin
         {
             _shutdownTimer.ScheduleMinutes(minutes);
             if (_shutdownTickTimer != null && !_shutdownTickTimer.Enabled) _shutdownTickTimer.Start();
-            TriggerLiveActivity(string.Format("⏻ Выключение ПК через {0} мин", minutes), 2600);
+            TriggerLiveActivity(string.Format("⏻ {0} ПК через {1} мин", _shutdownTimer.ActionMode, minutes), 2600);
             RenderLayeredFrame();
         }
 
@@ -25415,38 +27460,105 @@ namespace DynamicIslandWin
             Interlocked.Increment(ref _ownDialogOrMenuDepth);
             try
             {
-                using (var f = new Form
+                float dpi = 96f;
+                try { if (IsHandleCreated) { uint d = NativeWin32.GetDpiForWindow(Handle); if (d >= 72 && d <= 384) dpi = d; } } catch { }
+                float sc = Math.Max(0.90f, Math.Min(2.0f, dpi / 96f));
+                const int logW = 316, logH = 128;
+                RectangleF rcIn = new RectangleF(16f, 40f, logW - 32f, 32f);
+                RectangleF rcOk = new RectangleF(16f, 82f, 138f, 30f);
+                RectangleF rcCancel = new RectangleF(162f, 82f, 138f, 30f);
+                PointF hoverPt = new PointF(-999f, -999f);
+
+                using (var f = new SmoothInlinePopupForm
                 {
                     FormBorderStyle = FormBorderStyle.None,
                     StartPosition = FormStartPosition.CenterScreen,
-                    Size = new Size(300, 118),
-                    BackColor = Color.FromArgb(16, 20, 30),
+                    ClientSize = new Size((int)Math.Round(logW * sc), (int)Math.Round(logH * sc)),
+                    BackColor = Color.FromArgb(14, 16, 22),
                     TopMost = true,
                     ShowInTaskbar = false,
                     KeyPreview = true
                 })
+                using (var fTitle = new Font("Segoe UI Semibold", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var fBtn = new Font("Segoe UI Semibold", 11.0f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var sfL = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
+                using (var sfC = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
-                    var lbl = new Label { Text = "Выключить ПК через (минут, 1–720):", ForeColor = Color.FromArgb(235, 242, 255), Location = new Point(16, 14), AutoSize = true, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel) };
-                    var tb = new TextBox { Text = "45", BackColor = Color.FromArgb(28, 34, 50), ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle, Location = new Point(16, 40), Width = 268, Font = new Font("Consolas", 13f, FontStyle.Bold, GraphicsUnit.Pixel) };
-                    var btnOk = new Button { Text = "Запустить", FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 211, 238), ForeColor = Color.FromArgb(10, 14, 22), Location = new Point(16, 76), Size = new Size(128, 28) };
-                    var btnCancel = new Button { Text = "Отмена", FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(36, 42, 58), ForeColor = Color.White, Location = new Point(156, 76), Size = new Size(128, 28) };
-                    btnOk.FlatAppearance.BorderSize = 0; btnCancel.FlatAppearance.BorderSize = 0;
-                    btnOk.Click += (s, e) => { f.DialogResult = DialogResult.OK; f.Close(); };
-                    btnCancel.Click += (s, e) => { f.DialogResult = DialogResult.Cancel; f.Close(); };
-                    f.KeyDown += (s, e) =>
+                    var tb = new DarkCueTextBox
                     {
-                        if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; f.DialogResult = DialogResult.OK; f.Close(); }
-                        else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; f.DialogResult = DialogResult.Cancel; f.Close(); }
+                        Text = "45",
+                        PlaceholderText = "Минуты (1–720)",
+                        BackColor = Color.FromArgb(22, 25, 34),
+                        ForeColor = Color.FromArgb(248, 250, 255),
+                        Font = new Font("Consolas", 13.5f * sc, FontStyle.Bold, GraphicsUnit.Pixel),
+                        MaxLength = 4
                     };
-                    f.Controls.Add(lbl); f.Controls.Add(tb); f.Controls.Add(btnOk); f.Controls.Add(btnCancel);
-                    f.Shown += (s, e) => { NativeWin32.ForceForegroundWindow(f.Handle); tb.SelectAll(); tb.Focus(); };
+                    int bh = Math.Max(16, tb.PreferredHeight);
+                    tb.SetBounds((int)Math.Round((rcIn.X + 10f) * sc), (int)Math.Round(rcIn.Y * sc) + Math.Max(2, ((int)Math.Round(rcIn.Height * sc) - bh) / 2), (int)Math.Round((rcIn.Width - 20f) * sc), bh);
+                    tb.KeyPress += (s, ke) => { if (!char.IsControl(ke.KeyChar) && !char.IsDigit(ke.KeyChar)) ke.Handled = true; };
+                    tb.KeyDown += (s, ke) =>
+                    {
+                        if (ke.KeyCode == Keys.Enter) { ke.SuppressKeyPress = true; f.DialogResult = DialogResult.OK; f.Close(); }
+                        else if (ke.KeyCode == Keys.Escape) { ke.SuppressKeyPress = true; f.DialogResult = DialogResult.Cancel; f.Close(); }
+                    };
+                    f.Controls.Add(tb);
+                    f.Shown += (s, se) =>
+                    {
+                        NativeWin32.SetRoundedRegionSafe(f, f.Width + 1, f.Height + 1, (int)Math.Round(12f * sc));
+                        NativeWin32.ForceForegroundWindow(f.Handle);
+                        tb.SelectAll();
+                        tb.Focus();
+                    };
+                    f.MouseMove += (s, me) =>
+                    {
+                        hoverPt = new PointF(me.X / sc, me.Y / sc);
+                        f.Cursor = (rcOk.Contains(hoverPt) || rcCancel.Contains(hoverPt)) ? Cursors.Hand : Cursors.Default;
+                        f.Invalidate();
+                    };
+                    f.MouseDown += (s, me) =>
+                    {
+                        if (me.Button != MouseButtons.Left) return;
+                        PointF pt = new PointF(me.X / sc, me.Y / sc);
+                        if (rcOk.Contains(pt)) { f.DialogResult = DialogResult.OK; f.Close(); }
+                        else if (rcCancel.Contains(pt)) { f.DialogResult = DialogResult.Cancel; f.Close(); }
+                        else if (rcIn.Contains(pt)) { tb.Focus(); }
+                        else if (pt.Y < 36f) NativeWin32.BeginNativeCaptionDrag(f.Handle);
+                    };
+                    f.Paint += (s, pe) =>
+                    {
+                        Graphics g = pe.Graphics;
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                        g.ScaleTransform(sc, sc);
+                        float rad = NativeWin32.GetEffectiveBorderRadius(f, 12f);
+                        using (GraphicsPath op = CreateRoundedRectPath(new RectangleF(0.6f, 0.6f, logW - 1.2f, logH - 1.2f), rad))
+                        using (var opPen = new Pen(Color.FromArgb(56, 255, 255, 255), 1.1f))
+                            g.DrawPath(opPen, op);
+                        using (var tbBr = new SolidBrush(Color.FromArgb(242, 246, 255)))
+                            g.DrawString("Таймер ПК через (минут, 1–720):", fTitle, tbBr, new RectangleF(16f, 12f, logW - 32f, 22f), sfL);
+                        using (GraphicsPath ip = CreateRoundedRectPath(rcIn, 8f))
+                        using (var ib = new SolidBrush(Color.FromArgb(22, 25, 34)))
+                        using (var ipPen = new Pen(Color.FromArgb(68, 255, 255, 255), 1.0f))
+                        { g.FillPath(ib, ip); g.DrawPath(ipPen, ip); }
+                        bool hOk = rcOk.Contains(hoverPt);
+                        using (GraphicsPath okP = CreateRoundedRectPath(rcOk, 8f))
+                        using (var okB = new SolidBrush(hOk ? Color.FromArgb(62, 224, 248) : Color.FromArgb(34, 211, 238)))
+                        using (var okT = new SolidBrush(Color.FromArgb(10, 14, 22)))
+                        { g.FillPath(okB, okP); g.DrawString("Запустить", fBtn, okT, rcOk, sfC); }
+                        bool hCan = rcCancel.Contains(hoverPt);
+                        using (GraphicsPath canP = CreateRoundedRectPath(rcCancel, 8f))
+                        using (var canB = new SolidBrush(hCan ? Color.FromArgb(44, 50, 68) : Color.FromArgb(26, 30, 42)))
+                        using (var canPen = new Pen(Color.FromArgb(52, 255, 255, 255), 1.0f))
+                        using (var canT = new SolidBrush(Color.FromArgb(236, 240, 250)))
+                        { g.FillPath(canB, canP); g.DrawPath(canPen, canP); g.DrawString("Отмена", fBtn, canT, rcCancel, sfC); }
+                    };
                     if (f.ShowDialog(this) == DialogResult.OK)
                     {
                         int m;
                         if (int.TryParse((tb.Text ?? "").Trim(), out m) && m >= 1)
                             ScheduleShutdownAndNotify(Math.Min(720, m));
                     }
-                    try { lbl.Font.Dispose(); tb.Font.Dispose(); } catch { }
+                    try { if (tb.Font != null) tb.Font.Dispose(); } catch { }
                 }
             }
             catch { }
@@ -25459,28 +27571,39 @@ namespace DynamicIslandWin
 
         public void PopulateShutdownSubmenu(IslandContextMenuForm sub)
         {
-            sub.AddHeader(_shutdownTimer.IsActive ? ("Активен: " + _shutdownTimer.FormatShortLabel()) : "Таймер выключения ПК");
+            string actMode = _shutdownTimer.ActionMode;
+            sub.AddHeader(_shutdownTimer.IsActive ? ("Активен: " + _shutdownTimer.FormatShortLabel(_watchdog.CurrentDownMBps)) : ("Таймер ПК • " + actMode));
             if (_shutdownTimer.IsActive)
             {
-                sub.AddItem("Отменить выключение ПК", () =>
+                sub.AddItem("Отменить таймер ПК", () =>
                 {
                     _shutdownTimer.Cancel();
                     if (_shutdownTickTimer != null) _shutdownTickTimer.Stop();
-                    TriggerLiveActivity("✓ Таймер выключения отменён", 2200);
+                    TriggerLiveActivity("✓ Таймер ПК отменён", 2200);
                     RenderLayeredFrame();
                 }, true, "trash");
                 sub.AddSeparator();
             }
+            sub.AddSubmenu("Действие: " + actMode, mAct =>
+            {
+                string[] modes = { "Выключение", "Сон", "Гибернация" };
+                for (int i = 0; i < modes.Length; i++)
+                {
+                    string cap = modes[i];
+                    mAct.AddItem(cap, () => { _shutdownTimer.ActionMode = cap; RenderLayeredFrame(); }, false, "power", null, cap == actMode);
+                }
+            }, "gear");
+            sub.AddSeparator();
             sub.AddItem("Через 30 минут", () => ScheduleShutdownAndNotify(30), false, "power");
             sub.AddItem("Через 1 час", () => ScheduleShutdownAndNotify(60), false, "power");
             sub.AddItem("Через 2 часа", () => ScheduleShutdownAndNotify(120), false, "power");
             sub.AddItem("Своё время...", () => PromptCustomShutdownMinutes(), false, "gear");
             sub.AddSeparator();
-            sub.AddItem("Выключить после завершения загрузки", () =>
+            sub.AddItem(actMode + " после завершения загрузки", () =>
             {
                 _shutdownTimer.ScheduleAfterDownloads();
                 if (_shutdownTickTimer != null && !_shutdownTickTimer.Enabled) _shutdownTickTimer.Start();
-                TriggerLiveActivity("↓ Выключение после завершения загрузки", 2800);
+                TriggerLiveActivity("↓ " + actMode + " после завершения загрузки", 2800);
                 RenderLayeredFrame();
             }, false, "power", null, _shutdownTimer.IsWaitForDownloads);
         }
@@ -25489,13 +27612,16 @@ namespace DynamicIslandWin
         {
             var m = new IslandContextMenuForm();
             PopulateShutdownSubmenu(m);
-            m.AddSeparator();
-            m.AddItem(_watchdog.IsWatchdogArmed ? "Выключить Авто-сон (Watchdog)" : "Включить Авто-сон (Watchdog)", () =>
+            if (_config.enable_download_watchdog || _watchdog.IsWatchdogArmed || _watchdog.IsCountdownActive)
             {
-                if (_watchdog.IsCountdownActive) _watchdog.CancelCountdown();
-                else _watchdog.IsWatchdogArmed = !_watchdog.IsWatchdogArmed;
-                RenderLayeredFrame();
-            }, false, "gear", null, _watchdog.IsWatchdogArmed);
+                m.AddSeparator();
+                m.AddItem(_watchdog.IsWatchdogArmed ? "Выключить Авто-сон (Watchdog)" : "Включить Авто-сон (Watchdog)", () =>
+                {
+                    if (_watchdog.IsCountdownActive) _watchdog.CancelCountdown();
+                    else _watchdog.IsWatchdogArmed = !_watchdog.IsWatchdogArmed;
+                    RenderLayeredFrame();
+                }, false, "gear", null, _watchdog.IsWatchdogArmed);
+            }
             ShowTrackedContextMenu(m, screenPt);
         }
 
@@ -25650,6 +27776,13 @@ namespace DynamicIslandWin
             }
 
             PointF pt = new PointF(e.X, e.Y);
+            if (_mode == IslandMode.Expanded && _expandedPage == 1 && _page2SubTab == 2 && _quickNotes.Count > 4)
+            {
+                int step = (e.Delta > 0) ? -1 : 1;
+                _notesScrollOffset = Math.Max(0, Math.Min(Math.Max(0, _quickNotes.Count - 2), _notesScrollOffset + step));
+                RenderLayeredFrame();
+                return;
+            }
             if (_mode == IslandMode.Expanded && _expandedPage == 0 && _rcDockRowArea.Width > 0 && _rcDockRowArea.Contains(pt) && _config.pinned_apps.Count > _dockVisibleCount && _dockVisibleCount > 0)
             {
                 int n = _config.pinned_apps.Count;
@@ -25837,6 +27970,25 @@ namespace DynamicIslandWin
                     }
                     return;
                 }
+                // 1B) Pomodoro finish banner: LMB silences alarm & starts next phase; RMB silences & dismisses
+                if (_mode == IslandMode.LiveActivity && _pomoAwaitClickPhaseStart)
+                {
+                    TimerSoundEngine.StopAlert();
+                    _pomoAwaitClickPhaseStart = false;
+                    _liveBannerText = "";
+                    _collapseTimer.Stop();
+                    if (e.Button == MouseButtons.Left)
+                    {
+                        TogglePomodoro();
+                        CollapseToIdle();
+                    }
+                    else
+                    {
+                        CollapseToIdle();
+                    }
+                    RenderLayeredFrame();
+                    return;
+                }
                 if (e.Button == MouseButtons.Left)
                 {
                     if (_rcSmartDlOpenBtn.Width > 0f && _rcSmartDlOpenBtn.Contains(pt) && !string.IsNullOrEmpty(_smartDlOpenPath))
@@ -25895,18 +28047,36 @@ namespace DynamicIslandWin
                 // If Page 2 (Скрины / Буфер / Заметки / Кальк + Download Watchdog & Update Center) is active
                 if (_expandedPage == 1)
                 {
-                    if (_rcPage2Tab0.Contains(pt)) { CloseInlineNotePopup(); CloseInlineCalcPopup(); _page2SubTab = 0; RenderLayeredFrame(); return; }
-                    if (_rcPage2Tab1.Contains(pt)) { CloseInlineNotePopup(); CloseInlineCalcPopup(); _page2SubTab = 1; RenderLayeredFrame(); return; }
-                    if (_rcPage2Tab2.Contains(pt)) { CloseInlineCalcPopup(); _page2SubTab = 2; RenderLayeredFrame(); return; }
-                    if (_rcPage2Tab3.Contains(pt)) { CloseInlineNotePopup(); _page2SubTab = 3; RenderLayeredFrame(); return; }
+                    if (_rcPage2Tab0.Contains(pt)) { CloseInlineNotePopup(); CloseInlineCalcPopup(); if (_page2SubTab != 0) { _page2SubTab = 0; _page2SubTabFade = 0.25f; WakeRenderLoop(); } RenderLayeredFrame(); return; }
+                    if (_rcPage2Tab1.Contains(pt)) { CloseInlineNotePopup(); CloseInlineCalcPopup(); if (_page2SubTab != 1) { _page2SubTab = 1; _page2SubTabFade = 0.25f; WakeRenderLoop(); } RenderLayeredFrame(); return; }
+                    if (_rcPage2Tab2.Contains(pt)) { CloseInlineCalcPopup(); if (_page2SubTab != 2) { _page2SubTab = 2; _page2SubTabFade = 0.25f; WakeRenderLoop(); } RenderLayeredFrame(); return; }
+                    if (_rcPage2Tab3.Contains(pt)) { CloseInlineNotePopup(); if (_page2SubTab != 3) { _page2SubTab = 3; _page2SubTabFade = 0.25f; WakeRenderLoop(); } RenderLayeredFrame(); return; }
 
                     if (_page2SubTab == 1)
                     {
                         if (_rcClipClearBtn.Width > 0f && _rcClipClearBtn.Contains(pt))
                         {
-                            _clipboardShelf.ClearAll();
+                            _clipboardShelf.ClearAll(false);
                             RenderLayeredFrame();
                             return;
+                        }
+                        for (int ci = 0; ci < _clipPinRects.Count; ci++)
+                        {
+                            if (_clipPinRects[ci].Key.Contains(pt))
+                            {
+                                _clipboardShelf.TogglePin(_clipPinRects[ci].Value.Id);
+                                RenderLayeredFrame();
+                                return;
+                            }
+                        }
+                        for (int ci = 0; ci < _clipDelRects.Count; ci++)
+                        {
+                            if (_clipDelRects[ci].Key.Contains(pt))
+                            {
+                                _clipboardShelf.RemoveItem(_clipDelRects[ci].Value.Id);
+                                RenderLayeredFrame();
+                                return;
+                            }
                         }
                         for (int ci = 0; ci < _clipPasteRects.Count; ci++)
                         {
@@ -25928,9 +28098,16 @@ namespace DynamicIslandWin
                     }
                     else if (_page2SubTab == 2)
                     {
+                        if (_rcNotesClearDoneBtn.Width > 0f && _rcNotesClearDoneBtn.Contains(pt))
+                        {
+                            _quickNotes.ClearCompleted();
+                            _notesScrollOffset = Math.Max(0, Math.Min(_notesScrollOffset, Math.Max(0, _quickNotes.Count - 2)));
+                            RenderLayeredFrame();
+                            return;
+                        }
                         if (_rcNoteAddBar.Width > 0f && _rcNoteAddBar.Contains(pt))
                         {
-                            BeginInlineNoteInput();
+                            BeginInlineNoteInput(-1, "");
                             return;
                         }
                         for (int ni = 0; ni < _noteDelRects.Count; ni++)
@@ -25938,6 +28115,7 @@ namespace DynamicIslandWin
                             if (_noteDelRects[ni].Key.Contains(pt))
                             {
                                 _quickNotes.RemoveAt(_noteDelRects[ni].Value);
+                                _notesScrollOffset = Math.Max(0, Math.Min(_notesScrollOffset, Math.Max(0, _quickNotes.Count - 2)));
                                 RenderLayeredFrame();
                                 return;
                             }
@@ -25959,6 +28137,15 @@ namespace DynamicIslandWin
                             ToggleQuickCalcHelpPopup();
                             return;
                         }
+                        if (_rcCalcClearBtn.Width > 0f && _rcCalcClearBtn.Contains(pt))
+                        {
+                            _calcExprText = "";
+                            _calcResultDisplay = "";
+                            _calcCopyVal = "";
+                            _calcCopiedUntilMs = -1;
+                            RenderLayeredFrame();
+                            return;
+                        }
                         if (_rcCalcInputBar.Width > 0f && _rcCalcInputBar.Contains(pt))
                         {
                             BeginInlineCalcInput();
@@ -25977,6 +28164,7 @@ namespace DynamicIslandWin
                             try
                             {
                                 Clipboard.SetText(_calcCopyVal);
+                                QuickCalcEngine.RecordHistory(_calcExprText, _calcCopyVal);
                                 _calcCopiedUntilMs = _notifUiClock.ElapsedMilliseconds + 1300;
                                 RenderLayeredFrame();
                             }
@@ -26045,10 +28233,14 @@ namespace DynamicIslandWin
                             {
                                 _pendingDragVaultItem = kv.Value;
                                 _vaultDragStartPt = e.Location;
-                                if (_screenshotVault.CopyItemToClipboard(kv.Value))
+                                _screenshotVault.CopyItemToClipboardAsync(kv.Value, this, ok =>
                                 {
-                                    _liveBannerText = "✓ Скриншот скопирован в буфер";
-                                }
+                                    if (ok && !_disposing)
+                                    {
+                                        _liveBannerText = "✓ Скриншот скопирован в буфер";
+                                        RenderLayeredFrame();
+                                    }
+                                });
                                 RenderLayeredFrame();
                                 return;
                             }
@@ -26217,8 +28409,7 @@ namespace DynamicIslandWin
                 }
                 if (_rcExpandedVaultBtn.Width > 0 && _rcExpandedVaultBtn.Contains(pt))
                 {
-                    _expandedPage = 1;
-                    RenderLayeredFrame();
+                    CycleExpandedPage(1);
                     return;
                 }
                 if (_rcExpandedWatchdogBtn.Width > 0 && _rcExpandedWatchdogBtn.Contains(pt))
@@ -26226,7 +28417,7 @@ namespace DynamicIslandWin
                     if (_config.enable_shutdown_timer)
                         ShowPowerAndShutdownMenu(PointToScreen(e.Location));
                     else if (_watchdog.IsCountdownActive) { _watchdog.CancelCountdown(); RenderLayeredFrame(); }
-                    else { _watchdog.IsWatchdogArmed = !_watchdog.IsWatchdogArmed; RenderLayeredFrame(); }
+                    else if (_config.enable_download_watchdog) { _watchdog.IsWatchdogArmed = !_watchdog.IsWatchdogArmed; RenderLayeredFrame(); }
                     return;
                 }
 
@@ -26240,6 +28431,47 @@ namespace DynamicIslandWin
             {
                 if (_expandedPage == 1)
                 {
+                    if (_page2SubTab == 1)
+                    {
+                        for (int ci = 0; ci < _clipRowRects.Count; ci++)
+                        {
+                            if (_clipRowRects[ci].Key.Contains(pt))
+                            {
+                                var capIt = _clipRowRects[ci].Value;
+                                var cm = new IslandContextMenuForm();
+                                cm.AddItem(capIt.IsPinned ? "Открепить" : "Закрепить (📌)", () => { _clipboardShelf.TogglePin(capIt.Id); RenderLayeredFrame(); }, false, "star");
+                                cm.AddItem("Копировать", () => RestoreClipboardItemAndOptionallyPaste(capIt, false), false, "check");
+                                cm.AddItem("Вставить (Ctrl+V)", () => RestoreClipboardItemAndOptionallyPaste(capIt, true), false, "open");
+                                cm.AddSeparator();
+                                cm.AddItem("Удалить запись", () => { _clipboardShelf.RemoveItem(capIt.Id); RenderLayeredFrame(); }, true, "trash");
+                                ShowTrackedContextMenu(cm, PointToScreen(e.Location));
+                                return;
+                            }
+                        }
+                        return;
+                    }
+                    if (_page2SubTab == 2)
+                    {
+                        var notesSnap = _quickNotes.GetSnapshot();
+                        for (int ni = 0; ni < _noteCheckRects.Count; ni++)
+                        {
+                            if (_noteCheckRects[ni].Key.Contains(pt))
+                            {
+                                int capIdx = _noteCheckRects[ni].Value;
+                                string capTxt = (capIdx >= 0 && capIdx < notesSnap.Count) ? notesSnap[capIdx].text : "";
+                                var nm = new IslandContextMenuForm();
+                                nm.AddItem("Редактировать...", () => BeginInlineNoteInput(capIdx, capTxt), false, "gear");
+                                nm.AddItem("Копировать текст", () => { try { if (!string.IsNullOrEmpty(capTxt)) Clipboard.SetText(capTxt); } catch { } }, false, "check");
+                                if (capIdx > 0)
+                                    nm.AddItem("Поднять вверх", () => { _quickNotes.MoveToTop(capIdx); _notesScrollOffset = 0; RenderLayeredFrame(); }, false, "refresh");
+                                nm.AddSeparator();
+                                nm.AddItem("Удалить заметку", () => { _quickNotes.RemoveAt(capIdx); _notesScrollOffset = Math.Max(0, Math.Min(_notesScrollOffset, Math.Max(0, _quickNotes.Count - 2))); RenderLayeredFrame(); }, true, "trash");
+                                ShowTrackedContextMenu(nm, PointToScreen(e.Location));
+                                return;
+                            }
+                        }
+                        return;
+                    }
                     foreach (var kv in _vaultThumbRects)
                     {
                         if (kv.Key.Contains(pt) && kv.Value != null)
@@ -26804,26 +29036,36 @@ namespace DynamicIslandWin
                     if (runningP != null)
                     {
                         InstalledMusicPlayerDiscovery.BringRunningPlayerToFrontAsync(runningP, openWinHwnd);
-                        BeginInvoke((MethodInvoker)delegate
+                        try
                         {
-                            _isHovered = false;
-                            CollapseToIdle();
-                        });
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                if (_disposing || IsDisposed) return;
+                                _isHovered = false;
+                                CollapseToIdle();
+                            });
+                        }
+                        catch { }
                         return;
                     }
 
                     var defP = InstalledMusicPlayerDiscovery.ResolveDefaultPlayer(_config);
                     if (defP != null)
                     {
-                        BeginInvoke((MethodInvoker)delegate
+                        try
                         {
-                            _currentMedia.DisplayAppName = defP.DisplayName;
-                            _currentMedia.Title = "Запуск " + defP.DisplayName + "...";
-                            _currentMedia.Artist = "Открытие окна плеера";
-                            _isHovered = false;
-                            CollapseToIdle();
-                            RenderLayeredFrame();
-                        });
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                if (_disposing || IsDisposed) return;
+                                _currentMedia.DisplayAppName = defP.DisplayName;
+                                _currentMedia.Title = "Запуск " + defP.DisplayName + "...";
+                                _currentMedia.Artist = "Открытие окна плеера";
+                                _isHovered = false;
+                                CollapseToIdle();
+                                RenderLayeredFrame();
+                            });
+                        }
+                        catch { }
                         InstalledMusicPlayerDiscovery.LaunchOrOpenPlayerNormalAsync(defP, _config, () =>
                         {
                             _bgStateDirty = true;
@@ -26835,7 +29077,7 @@ namespace DynamicIslandWin
                     }
 
                     var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
-                    BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, "open", fallbackMenuScreenPt); });
+                    try { BeginInvoke((MethodInvoker)delegate { if (_disposing || IsDisposed) return; ShowDiscoveredPlayersContextMenu(discList, "open", fallbackMenuScreenPt); }); } catch { }
                 }
                 catch (Exception ex)
                 {
@@ -26918,19 +29160,19 @@ namespace DynamicIslandWin
                         if (runningP != null)
                         {
                             bool isOpen = openWinHwnd != IntPtr.Zero;
-                            BeginInvoke((MethodInvoker)delegate { LaunchDiscoveredPlayerWithFeedback(runningP, cmd, isOpen); });
+                            try { BeginInvoke((MethodInvoker)delegate { if (_disposing || IsDisposed) return; LaunchDiscoveredPlayerWithFeedback(runningP, cmd, isOpen); }); } catch { }
                             return;
                         }
 
                         var defP = InstalledMusicPlayerDiscovery.ResolveDefaultPlayer(_config);
                         if (defP != null)
                         {
-                            BeginInvoke((MethodInvoker)delegate { LaunchDiscoveredPlayerWithFeedback(defP, cmd, false); });
+                            try { BeginInvoke((MethodInvoker)delegate { if (_disposing || IsDisposed) return; LaunchDiscoveredPlayerWithFeedback(defP, cmd, false); }); } catch { }
                             return;
                         }
 
                         var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
-                        BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, cmd, screenPt); });
+                        try { BeginInvoke((MethodInvoker)delegate { if (_disposing || IsDisposed) return; ShowDiscoveredPlayersContextMenu(discList, cmd, screenPt); }); } catch { }
                     }
                     catch { }
                 });
@@ -26942,7 +29184,7 @@ namespace DynamicIslandWin
                 try
                 {
                     var discList = InstalledMusicPlayerDiscovery.DiscoverPlayers(_config, false);
-                    BeginInvoke((MethodInvoker)delegate { ShowDiscoveredPlayersContextMenu(discList, cmd, screenPt); });
+                    try { BeginInvoke((MethodInvoker)delegate { if (_disposing || IsDisposed) return; ShowDiscoveredPlayersContextMenu(discList, cmd, screenPt); }); } catch { }
                 }
                 catch { }
             });
@@ -27166,67 +29408,82 @@ namespace DynamicIslandWin
                 }, false, playerSnap.IsPlaying ? "play" : "pause", null, isCur, isCur);
             }
             menu.AddSeparator();
+            if (MultiPlayerMediaController.HasDismissedSessions)
+            {
+                menu.AddItem("Показать скрытые сессии", () =>
+                {
+                    MultiPlayerMediaController.ResetDismissedSessions();
+                    _forceImmediatePoll = true;
+                    _bgStateDirty = true;
+                    _bgWakeEvent.Set();
+                    WakeRenderLoop();
+                }, false, "refresh");
+            }
             menu.AddItem("Запустить другой плеер...", () => HandleInactiveMediaButtonOrPrompt("open", screenPt, true), false, "plus");
             ShowTrackedContextMenu(menu, screenPt);
         }
 
         private void BeginInlineVolumeInput(bool isMusic)
         {
-            if (_volInputBox == null)
+            if (_volPopupForm != null && !_volPopupForm.IsDisposed)
             {
-                _volInputBox = new TextBox
-                {
-                    Visible = false,
-                    BorderStyle = BorderStyle.None,
-                    BackColor = Color.FromArgb(24, 27, 36),
-                    ForeColor = Color.White,
-                    Font = new Font("Consolas", 11f, FontStyle.Bold, GraphicsUnit.Pixel),
-                    TextAlign = HorizontalAlignment.Center,
-                    MaxLength = 3
-                };
-                _volInputBox.KeyPress += (s, e) =>
-                {
-                    if (!char.IsControl(e.KeyChar) && !char.IsDigit(e.KeyChar)) e.Handled = true;
-                };
-                _volInputBox.KeyDown += (s, e) =>
-                {
-                    if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CommitInlineVolumeInput(true); }
-                    else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CommitInlineVolumeInput(false); }
-                };
-                _volInputBox.LostFocus += (s, e) => CommitInlineVolumeInput(true);
-                Controls.Add(_volInputBox);
+                try { _volPopupForm.Close(); } catch { }
+                _volPopupForm = null;
             }
-
             RectangleF rc = isMusic ? _rcMusicVolPctLabel : _rcVolPctLabel;
-            if (rc.Width <= 4) return;
+            if (rc.Width <= 4f) return;
+
             _volInputIsMusic = isMusic;
             int curVal = isMusic ? _audio.LastMusicVolume : _audio.LastVolume;
-            _volInputBox.Text = curVal.ToString();
-            _volInputBox.SetBounds(
-                (int)Math.Round(rc.X),
-                (int)Math.Round(rc.Y + Math.Max(2f, (rc.Height - 16f) * 0.5f)),
-                Math.Max(28, (int)Math.Round(rc.Width)),
-                16);
-            Interlocked.Increment(ref _ownDialogOrMenuDepth);
-            _collapseTimer.Stop();
-            _volInputBox.Visible = true;
-            _volInputBox.BringToFront();
-            NativeWin32.ForceForegroundWindow(Handle);
-            _volInputBox.Focus();
-            _volInputBox.SelectAll();
-        }
+            float sc = Math.Max(0.85f, Math.Min(1.50f, _layoutScale));
+            int popW = Math.Max((int)Math.Round(38f * sc), (int)Math.Round(rc.Width) + 8);
+            int popH = Math.Max((int)Math.Round(20f * sc), (int)Math.Round(rc.Height));
+            Point screenPt = PointToScreen(new Point((int)Math.Round(rc.X + (rc.Width - popW) * 0.5f), (int)Math.Round(rc.Y + (rc.Height - popH) * 0.5f)));
+            Color volBg = Color.FromArgb(20, 23, 33);
 
-        private void CommitInlineVolumeInput(bool apply)
-        {
-            if (_volInputCommitting || _volInputBox == null || !_volInputBox.Visible) return;
-            _volInputCommitting = true;
-            try
+            var popup = new SmoothInlinePopupForm
             {
-                string raw = (_volInputBox.Text ?? "").Trim();
-                _volInputBox.Visible = false;
-                if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
-                    Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
+                FormBorderStyle = FormBorderStyle.None,
+                StartPosition = FormStartPosition.Manual,
+                Location = screenPt,
+                Size = new Size(popW, popH),
+                TopMost = true,
+                ShowInTaskbar = false,
+                BackColor = volBg,
+                KeyPreview = true
+            };
+            var box = new DarkCueTextBox
+            {
+                BackColor = volBg,
+                ForeColor = Color.FromArgb(248, 250, 255),
+                Font = new Font("Consolas", Math.Max(10.5f, 11.5f * sc), FontStyle.Bold, GraphicsUnit.Pixel),
+                PlaceholderText = "",
+                TextAlign = HorizontalAlignment.Center,
+                MaxLength = 3,
+                Text = curVal.ToString()
+            };
+            int boxH = Math.Max(14, box.PreferredHeight);
+            box.SetBounds(3, Math.Max(1, (popH - boxH) / 2), Math.Max(24, popW - 6), boxH);
+            box.KeyPress += (s, ke) =>
+            {
+                if (!char.IsControl(ke.KeyChar) && !char.IsDigit(ke.KeyChar)) ke.Handled = true;
+            };
+            popup.Controls.Add(box);
+            popup.Shown += (s, se) => NativeWin32.SetRoundedRegionSafe(popup, popup.Width + 1, popup.Height + 1, 7);
+            popup.Paint += (s, pe) =>
+            {
+                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath bp = CreateRoundedRectPath(new RectangleF(0.5f, 0.5f, popup.Width - 1.5f, popup.Height - 1.5f), 7f))
+                using (var pen = new Pen(Color.FromArgb(145, 34, 211, 238), 1.1f))
+                    pe.Graphics.DrawPath(pen, bp);
+            };
 
+            bool committed = false;
+            Action<bool> finish = (apply) =>
+            {
+                if (committed) return;
+                committed = true;
+                string raw = (box.Text ?? "").Trim();
                 if (apply)
                 {
                     int parsed;
@@ -27245,19 +29502,51 @@ namespace DynamicIslandWin
                             _audio.SetVolume(parsed);
                             _displayVolume = -1;
                         }
-                        RenderLayeredFrame();
                     }
                 }
+                try { if (!popup.IsDisposed) popup.Close(); } catch { }
+            };
+
+            box.KeyDown += (s, ke) =>
+            {
+                if (ke.KeyCode == Keys.Enter) { ke.SuppressKeyPress = true; finish(true); }
+                else if (ke.KeyCode == Keys.Escape) { ke.SuppressKeyPress = true; finish(false); }
+            };
+            popup.Deactivate += (s, de) => finish(true);
+            popup.FormClosed += (s, ce) =>
+            {
+                if (ReferenceEquals(_volPopupForm, popup)) _volPopupForm = null;
+                try { if (box.Font != null) box.Font.Dispose(); } catch { }
+                if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
+                    Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
+                RenderLayeredFrame();
                 if (!_isHovered && _mode == IslandMode.Expanded)
                 {
                     _collapseTimer.Interval = Math.Max(180, _config.collapse_delay_ms);
+                    _collapseTimer.Stop();
                     _collapseTimer.Start();
                 }
-            }
-            finally
+            };
+
+            _volPopupForm = popup;
+            Interlocked.Increment(ref _ownDialogOrMenuDepth);
+            _collapseTimer.Stop();
+            popup.Show();
+            NativeWin32.ForceForegroundWindow(popup.Handle);
+            popup.Activate();
+            box.Focus();
+            box.SelectAll();
+        }
+
+        private void CommitInlineVolumeInput(bool apply)
+        {
+            if (_volInputCommitting || _volPopupForm == null || _volPopupForm.IsDisposed) return;
+            _volInputCommitting = true;
+            try
             {
-                _volInputCommitting = false;
+                _volPopupForm.Close();
             }
+            finally { _volInputCommitting = false; }
         }
 
         private void UpdateVolumeFromCursor(float x)
@@ -27322,7 +29611,6 @@ namespace DynamicIslandWin
                 if (_likeVerifyCts != null)
                 {
                     try { _likeVerifyCts.Cancel(); } catch { }
-                    try { _likeVerifyCts.Dispose(); } catch { }
                     _likeVerifyCts = null;
                 }
             }
@@ -27357,50 +29645,54 @@ namespace DynamicIslandWin
                 if (_likeVerifyCts != null)
                 {
                     try { _likeVerifyCts.Cancel(); } catch { }
-                    try { _likeVerifyCts.Dispose(); } catch { }
                 }
                 _likeVerifyCts = cts;
             }
             CancellationToken ct = cts.Token;
             ThreadPool.QueueUserWorkItem(__ =>
             {
-                // Target verification schedule from track transition: 300ms -> 800ms -> 1800ms -> 3000ms.
-                // Never aborts early on 'false' (catches delayed React heart hydration on brand-new tracks),
-                // and exits immediately once 'true' is confirmed or cancelled via CancellationTokenSource!
-                var burstWatch = Stopwatch.StartNew();
-                int[] targetOffsetsMs = PlayerFavoriteEngine.GetTrackVerificationScheduleMs();
-                for (int pIdx = 0; pIdx < targetOffsetsMs.Length; pIdx++)
+                try
                 {
-                    int waitMs = Math.Max(30, targetOffsetsMs[pIdx] - (int)burstWatch.ElapsedMilliseconds);
-                    if (ct.WaitHandle.WaitOne(waitMs)) return;
-                    if (_disposing || ct.IsCancellationRequested || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
-
-                    if (pIdx > 0)
+                    // Target verification schedule from track transition: 300ms -> 800ms -> 1800ms -> 3000ms.
+                    // Never aborts early on 'false' (catches delayed React heart hydration on brand-new tracks),
+                    // and exits immediately once 'true' is confirmed or cancelled via CancellationTokenSource!
+                    var burstWatch = Stopwatch.StartNew();
+                    int[] targetOffsetsMs = PlayerFavoriteEngine.GetTrackVerificationScheduleMs();
+                    for (int pIdx = 0; pIdx < targetOffsetsMs.Length; pIdx++)
                     {
-                        bool hasSessionVal;
-                        bool sessionVal;
-                        lock (_likeCacheLock)
+                        int waitMs = Math.Max(30, targetOffsetsMs[pIdx] - (int)burstWatch.ElapsedMilliseconds);
+                        if (ct.WaitHandle.WaitOne(waitMs)) return;
+                        if (_disposing || ct.IsCancellationRequested || Volatile.Read(ref _likeActionGeneration) != settleGen) return;
+
+                        if (pIdx > 0)
                         {
-                            hasSessionVal = _sessionLikedByTrack.TryGetValue(expectedKey, out sessionVal);
+                            bool hasSessionVal;
+                            bool sessionVal;
+                            lock (_likeCacheLock)
+                            {
+                                hasSessionVal = _sessionLikedByTrack.TryGetValue(expectedKey, out sessionVal);
+                            }
+                            if (PlayerFavoriteEngine.ShouldStopVerificationBurst(pIdx, hasSessionVal, sessionVal))
+                                return;
                         }
-                        if (PlayerFavoriteEngine.ShouldStopVerificationBurst(pIdx, hasSessionVal, sessionVal))
+
+                        MediaSessionSnapshot latestSnap;
+                        lock (_stateLock) { latestSnap = _currentMedia; }
+                        if (latestSnap == null || !string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
                             return;
+
+                        // Keep 300ms & 800ms passes provisional against 'false' so an unhydrated heart never locks in false prematurely,
+                        // while 'true' applies immediately on ANY pass (including 300ms)!
+                        PlayerFavoriteEngine.RequestSyncStateAsync(
+                            latestSnap,
+                            settleGen,
+                            ApplySyncedFavoriteResult,
+                            forceImmediate: true,
+                            provisionalFirstPass: (pIdx < 2));
                     }
-
-                    MediaSessionSnapshot latestSnap;
-                    lock (_stateLock) { latestSnap = _currentMedia; }
-                    if (latestSnap == null || !string.Equals(PlayerFavoriteEngine.BuildTrackKey(latestSnap), expectedKey, StringComparison.OrdinalIgnoreCase))
-                        return;
-
-                    // Keep 300ms & 800ms passes provisional against 'false' so an unhydrated heart never locks in false prematurely,
-                    // while 'true' applies immediately on ANY pass (including 300ms)!
-                    PlayerFavoriteEngine.RequestSyncStateAsync(
-                        latestSnap,
-                        settleGen,
-                        ApplySyncedFavoriteResult,
-                        forceImmediate: true,
-                        provisionalFirstPass: (pIdx < 2));
                 }
+                catch (ObjectDisposedException) { }
+                catch (Exception ex) { Program.LogCrashException("ScheduleTrackFavoriteVerificationPasses", ex); }
             });
         }
 
@@ -27758,6 +30050,7 @@ namespace DynamicIslandWin
                 try { dlg.ShowDialog(owner ?? this); }
                 finally
                 {
+                    try { dlg.Dispose(); } catch { }
                     if (Interlocked.Decrement(ref _ownDialogOrMenuDepth) < 0)
                         Interlocked.Exchange(ref _ownDialogOrMenuDepth, 0);
                     AssertIslandTopMostSafe(true, false);
@@ -27804,29 +30097,89 @@ namespace DynamicIslandWin
             Interlocked.Increment(ref _ownDialogOrMenuDepth);
             try
             {
-                using (var dlg = new SettingsForm(_config))
+                string prevBgPath = _config.custom_bg_path ?? "";
+                int prevUiScale = _config.ui_scale_percent;
+                bool prevSmartDl = _config.enable_smart_downloads;
+                bool prevNotifEn = _config.enable_notif_interceptor;
+                string prevNotifWl = _config.notif_whitelist != null ? string.Join("|", _config.notif_whitelist.ToArray()) : "";
+                bool prevLangCaps = _config.enable_sys_lang_caps_pills;
+                bool prevBtPills = _config.enable_sys_bluetooth_pills;
+                int prevMonIdx = _config.monitor_index;
+                int prevOffX = _config.horizontal_offset;
+                int prevTopM = _config.top_margin;
+                int prevIdleW = _config.idle_width;
+                int prevIdleH = _config.idle_height;
+                int prevExpW = _config.expanded_width;
+                int prevExpH = _config.expanded_height;
+
+                using (var dlg = new SettingsForm(_config, _bgEngine))
                 {
                     dlg.SettingsSaved += () =>
                     {
-                        _bgEngine.EnsureLoaded(_config.custom_bg_path);
-                        EnsureCachedFonts();
-                        _collapseTimer.Interval = Math.Max(100, _config.collapse_delay_ms);
-                        try { _smartDownloads.SetEnabled(_config.enable_smart_downloads); } catch { }
-                        try { _notifInterceptor.Configure(_config.enable_notif_interceptor, _config.notif_whitelist, true); } catch { }
-                        if (!_config.enable_ambient_glow) _ambientIntensity = 0f;
-                        if (_sysLangCapsTimer != null)
+                        string curBgPath = _config.custom_bg_path ?? "";
+                        if (!string.Equals(curBgPath, prevBgPath, StringComparison.OrdinalIgnoreCase))
                         {
-                            _sysEvents.ResetLanguageAndCapsBaseline();
-                            if (_config.enable_sys_lang_caps_pills) _sysLangCapsTimer.Start();
-                            else _sysLangCapsTimer.Stop();
+                            prevBgPath = curBgPath;
+                            _bgEngine.EnsureLoaded(_config.custom_bg_path);
                         }
-                        if (_config.enable_sys_bluetooth_pills)
-                            _sysEvents.TriggerBluetoothScanAsync(true, null);
-                        if (_mode == IslandMode.Expanded) GetEffectiveExpandedBounds(out _curW, out _curH);
-                        else GetEffectiveIdleBounds(out _curW, out _curH);
-                        _targetW = _curW;
-                        _targetH = _curH;
-                        PositionOnMonitor(_config.monitor_index);
+                        if (_config.ui_scale_percent != prevUiScale)
+                        {
+                            prevUiScale = _config.ui_scale_percent;
+                            EnsureCachedFonts();
+                        }
+                        _collapseTimer.Interval = Math.Max(100, _config.collapse_delay_ms);
+                        if (_config.enable_smart_downloads != prevSmartDl)
+                        {
+                            prevSmartDl = _config.enable_smart_downloads;
+                            try { _smartDownloads.SetEnabled(_config.enable_smart_downloads); } catch { }
+                        }
+                        string curNotifWl = _config.notif_whitelist != null ? string.Join("|", _config.notif_whitelist.ToArray()) : "";
+                        if (_config.enable_notif_interceptor != prevNotifEn || !string.Equals(curNotifWl, prevNotifWl, StringComparison.Ordinal))
+                        {
+                            prevNotifEn = _config.enable_notif_interceptor;
+                            prevNotifWl = curNotifWl;
+                            try { _notifInterceptor.Configure(_config.enable_notif_interceptor, _config.notif_whitelist, true); } catch { }
+                        }
+                        if (!_config.enable_ambient_glow) _ambientIntensity = 0f;
+                        if (_config.enable_sys_lang_caps_pills != prevLangCaps)
+                        {
+                            prevLangCaps = _config.enable_sys_lang_caps_pills;
+                            if (_sysLangCapsTimer != null)
+                            {
+                                _sysEvents.ResetLanguageAndCapsBaseline();
+                                if (_config.enable_sys_lang_caps_pills) _sysLangCapsTimer.Start();
+                                else _sysLangCapsTimer.Stop();
+                            }
+                        }
+                        if (_config.enable_sys_bluetooth_pills != prevBtPills)
+                        {
+                            bool turnedOn = !prevBtPills && _config.enable_sys_bluetooth_pills;
+                            prevBtPills = _config.enable_sys_bluetooth_pills;
+                            if (turnedOn)
+                                _sysEvents.TriggerBluetoothScanAsync(true, null);
+                        }
+                        bool geomChanged = _config.monitor_index != prevMonIdx ||
+                                           _config.horizontal_offset != prevOffX ||
+                                           _config.top_margin != prevTopM ||
+                                           _config.idle_width != prevIdleW ||
+                                           _config.idle_height != prevIdleH ||
+                                           _config.expanded_width != prevExpW ||
+                                           _config.expanded_height != prevExpH;
+                        if (geomChanged)
+                        {
+                            prevMonIdx = _config.monitor_index;
+                            prevOffX = _config.horizontal_offset;
+                            prevTopM = _config.top_margin;
+                            prevIdleW = _config.idle_width;
+                            prevIdleH = _config.idle_height;
+                            prevExpW = _config.expanded_width;
+                            prevExpH = _config.expanded_height;
+                            if (_mode == IslandMode.Expanded) GetEffectiveExpandedBounds(out _curW, out _curH);
+                            else GetEffectiveIdleBounds(out _curW, out _curH);
+                            _targetW = _curW;
+                            _targetH = _curH;
+                            PositionOnMonitor(_config.monitor_index);
+                        }
                         if (_config.ignore_browser_video)
                         {
                             BrowserMediaFilter.ClearLatchedClasses();
@@ -27916,6 +30269,28 @@ namespace DynamicIslandWin
             }
         }
 
+        public void ResetPositionAndSizeToDefault()
+        {
+            if (_disposing || IsDisposed) return;
+            _config.top_margin = 8;
+            _config.horizontal_offset = 0;
+            _config.idle_width = 310;
+            _config.idle_height = 36;
+            _config.expanded_width = 520;
+            _config.expanded_height = 224;
+            _config.game_metrics_custom_pos = false;
+            _config.game_metrics_pos_x = 0;
+            _config.game_metrics_pos_y = 4;
+            if (_mode == IslandMode.Expanded) GetEffectiveExpandedBounds(out _curW, out _curH);
+            else GetEffectiveIdleBounds(out _curW, out _curH);
+            _targetW = _curW;
+            _targetH = _curH;
+            _isAnimating = false;
+            PositionOnMonitor(_config.monitor_index);
+            ConfigManager.Save(_config);
+            RenderLayeredFrame();
+        }
+
         private void PrewarmPinnedAppIconsAsync()
         {
             if (_config == null || _config.pinned_apps == null || _config.pinned_apps.Count == 0) return;
@@ -27927,13 +30302,17 @@ namespace DynamicIslandWin
             }
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                for (int i = 0; i < paths.Count && !_disposing; i++)
-                    LoadAppIconSyncToCache(paths[i]);
-                if (!_disposing && IsHandleCreated)
+                try
                 {
-                    _bgStateDirty = true;
-                    WakeRenderLoop();
+                    for (int i = 0; i < paths.Count && !_disposing; i++)
+                        LoadAppIconSyncToCache(paths[i]);
+                    if (!_disposing && GetIslandHwndSafe() != IntPtr.Zero)
+                    {
+                        _bgStateDirty = true;
+                        WakeRenderLoop();
+                    }
                 }
+                catch { }
             });
         }
 
@@ -27970,7 +30349,7 @@ namespace DynamicIslandWin
                 {
                     foreach (var kv in _iconCache)
                     {
-                        if (kv.Value != null) { try { kv.Value.Dispose(); } catch { } }
+                        if (kv.Value != null) DeferredBitmapDisposer.Retire(kv.Value);
                     }
                     _iconCache.Clear();
                 }
@@ -27999,12 +30378,16 @@ namespace DynamicIslandWin
                 string pathCopy = path;
                 ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    LoadAppIconSyncToCache(pathCopy);
-                    if (!_disposing && IsHandleCreated)
+                    try
                     {
-                        _bgStateDirty = true;
-                        WakeRenderLoop();
+                        LoadAppIconSyncToCache(pathCopy);
+                        if (!_disposing && GetIslandHwndSafe() != IntPtr.Zero)
+                        {
+                            _bgStateDirty = true;
+                            WakeRenderLoop();
+                        }
                     }
+                    catch { }
                 });
             }
             return null;
@@ -28361,8 +30744,32 @@ namespace DynamicIslandWin
             catch { return false; }
         }
 
-        private void DrawStaticCapsuleAndShadowDirect(Graphics g, RectangleF pill, float radius)
+        private void DrawStaticCapsuleAndShadowDirect(Graphics g, RectangleF pill, float radius, bool fastAnim = false)
         {
+            if (fastAnim)
+            {
+                float sp = 4.0f;
+                var shRc = new RectangleF(pill.X - sp, pill.Y - sp * 0.5f + 2.0f, pill.Width + sp * 2f, pill.Height + sp * 1.4f);
+                using (GraphicsPath shPath = CreateRoundedRectPath(shRc, radius + sp * 0.8f))
+                using (var shPen = new Pen(Color.FromArgb(30, 2, 4, 12), 3.2f))
+                    g.DrawPath(shPen, shPath);
+
+                using (GraphicsPath capsulePath = CreateRoundedRectPath(pill, radius))
+                {
+                    int bgAlpha = Math.Max(110, Math.Min(255, _config.bg_opacity));
+                    using (var solidFill = new SolidBrush(Color.FromArgb(bgAlpha, 12, 14, 22)))
+                        g.FillPath(solidFill, capsulePath);
+
+                    int glowTop = Math.Max(0, Math.Min(210, _config.border_glow + 24));
+                    if (glowTop > 0)
+                    {
+                        using (var rimPen = new Pen(Color.FromArgb(glowTop * 2 / 3, 210, 226, 250), 1.0f))
+                            g.DrawPath(rimPen, capsulePath);
+                    }
+                }
+                return;
+            }
+
             float[] shSpread = new float[] { 11.0f, 7.0f, 3.8f, 1.5f };
             float[] shOffsetY = new float[] { 4.5f, 3.0f, 1.8f, 0.8f };
             int[] shAlphas = new int[] { 8, 16, 28, 42 };
@@ -28398,7 +30805,8 @@ namespace DynamicIslandWin
                     g.FillPath(glassGrad, capsulePath);
                 }
 
-                using (Region oldClip = g.Clip)
+                GraphicsState sheenState = g.Save();
+                try
                 {
                     g.SetClip(capsulePath);
                     var sheenRc = new RectangleF(pill.X, pill.Y, pill.Width, Math.Min(26f, pill.Height * 0.45f));
@@ -28410,8 +30818,8 @@ namespace DynamicIslandWin
                     {
                         g.FillRectangle(sheenBr, sheenRc);
                     }
-                    g.Clip = oldClip;
                 }
+                finally { g.Restore(sheenState); }
 
                 int glowTop = Math.Max(0, Math.Min(210, _config.border_glow + 24));
                 int glowBot = Math.Max(0, glowTop / 3);
@@ -28438,13 +30846,30 @@ namespace DynamicIslandWin
         {
             if (!IsHandleCreated || IsDisposed || _dibGraphics == null) return;
 
-            // Dirty-scanline ZeroMemory: clear ONLY the rows touched in the previous frame (~92% less RAM bandwidth in Idle!)
+            // Dirty-rect ZeroMemory: clear only dirty columns per scanline when dirty width < 60% of CanvasW!
             int clearTop = Math.Max(0, Math.Min(CanvasH, _prevDirtyTop));
             int clearBot = Math.Max(clearTop, Math.Min(CanvasH, _prevDirtyBottom));
+            int clearLeft = Math.Max(0, Math.Min(CanvasW, _prevDirtyLeft));
+            int clearRight = Math.Max(clearLeft, Math.Min(CanvasW, _prevDirtyRight));
             if (clearBot > clearTop)
             {
-                IntPtr rowPtr = new IntPtr(_dibBits.ToInt64() + (long)clearTop * CanvasW * 4L);
-                NativeWin32.ZeroMemory(rowPtr, new IntPtr((clearBot - clearTop) * CanvasW * 4));
+                int clearW = clearRight - clearLeft;
+                if (clearW > 0 && clearW < (CanvasW * 6 / 10))
+                {
+                    long baseAddr = _dibBits.ToInt64();
+                    IntPtr spanBytes = new IntPtr(clearW * 4);
+                    long xOffBytes = (long)clearLeft * 4L;
+                    long strideBytes = (long)CanvasW * 4L;
+                    for (int row = clearTop; row < clearBot; row++)
+                    {
+                        NativeWin32.ZeroMemory(new IntPtr(baseAddr + row * strideBytes + xOffBytes), spanBytes);
+                    }
+                }
+                else
+                {
+                    IntPtr rowPtr = new IntPtr(_dibBits.ToInt64() + (long)clearTop * CanvasW * 4L);
+                    NativeWin32.ZeroMemory(rowPtr, new IntPtr((clearBot - clearTop) * CanvasW * 4));
+                }
             }
             int nextDirtyTop = CanvasH;
             int nextDirtyBot = 0;
@@ -28499,7 +30924,7 @@ namespace DynamicIslandWin
                 }
                 else if (!customBgNow)
                 {
-                    DrawStaticCapsuleAndShadowDirect(g, pill, radius);
+                    DrawStaticCapsuleAndShadowDirect(g, pill, radius, _isAnimating);
                 }
                 else
                 {
@@ -28557,7 +30982,8 @@ namespace DynamicIslandWin
                         int sheenA = Math.Max(0, Math.Min(85, (int)Math.Round(46f * _ambientIntensity)));
                         Color glowRim = Color.FromArgb(rimA, _ambientCurColor.R, _ambientCurColor.G, _ambientCurColor.B);
                         Color glowRimFade = Color.FromArgb(rimA / 3, _ambientCurColor.R, _ambientCurColor.G, _ambientCurColor.B);
-                        using (Region prevClip = g.Clip)
+                        GraphicsState ambState = g.Save();
+                        try
                         {
                             g.SetClip(capsulePath);
                             float sheenH = Math.Max(18f, pill.Height * 0.65f);
@@ -28570,8 +30996,8 @@ namespace DynamicIslandWin
                             {
                                 g.FillRectangle(sheenBr, sheenRc);
                             }
-                            g.Clip = prevClip;
                         }
+                        finally { g.Restore(ambState); }
                         using (var rimBr = new LinearGradientBrush(new PointF(pill.Left, pill.Top), new PointF(pill.Right, pill.Bottom), glowRim, glowRimFade))
                         using (var rimPen = new Pen(rimBr, 1.45f))
                             g.DrawPath(rimPen, capsulePath);
@@ -28587,8 +31013,15 @@ namespace DynamicIslandWin
                             g.DrawPath(neonPen, capsulePath);
                     }
 
-                    // MODULE 5: Download Watchdog Animated Neon Wave Contour
-                    if (_watchdog.IsActiveDownloadDetected || _watchdog.IsWatchdogArmed || _watchdog.IsCountdownActive)
+                    // MODULE 5: Download Watchdog / Shutdown Warning Animated Neon Wave Contour
+                    if (_shutdownTimer.IsWarningPhase)
+                    {
+                        float pulse = 0.55f + 0.45f * (float)Math.Sin(Environment.TickCount * 0.008);
+                        int wA = Math.Max(110, Math.Min(255, (int)Math.Round(245f * pulse)));
+                        using (var warnPen = new Pen(Color.FromArgb(wA, 255, 69, 58), 2.1f))
+                            g.DrawPath(warnPen, capsulePath);
+                    }
+                    else if (_watchdog.IsActiveDownloadDetected || _watchdog.IsWatchdogArmed || _watchdog.IsCountdownActive)
                     {
                         float waveX = pill.Left + (float)((0.5 + 0.5 * Math.Sin(_downloadWavePhase)) * Math.Max(10f, pill.Width));
                         Color wc1 = _watchdog.IsCountdownActive ? Color.FromArgb(245, 255, 55, 95) : Color.FromArgb(225, 56, 189, 248);
@@ -28602,16 +31035,17 @@ namespace DynamicIslandWin
                     if (_updater.IsDownloading)
                     {
                         float progW = Math.Max(8f, pill.Width * _updater.DownloadProgress);
-                        using (Region oldC = g.Clip)
+                        GraphicsState updState = g.Save();
+                        try
                         {
                             g.SetClip(new RectangleF(pill.Left, pill.Top, progW, pill.Height));
                             using (var updPen = new Pen(Color.FromArgb(250, 52, 211, 153), 2.2f))
                                 g.DrawPath(updPen, capsulePath);
-                            g.Clip = oldC;
                         }
+                        finally { g.Restore(updState); }
                     }
 
-                    // v4.0.1: Lightweight Vector Pomodoro Outline Progress (single Pen DashPattern stroke — 0 BlurEffect!)
+                    // v4.0.1: Lightweight Vector Pomodoro Outline Progress (cached per second — 0 per-frame Path/Pen allocs!)
                     if (_config.enable_pomodoro_outline && _pomoRunning && _pomoRemainingSec > 0 && _pomoTotalSec > 0 &&
                         _mode != IslandMode.Expanded && !IsNeonTelemetryGameModeActive())
                     {
@@ -28620,34 +31054,32 @@ namespace DynamicIslandWin
                         float perim = 2f * Math.Max(0f, pill.Width - 2f * rOut) + 2f * Math.Max(0f, pill.Height - 2f * rOut) + (float)(2.0 * Math.PI * rOut);
                         if (perim > 10f)
                         {
-                            Color pCol, pCol2;
-                            if (_pomoIsBreak)
+                            string pKey = string.Format("{0:0.0}|{1:0.0}|{2:0.0}|{3:0.0}|{4:0.0}|{5}|{6}|{7}|{8}",
+                                pill.X, pill.Y, pill.Width, pill.Height, rOut, _pomoRemainingSec, _pomoTotalSec, _pomoIsBreak ? 1 : 0, _config.theme_preset ?? "");
+                            if (_pomoPerimPath == null || _pomoPerimPen == null || !string.Equals(_pomoPerimKey, pKey, StringComparison.Ordinal))
                             {
-                                pCol = Color.FromArgb(238, 52, 211, 153); // Emerald green for Break
-                            }
-                            else
-                            {
-                                GetThemeAccentColors(238, out pCol, out pCol2);
-                            }
-                            float penW = 2.15f;
-                            using (GraphicsPath perimPath = CreateCapsulePerimeterFromTopCenter(pill, rOut))
-                            using (var pomoPen = new Pen(pCol, penW))
-                            {
-                                pomoPen.StartCap = LineCap.Round;
-                                pomoPen.EndCap = LineCap.Round;
-                                pomoPen.DashCap = DashCap.Round;
-                                if (frac >= 0.998f)
+                                if (_pomoPerimPath != null) { try { _pomoPerimPath.Dispose(); } catch { } _pomoPerimPath = null; }
+                                if (_pomoPerimPen != null) { try { _pomoPerimPen.Dispose(); } catch { } _pomoPerimPen = null; }
+                                Color pCol, pCol2;
+                                if (_pomoIsBreak) pCol = Color.FromArgb(238, 52, 211, 153);
+                                else GetThemeAccentColors(238, out pCol, out pCol2);
+                                float penW = 2.15f;
+                                _pomoPerimPath = CreateCapsulePerimeterFromTopCenter(pill, rOut);
+                                _pomoPerimPen = new Pen(pCol, penW)
                                 {
-                                    g.DrawPath(pomoPen, capsulePath);
-                                }
-                                else
+                                    StartCap = LineCap.Round,
+                                    EndCap = LineCap.Round,
+                                    DashCap = DashCap.Round
+                                };
+                                if (frac < 0.998f)
                                 {
                                     float dashLen = Math.Max(1.0f, (perim * frac) / penW);
                                     float gapLen = Math.Max(0.5f, (perim * (1f - frac) + 12f) / penW);
-                                    pomoPen.DashPattern = new float[] { dashLen, gapLen };
-                                    g.DrawPath(pomoPen, perimPath);
+                                    _pomoPerimPen.DashPattern = new float[] { dashLen, gapLen };
                                 }
+                                _pomoPerimKey = pKey;
                             }
+                            g.DrawPath(_pomoPerimPen, frac >= 0.998f ? capsulePath : _pomoPerimPath);
                         }
                     }
                 }
@@ -28664,7 +31096,14 @@ namespace DynamicIslandWin
                     if (_expandedPage == 0 && _dockTooltipAlpha > 0.03f && !string.IsNullOrEmpty(tipToDraw))
                     {
                         try { g.ResetClip(); } catch { }
-                        PaintDockHoverTooltip(g, (int)Math.Round(expandedAlpha * _dockTooltipAlpha * 255f), tipToDraw);
+                        RectangleF tipBounds = PaintDockHoverTooltip(g, (int)Math.Round(expandedAlpha * _dockTooltipAlpha * 255f), tipToDraw);
+                        if (tipBounds.Width > 0f && tipBounds.Height > 0f)
+                        {
+                            nextDirtyLeft = Math.Max(0, Math.Min(nextDirtyLeft, (int)Math.Floor(tipBounds.Left - 8f)));
+                            nextDirtyRight = Math.Min(CanvasW, Math.Max(nextDirtyRight, (int)Math.Ceiling(tipBounds.Right + 8f)));
+                            nextDirtyTop = Math.Max(0, Math.Min(nextDirtyTop, (int)Math.Floor(tipBounds.Top - 8f)));
+                            nextDirtyBot = Math.Min(CanvasH, Math.Max(nextDirtyBot, (int)Math.Ceiling(tipBounds.Bottom + 8f)));
+                        }
                     }
                 }
 
@@ -28720,34 +31159,42 @@ namespace DynamicIslandWin
                 bool ulwOk = false;
                 if (dirtyR > dirtyL && dirtyB > dirtyT && (dirtyR - dirtyL) < CanvasW)
                 {
-                    var dirtyRc = new NativeWin32.RECT { Left = dirtyL, Top = dirtyT, Right = dirtyR, Bottom = dirtyB };
-                    GCHandle hPtDst = GCHandle.Alloc(ptDst, GCHandleType.Pinned);
-                    GCHandle hSize = GCHandle.Alloc(size, GCHandleType.Pinned);
-                    GCHandle hPtSrc = GCHandle.Alloc(ptSrc, GCHandleType.Pinned);
-                    GCHandle hBlend = GCHandle.Alloc(blend, GCHandleType.Pinned);
-                    GCHandle hDirty = GCHandle.Alloc(dirtyRc, GCHandleType.Pinned);
+                    if (_ulwStructBuf == IntPtr.Zero)
+                        _ulwStructBuf = Marshal.AllocHGlobal(96);
                     try
                     {
+                        // Persistent unmanaged block (0 GCHandle.Alloc / 0 GC boxing per frame):
+                        // [0..7]=ptDst, [8..15]=size, [16..23]=ptSrc, [24..27]=blend, [32..47]=dirtyRc
+                        Marshal.WriteInt32(_ulwStructBuf, 0, Left);
+                        Marshal.WriteInt32(_ulwStructBuf, 4, Top);
+                        Marshal.WriteInt32(_ulwStructBuf, 8, CanvasW);
+                        Marshal.WriteInt32(_ulwStructBuf, 12, CanvasH);
+                        Marshal.WriteInt32(_ulwStructBuf, 16, 0);
+                        Marshal.WriteInt32(_ulwStructBuf, 20, 0);
+                        int blendPacked = blend.BlendOp | (blend.BlendFlags << 8) | (blend.SourceConstantAlpha << 16) | (blend.AlphaFormat << 24);
+                        Marshal.WriteInt32(_ulwStructBuf, 24, blendPacked);
+                        Marshal.WriteInt32(_ulwStructBuf, 32, dirtyL);
+                        Marshal.WriteInt32(_ulwStructBuf, 36, dirtyT);
+                        Marshal.WriteInt32(_ulwStructBuf, 40, dirtyR);
+                        Marshal.WriteInt32(_ulwStructBuf, 44, dirtyB);
+
+                        long bufBase = _ulwStructBuf.ToInt64();
                         var info = new NativeWin32.UPDATELAYEREDWINDOWINFO
                         {
                             cbSize = Marshal.SizeOf(typeof(NativeWin32.UPDATELAYEREDWINDOWINFO)),
                             hdcDst = screenDc,
-                            pptDst = hPtDst.AddrOfPinnedObject(),
-                            psize = hSize.AddrOfPinnedObject(),
+                            pptDst = new IntPtr(bufBase + 0),
+                            psize = new IntPtr(bufBase + 8),
                             hdcSrc = _dibHdc,
-                            pptSrc = hPtSrc.AddrOfPinnedObject(),
+                            pptSrc = new IntPtr(bufBase + 16),
                             crKey = 0,
-                            pblend = hBlend.AddrOfPinnedObject(),
+                            pblend = new IntPtr(bufBase + 24),
                             dwFlags = NativeWin32.ULW_ALPHA,
-                            prcDirty = hDirty.AddrOfPinnedObject()
+                            prcDirty = new IntPtr(bufBase + 32)
                         };
                         ulwOk = NativeWin32.UpdateLayeredWindowIndirect(Handle, ref info);
                     }
                     catch { ulwOk = false; }
-                    finally
-                    {
-                        hPtDst.Free(); hSize.Free(); hPtSrc.Free(); hBlend.Free(); hDirty.Free();
-                    }
                 }
                 if (!ulwOk)
                     NativeWin32.UpdateLayeredWindow(Handle, screenDc, ref ptDst, ref size, _dibHdc, ref ptSrc, 0, ref blend, NativeWin32.ULW_ALPHA);
@@ -28758,10 +31205,10 @@ namespace DynamicIslandWin
             }
         }
 
-        private void PaintDockHoverTooltip(Graphics g, int alpha, string rawTipText)
+        private RectangleF PaintDockHoverTooltip(Graphics g, int alpha, string rawTipText)
         {
             if (alpha < 8 || string.IsNullOrEmpty(rawTipText) || _hoveredDockTooltipAnchor.Width <= 0f)
-                return;
+                return RectangleF.Empty;
 
             string text = rawTipText.Trim();
             if (text.Length > 42) text = text.Substring(0, 41) + "…";
@@ -28790,23 +31237,27 @@ namespace DynamicIslandWin
                 g.FillPath(sb, sp);
 
             int bgA = Math.Min(246, (int)(alpha * 0.96f));
+            Color bgCol = Color.FromArgb(bgA, 14, 17, 26);
+            Color bdCol = Color.FromArgb((int)(alpha * 0.62f), acc1.R, acc1.G, acc1.B);
             using (GraphicsPath tp = CreateRoundedRectPath(tipRc, 7.5f))
-            using (var bgBr = new SolidBrush(Color.FromArgb(bgA, 14, 17, 26)))
-            using (var bdPen = new Pen(Color.FromArgb((int)(alpha * 0.62f), acc1.R, acc1.G, acc1.B), 1.0f))
+            using (var bgBr = new SolidBrush(bgCol))
+            using (var bdPen = new Pen(bdCol, 1.0f))
             {
                 g.FillPath(bgBr, tp);
                 g.DrawPath(bdPen, tp);
+
+                // Crisp outlined pointer caret seamlessly bridged into tooltip body
+                float caretX = Math.Max(tipRc.Left + 10f, Math.Min(tipRc.Right - 10f, anchorCx));
+                PointF pL = placeAbove ? new PointF(caretX - 4.4f, tipRc.Bottom - 0.8f) : new PointF(caretX - 4.4f, tipRc.Top + 0.8f);
+                PointF pR = placeAbove ? new PointF(caretX + 4.4f, tipRc.Bottom - 0.8f) : new PointF(caretX + 4.4f, tipRc.Top + 0.8f);
+                PointF pTip = placeAbove ? new PointF(caretX, tipRc.Bottom + 4.4f) : new PointF(caretX, tipRc.Top - 4.4f);
+                g.FillPolygon(bgBr, new PointF[] { pL, pR, pTip });
+                g.DrawLine(bdPen, pL, pTip);
+                g.DrawLine(bdPen, pTip, pR);
             }
 
-            // Crisp pointer caret pointing at the hovered dock shortcut
-            float caretX = Math.Max(tipRc.Left + 10f, Math.Min(tipRc.Right - 10f, anchorCx));
-            PointF[] caretPts = placeAbove
-                ? new PointF[] { new PointF(caretX - 4.2f, tipRc.Bottom - 0.5f), new PointF(caretX + 4.2f, tipRc.Bottom - 0.5f), new PointF(caretX, tipRc.Bottom + 4.2f) }
-                : new PointF[] { new PointF(caretX - 4.2f, tipRc.Top + 0.5f), new PointF(caretX + 4.2f, tipRc.Top + 0.5f), new PointF(caretX, tipRc.Top - 4.2f) };
-            using (var cb = new SolidBrush(Color.FromArgb(bgA, 14, 17, 26)))
-                g.FillPolygon(cb, caretPts);
-
             DrawContrastText(g, text, tipFont, Color.FromArgb(alpha, 245, 247, 252), tipRc, _sfCenter);
+            return new RectangleF(tipRc.X - 2f, tipRc.Y - 6f, tipRc.Width + 6f, tipRc.Height + 14f);
         }
 
         private void PaintRAltGameMetricsOverlay(Graphics g, RectangleF pill, float radius)
@@ -28828,18 +31279,18 @@ namespace DynamicIslandWin
                 g.FillEllipse(mBr, pill.Right - 2f, cy - 3f, 6f, 6f);
             }
 
-            Rectangle bounds = (_cachedActiveScreen ?? Screen.PrimaryScreen).Bounds;
-            bool placeAbove = (Top + pill.Bottom + 36f) > bounds.Bottom && pill.Top >= 30f;
-            float badgeW = 470f;
-            float badgeH = 22f;
+            Rectangle bounds = NativeWin32.GetLiveMonitorBoundsForScreen(_cachedActiveScreen ?? Screen.PrimaryScreen);
+            float bScale = Math.Max(0.95f, Math.Min(1.30f, _layoutScale));
+            int dispOp = _activeGameProfile != null ? _activeGameProfile.opacity_pct : _config.game_metrics_opacity_pct;
+            string info = string.Format("[RAlt] Перемещение • Прозрачность: {0}%  (ЛКМ: двигать • Колесо: ±5% • СКМ: центр)", dispOp);
+            float badgeW = Math.Min(CanvasW - 16f, Math.Max(460f * bScale, g.MeasureString(info, _fontSmall, 800, _sfCenter).Width + 24f));
+            float badgeH = Math.Max(22f, 24f * bScale);
+            bool placeAbove = (Top + pill.Bottom + badgeH + 14f) > bounds.Bottom && pill.Top >= (badgeH + 8f);
             float badgeX = Math.Max(8f, Math.Min(CanvasW - badgeW - 8f, pill.Left + (pill.Width - badgeW) / 2f));
             float badgeY = placeAbove ? (pill.Top - badgeH - 6f) : Math.Min(CanvasH - badgeH - 4f, pill.Bottom + 6f);
             var badgeRc = new RectangleF(badgeX, badgeY, badgeW, badgeH);
 
-            int dispOp = _activeGameProfile != null ? _activeGameProfile.opacity_pct : _config.game_metrics_opacity_pct;
-            string info = string.Format("[RAlt] Перемещение • Прозрачность: {0}%  (ЛКМ: двигать • Колесо: ±5% • СКМ: центр)",
-                dispOp);
-            using (GraphicsPath bp = CreateRoundedRectPath(badgeRc, 11f))
+            using (GraphicsPath bp = CreateRoundedRectPath(badgeRc, badgeH * 0.5f))
             using (var bFill = new SolidBrush(Color.FromArgb(242, 16, 22, 28)))
             using (var bPen = new Pen(Color.FromArgb(145, 52, 211, 153), 1.1f))
             using (var bTxt = new SolidBrush(Color.FromArgb(242, 250, 248)))
@@ -28852,17 +31303,23 @@ namespace DynamicIslandWin
 
         private void PaintLCtrlResizeOverlay(Graphics g, RectangleF pill, float radius)
         {
+            Color resizeAcc = Color.FromArgb(230, 34, 211, 238);
             using (GraphicsPath rp = CreateRoundedRectPath(pill, radius))
-            using (var dashPen = new Pen(Color.FromArgb(220, 10, 132, 255), 1.6f) { DashStyle = DashStyle.Dash })
+            using (var dashPen = new Pen(resizeAcc, 1.6f) { DashStyle = DashStyle.Dash })
                 g.DrawPath(dashPen, rp);
 
-            using (var hBrush = new SolidBrush(Color.FromArgb(245, 10, 132, 255)))
+            using (var hBrush = new SolidBrush(Color.FromArgb(245, 34, 211, 238)))
             {
                 float cy = pill.Top + pill.Height / 2f;
                 float cx = pill.Left + pill.Width / 2f;
-                g.FillRectangle(hBrush, pill.Left - 2.5f, cy - 10f, 5f, 20f);
-                g.FillRectangle(hBrush, pill.Right - 2.5f, cy - 10f, 5f, 20f);
-                g.FillRectangle(hBrush, cx - 15f, pill.Bottom - 2.5f, 30f, 5f);
+                using (GraphicsPath lh = CreateRoundedRectPath(new RectangleF(pill.Left - 2.5f, cy - 10f, 5f, 20f), 2.5f))
+                using (GraphicsPath rh = CreateRoundedRectPath(new RectangleF(pill.Right - 2.5f, cy - 10f, 5f, 20f), 2.5f))
+                using (GraphicsPath bh = CreateRoundedRectPath(new RectangleF(cx - 15f, pill.Bottom - 2.5f, 30f, 5f), 2.5f))
+                {
+                    g.FillPath(hBrush, lh);
+                    g.FillPath(hBrush, rh);
+                    g.FillPath(hBrush, bh);
+                }
             }
 
             bool neonGame = IsNeonTelemetryGameModeActive();
@@ -28871,9 +31328,9 @@ namespace DynamicIslandWin
                 keyHint, pill.Width, pill.Height, _config.ui_scale_percent);
 
             Rectangle bounds = NativeWin32.GetLiveMonitorBoundsForScreen(_cachedActiveScreen ?? Screen.PrimaryScreen);
-            float badgeScale = Math.Max(0.95f, Math.Min(1.25f, _layoutScale));
-            float badgeW = Math.Min(CanvasW - 16f, (neonGame ? 464f : 418f) * badgeScale);
-            float badgeH = (neonGame ? 48f : 23f) * Math.Max(1.0f, badgeScale * 0.95f);
+            float badgeScale = Math.Max(0.95f, Math.Min(1.28f, _layoutScale));
+            float badgeW = Math.Min(CanvasW - 16f, (neonGame ? 476f : 426f) * badgeScale);
+            float badgeH = (neonGame ? 50f : 24f) * badgeScale;
             bool placeAbove = neonGame && (Top + pill.Bottom + badgeH + 14f) > bounds.Bottom && pill.Top >= (badgeH + 8f);
             float badgeX = Math.Max(8f, Math.Min(CanvasW - badgeW - 8f, pill.Left + (pill.Width - badgeW) / 2f));
             float badgeY = placeAbove ? (pill.Top - badgeH - 6f) : Math.Min(CanvasH - badgeH - 4f, pill.Bottom + 6f);
@@ -28882,7 +31339,7 @@ namespace DynamicIslandWin
 
             using (GraphicsPath bp = CreateRoundedRectPath(badgeRc, 11f))
             using (var bFill = new SolidBrush(Color.FromArgb(238, 18, 20, 28)))
-            using (var bPen = new Pen(Color.FromArgb(75, 255, 255, 255), 1f))
+            using (var bPen = new Pen(Color.FromArgb(90, 34, 211, 238), 1f))
             using (var bTxt = new SolidBrush(Color.FromArgb(240, 242, 248)))
             {
                 g.FillPath(bFill, bp);
@@ -28895,21 +31352,23 @@ namespace DynamicIslandWin
                 }
                 else
                 {
-                    var topRow = new RectangleF(badgeRc.X + 8f, badgeRc.Y + 2f, badgeRc.Width - 16f, 19f);
+                    float row1H = 20f * badgeScale;
+                    var topRow = new RectangleF(badgeRc.X + 8f, badgeRc.Y + 2f * badgeScale, badgeRc.Width - 16f, row1H);
                     g.DrawString(info, _fontSmall, bTxt, topRow, _sfCenter);
 
-                    // Interactive opacity slider + quick game preset switcher inside RCtrl Game Mode panel
-                    float rowY = badgeRc.Y + 23f;
+                    // Scaled interactive opacity slider + quick game preset switcher inside RCtrl Game Mode panel
+                    float rowY = badgeRc.Y + 24f * badgeScale;
+                    float row2H = Math.Max(18f, 20f * badgeScale);
                     int opNow = _activeGameProfile != null ? _activeGameProfile.opacity_pct : _config.game_metrics_opacity_pct;
-                    var lblRc = new RectangleF(badgeRc.X + 10f, rowY, 114f, 18f);
+                    var lblRc = new RectangleF(badgeRc.X + 10f, rowY, 116f * badgeScale, row2H);
                     string opLbl = string.Format("Прозрачн.: {0}%", opNow);
                     using (var dimBr = new SolidBrush(Color.FromArgb(210, 218, 232)))
                         g.DrawString(opLbl, _fontSmall, dimBr, lblRc, _sfLeft);
 
                     float trackX = lblRc.Right + 4f;
-                    float trackW = 118f;
-                    float trackCy = rowY + 9.5f;
-                    _rcGameOpacityTrack = new RectangleF(trackX, rowY + 2f, trackW, 15f);
+                    float trackW = 118f * badgeScale;
+                    float trackCy = rowY + row2H * 0.5f;
+                    _rcGameOpacityTrack = new RectangleF(trackX, rowY + 2f, trackW, row2H - 4f);
                     float ratio = Math.Max(0f, Math.Min(1f, (opNow - 20f) / 80f));
                     float knobX = trackX + trackW * ratio;
 
@@ -28930,7 +31389,7 @@ namespace DynamicIslandWin
                     }
 
                     string curPreShort = _activeGameProfile != null ? (_activeGameProfile.preset_kind ?? GameOverlayProfileManager.PresetShooter) : (_config.game_default_preset ?? GameOverlayProfileManager.PresetShooter);
-                    _rcGamePresetBtn = new RectangleF(trackX + trackW + 8f, rowY + 1f, badgeRc.Right - (trackX + trackW + 16f), 17f);
+                    _rcGamePresetBtn = new RectangleF(trackX + trackW + 8f, rowY + 1f, Math.Max(70f, badgeRc.Right - (trackX + trackW + 18f)), row2H - 2f);
                     using (GraphicsPath pbp = CreateRoundedRectPath(_rcGamePresetBtn, 6f))
                     using (var pbFill = new SolidBrush(Color.FromArgb(46, 34, 211, 238)))
                     using (var pbPen = new Pen(Color.FromArgb(140, 34, 211, 238), 1f))
@@ -28985,9 +31444,9 @@ namespace DynamicIslandWin
             // v4.0.1: Urgent 60s PC Shutdown Warning Banner in Compact Mode (click anywhere to cancel!)
             if (_shutdownTimer.IsWarningPhase)
             {
-                string sdMsg = pill.Width < 355f
-                    ? string.Format("⚠ Выкл. ПК: {0} сек • Отмена", _shutdownTimer.RemainingSeconds)
-                    : string.Format("⚠ Выключение ПК через {0} сек  •  Клик — Отмена", _shutdownTimer.RemainingSeconds);
+                string longSd = string.Format("⚠ Выключение ПК через {0} сек  •  Клик — Отмена", _shutdownTimer.RemainingSeconds);
+                string shortSd = string.Format("⚠ Выкл. ПК: {0} сек • Отмена", _shutdownTimer.RemainingSeconds);
+                string sdMsg = (g.MeasureString(longSd, _fontCompact, 600, _sfCenter).Width > pill.Width - 22f) ? shortSd : longSd;
                 DrawContrastText(g, sdMsg, _fontCompact, Color.FromArgb(alpha, 255, 86, 80), pill, _sfCenter);
                 return;
             }
@@ -29029,8 +31488,20 @@ namespace DynamicIslandWin
                 _rcNotifCloseBtn = new RectangleF(pill.Right - closeSz - 10f, pill.Top + (pill.Height - closeSz) * 0.5f, closeSz, closeSz);
                 DrawContrastText(g, "×", _fontCompact, _rcNotifCloseBtn.Contains(_clientCursorPt) ? Color.FromArgb(alpha, 255, 110, 100) : Color.FromArgb((int)(alpha * 0.75f), 205, 215, 235), _rcNotifCloseBtn, _sfCenter);
 
+                float rightLimitX = _rcNotifCloseBtn.Left;
+                int qRem = _notifQueue.Count;
+                if (qRem > 0)
+                {
+                    var qRc = new RectangleF(_rcNotifCloseBtn.Left - 24f, pill.Top + (pill.Height - 16f) * 0.5f, 22f, 16f);
+                    using (GraphicsPath qp = CreateRoundedRectPath(qRc, 6f))
+                    using (var qb = new SolidBrush(Color.FromArgb((int)(alpha * 0.28f), n.AccentColor.R, n.AccentColor.G, n.AccentColor.B)))
+                        g.FillPath(qb, qp);
+                    DrawContrastText(g, "+" + qRem, _fontSmall, Color.FromArgb(alpha, 240, 248, 255), qRc, _sfCenter);
+                    rightLimitX = qRc.Left - 3f;
+                }
+
                 float txtX = badgeRc.Right + 9f;
-                float txtW = Math.Max(40f, _rcNotifCloseBtn.Left - txtX - 6f);
+                float txtW = Math.Max(40f, rightLimitX - txtX - 6f);
                 string headerLine = string.IsNullOrEmpty(n.Title) ? n.AppDisplayName : (n.AppDisplayName + "  •  " + n.Title);
                 if (!string.IsNullOrEmpty(n.Body))
                 {
@@ -29042,17 +31513,18 @@ namespace DynamicIslandWin
                     DrawContrastText(g, headerLine, _fontCompact, Color.FromArgb(alpha, 250, 252, 255), new RectangleF(txtX, pill.Top + 2f, txtW, pill.Height - 6f), _sfLeft);
                 }
 
-                // Subtle bottom countdown bar (freezes smoothly while hovered)
+                // Subtle rounded bottom countdown bar (freezes smoothly while hovered)
                 float elapsed = (_isHovered && _notifHoverPausedElapsedMs >= 0)
                     ? _notifHoverPausedElapsedMs
                     : (_notifUiClock.ElapsedMilliseconds - _notifPillStartMs);
                 float remFrac = Math.Max(0f, Math.Min(1f, 1f - elapsed / Math.Max(500f, (float)_notifPillDurationMs)));
                 float barMaxW = Math.Max(20f, pill.Width - 36f);
-                var barRc = new RectangleF(pill.Left + 18f, pill.Bottom - 3.2f, barMaxW * remFrac, 2.0f);
+                var barRc = new RectangleF(pill.Left + 18f, pill.Bottom - 3.4f, barMaxW * remFrac, 2.2f);
                 if (barRc.Width > 2f)
                 {
-                    using (var barBr = new SolidBrush(Color.FromArgb((int)(alpha * 0.72f), n.AccentColor.R, n.AccentColor.G, n.AccentColor.B)))
-                        g.FillRectangle(barBr, barRc);
+                    using (GraphicsPath barP = CreateRoundedRectPath(barRc, 1.1f))
+                    using (var barBr = new SolidBrush(Color.FromArgb((int)(alpha * 0.76f), n.AccentColor.R, n.AccentColor.G, n.AccentColor.B)))
+                        g.FillPath(barBr, barP);
                 }
                 return;
             }
@@ -29100,12 +31572,13 @@ namespace DynamicIslandWin
                     bool drawnBannerCov = false;
                     using (GraphicsPath bcp = CreateRoundedRectPath(bCovRc, 6f))
                     {
-                        using (Region oldClip = g.Clip)
+                        GraphicsState bCovSt = g.Save();
+                        try
                         {
                             g.SetClip(bcp);
                             drawnBannerCov = SafeDrawImage(g, media.CoverBitmap, bCovRc);
-                            g.Clip = oldClip;
                         }
+                        finally { g.Restore(bCovSt); }
                         if (drawnBannerCov)
                         {
                             using (var rimPen = new Pen(Color.FromArgb((int)(alpha * 0.42f), 255, 255, 255), 0.9f))
@@ -29135,11 +31608,27 @@ namespace DynamicIslandWin
             float clockW = 0f;
             if (!string.IsNullOrEmpty(leftText))
             {
-                clockW = 42f * cs;
                 if (_pomoRunning)
                 {
-                    try { clockW = Math.Max(44f * cs, g.MeasureString(leftText, _fontMonoCompact, 140, _sfLeft).Width + 4f); }
-                    catch { clockW = (_pomoIsBreak ? 62f : 48f) * cs; }
+                    string pk = leftText + "|" + ((int)Math.Round(cs * 100f));
+                    if (!string.Equals(_pomoMeasureKey, pk, StringComparison.Ordinal))
+                    {
+                        try { _pomoMeasureW = Math.Max(44f * cs, g.MeasureString(leftText, _fontMonoCompact, 140, _sfLeft).Width + 4f); }
+                        catch { _pomoMeasureW = (_pomoIsBreak ? 62f : 48f) * cs; }
+                        _pomoMeasureKey = pk;
+                    }
+                    clockW = _pomoMeasureW;
+                }
+                else
+                {
+                    string ck = leftText + "|" + ((int)Math.Round(cs * 100f));
+                    if (!string.Equals(_clkMeasureKey, ck, StringComparison.Ordinal))
+                    {
+                        try { _clkMeasureW = Math.Max(42f * cs, g.MeasureString(leftText, _fontMonoCompact, 140, _sfLeft).Width + 4f); }
+                        catch { _clkMeasureW = 42f * cs; }
+                        _clkMeasureKey = ck;
+                    }
+                    clockW = _clkMeasureW;
                 }
             }
             if (!string.IsNullOrEmpty(leftText))
@@ -29147,14 +31636,35 @@ namespace DynamicIslandWin
                 Color leftCol = _pomoRunning
                     ? (_pomoIsBreak ? Color.FromArgb(alpha, 52, 211, 153) : acc1)
                     : Color.FromArgb(alpha, 252, 252, 255);
-                if (!_pomoRunning && _clockCenterFactor > 0.02f)
+                if (!_pomoRunning && _clockCenterFactor > 0.01f)
                 {
-                    Font drawClkFont = (_clockCenterFactor >= 0.52f && _fontClockIdleBold != null) ? _fontClockIdleBold : _fontMonoCompact;
-                    float measuredW = 54f * cs;
-                    try { measuredW = Math.Max(42f * cs, g.MeasureString(leftText, drawClkFont, 180, _sfCenter).Width + 4f); } catch { }
-                    float centerX = pill.Left + (pill.Width - measuredW) * 0.5f;
-                    float drawX = leftX + (centerX - leftX) * _clockCenterFactor;
-                    DrawContrastText(g, leftText, drawClkFont, leftCol, new RectangleF(drawX, pill.Top, measuredW, pill.Height), _clockCenterFactor >= 0.52f ? _sfCenter : _sfLeft);
+                    Font boldFont = _fontClockIdleBold ?? _fontMonoCompact;
+                    string bk = leftText + "|" + ((int)Math.Round(cs * 100f));
+                    if (!string.Equals(_clkBoldMeasureKey, bk, StringComparison.Ordinal))
+                    {
+                        try { _clkBoldMeasureW = Math.Max(46f * cs, g.MeasureString(leftText, boldFont, 180, _sfCenter).Width + 4f); }
+                        catch { _clkBoldMeasureW = 54f * cs; }
+                        _clkBoldMeasureKey = bk;
+                    }
+                    float smoothT = _clockCenterFactor * _clockCenterFactor * (3f - 2f * _clockCenterFactor);
+                    float centerBoldX = pill.Left + (pill.Width - _clkBoldMeasureW) * 0.5f;
+                    float centerMonoX = pill.Left + (pill.Width - clockW) * 0.5f;
+                    float k = Math.Max(0f, Math.Min(1f, (_clockCenterFactor - 0.30f) / 0.40f));
+
+                    int monoAlpha = (int)Math.Round(alpha * (1f - k));
+                    int boldAlpha = (int)Math.Round(alpha * k);
+                    if (monoAlpha > 4)
+                    {
+                        float monoX = leftX + (centerMonoX - leftX) * smoothT;
+                        DrawContrastText(g, leftText, _fontMonoCompact, Color.FromArgb(monoAlpha, leftCol.R, leftCol.G, leftCol.B),
+                            new RectangleF(monoX, pill.Top, clockW + 8f, pill.Height), _sfLeft);
+                    }
+                    if (boldAlpha > 4)
+                    {
+                        float boldX = leftX + (centerBoldX - leftX) * smoothT;
+                        DrawContrastText(g, leftText, boldFont, Color.FromArgb(boldAlpha, leftCol.R, leftCol.G, leftCol.B),
+                            new RectangleF(boldX, pill.Top, _clkBoldMeasureW, pill.Height), _sfCenter);
+                    }
                 }
                 else
                 {
@@ -29170,22 +31680,39 @@ namespace DynamicIslandWin
                     string dlTxt = dlSnap.SpeedMBps >= 0.1f
                         ? string.Format("↓{0:0.0}М/с", dlSnap.SpeedMBps)
                         : string.Format("↓{0:0}МБ", dlSnap.DownloadedMB);
-                    var dlRc = new RectangleF(dlX, pill.Top, 64f, pill.Height);
+                    float dlW = Math.Max(54f * cs, g.MeasureString(dlTxt, _fontMono, 140, _sfLeft).Width + 4f);
+                    var dlRc = new RectangleF(dlX, pill.Top, dlW, pill.Height);
                     DrawContrastText(g, dlTxt, _fontMono, Color.FromArgb(alpha, 56, 224, 248), dlRc, _sfLeft);
-                    clockW += 60f;
+                    clockW += dlW;
                 }
                 else if (_watchdog.IsActiveDownloadDetected && _watchdog.CurrentDownMBps >= 0.5f)
                 {
                     float dlX = leftX + clockW + 2f;
-                    var dlRc = new RectangleF(dlX, pill.Top, 54f, pill.Height);
-                    DrawContrastText(g, string.Format("↓{0:0.0}M", _watchdog.CurrentDownMBps), _fontMono, Color.FromArgb(alpha, 34, 211, 238), dlRc, _sfLeft);
-                    clockW += 50f;
+                    string wdTxt = string.Format("↓{0:0.0}M", _watchdog.CurrentDownMBps);
+                    float wdW = Math.Max(46f * cs, g.MeasureString(wdTxt, _fontMono, 120, _sfLeft).Width + 4f);
+                    var dlRc = new RectangleF(dlX, pill.Top, wdW, pill.Height);
+                    DrawContrastText(g, wdTxt, _fontMono, Color.FromArgb(alpha, 34, 211, 238), dlRc, _sfLeft);
+                    clockW += wdW;
                 }
             }
 
             // Smooth fade for compact media block & equalizer while clock slides to center (idle / paused)
             float mediaFade = Math.Max(0f, Math.Min(1f, 1f - _clockCenterFactor * 2.2f));
             int mAlpha = (int)Math.Round(alpha * mediaFade);
+
+            // 1B) Feature 4.1 (A): Compact laptop battery badge in idle capsule
+            if (_hasBattery && _config.show_battery && _mode == IslandMode.Idle && !IsNeonTelemetryGameModeActive())
+            {
+                string batTxt = (_batteryCharging ? "⚡" : "") + _batteryPct + "%";
+                Color batCol = _batteryCharging
+                    ? Color.FromArgb(alpha, 52, 211, 153)
+                    : (_batteryPct <= 15 ? Color.FromArgb(alpha, 255, 86, 80) : Color.FromArgb((int)(alpha * 0.88f), 208, 220, 240));
+                if (_clockCenterFactor > 0.55f || mAlpha <= 4)
+                {
+                    float bw = Math.Max(34f * cs, g.MeasureString(batTxt, _fontMono, 80, _sfRight).Width + 4f);
+                    DrawContrastText(g, batTxt, _fontMono, batCol, new RectangleF(pill.Right - bw - 11f, pill.Top, bw, pill.Height), _sfRight);
+                }
+            }
 
             // 2) Far Right: Custom Multi-Style Equalizer (Столбики / Точки / Волна / Зеркальный)
             // Hide frozen equalizer bars when no real media session is active (prevents ghost flat-line after preview closes)
@@ -29298,13 +31825,13 @@ namespace DynamicIslandWin
 
             if (mAlpha > 4 && _config.show_compact_cover && availCenterW >= 48f && media != null)
             {
-                float covSz = Math.Min(22f, pill.Height - 10f);
+                float covSz = Math.Min(Math.Max(18f, 22f * cs), pill.Height - 10f);
                 string songTitle = (media.Title ?? "").Trim();
                 string songArtist = (media.Artist ?? "").Trim();
 
                 if (BrowserMediaFilter.ShouldDisplayCompactMedia(media.NativeSession != null, songTitle, media.CoverBitmap != null))
                 {
-                    float blockW = Math.Min(availCenterW, 186f);
+                    float blockW = Math.Min(availCenterW, 186f * cs);
                     float blockX = centerLeft + Math.Max(0f, (availCenterW - blockW) / 2f);
 
                     var covRc = new RectangleF(blockX, pill.Top + (pill.Height - covSz) / 2f, covSz, covSz);
@@ -29313,12 +31840,13 @@ namespace DynamicIslandWin
                         bool drawnCompactCov = false;
                         if (media.CoverBitmap != null)
                         {
-                            using (Region oldClip = g.Clip)
+                            GraphicsState cCovSt = g.Save();
+                            try
                             {
                                 g.SetClip(cp);
                                 drawnCompactCov = SafeDrawImage(g, media.CoverBitmap, covRc);
-                                g.Clip = oldClip;
                             }
+                            finally { g.Restore(cCovSt); }
                         }
                         if (!drawnCompactCov)
                         {
@@ -29334,16 +31862,17 @@ namespace DynamicIslandWin
                     float txtW = Math.Max(20f, centerRight - txtX);
                     if (txtW >= 28f)
                     {
-                        float midY = pill.Top + pill.Height / 2f;
+                        float midY = pill.Top + pill.Height * 0.5f;
+                        float lineH = Math.Min((pill.Height - 4f) * 0.5f, Math.Max(12.5f, _fontSmall.GetHeight(g)));
                         if (string.IsNullOrEmpty(songArtist))
                         {
-                            var singleRc = new RectangleF(txtX, midY - 7f, txtW, 14f);
+                            var singleRc = new RectangleF(txtX, midY - lineH * 0.5f, txtW, lineH);
                             DrawContrastText(g, string.IsNullOrEmpty(songTitle) ? "Музыка" : songTitle, _fontSmall, Color.FromArgb(mAlpha, 252, 252, 255), singleRc, _sfLeft);
                         }
                         else
                         {
-                            var titleRc = new RectangleF(txtX, midY - 12.5f, txtW, 13.5f);
-                            var artistRc = new RectangleF(txtX, midY - 0.5f, txtW, 12.5f);
+                            var titleRc = new RectangleF(txtX, midY - lineH + 0.5f, txtW, lineH);
+                            var artistRc = new RectangleF(txtX, midY - 0.5f, txtW, lineH);
                             DrawContrastText(g, string.IsNullOrEmpty(songTitle) ? "Музыка" : songTitle, _fontSmall, Color.FromArgb(mAlpha, 252, 252, 255), titleRc, _sfLeft);
                             DrawContrastText(g, songArtist, _fontSmall, Color.FromArgb((int)(mAlpha * 0.96f), 226, 230, 243), artistRc, _sfLeft);
                         }
@@ -29427,28 +31956,31 @@ namespace DynamicIslandWin
                 }
                 catch { }
             }
-            if (!_clipboardShelf.RestoreToClipboard(item)) return;
-            if (autoPaste)
+            _clipboardShelf.RestoreToClipboardAsync(item, this, ok =>
             {
-                IntPtr targetHwnd = _lastExternalForegroundHwnd;
-                _isHovered = false;
-                CollapseToIdle();
-                ThreadPool.QueueUserWorkItem(_ =>
+                if (!ok || _disposing) return;
+                if (autoPaste)
                 {
-                    try
+                    IntPtr targetHwnd = _lastExternalForegroundHwnd;
+                    _isHovered = false;
+                    CollapseToIdle();
+                    ThreadPool.QueueUserWorkItem(_ =>
                     {
-                        if (targetHwnd != IntPtr.Zero && NativeWin32.IsWindow(targetHwnd))
-                            NativeWin32.ForceForegroundWindow(targetHwnd);
-                        Thread.Sleep(75);
-                        NativeWin32.SendCtrlVKeystroke();
-                    }
-                    catch { }
-                });
-            }
-            else
-            {
-                RenderLayeredFrame();
-            }
+                        try
+                        {
+                            if (targetHwnd != IntPtr.Zero && NativeWin32.IsWindow(targetHwnd))
+                                NativeWin32.ForceForegroundWindow(targetHwnd);
+                            Thread.Sleep(75);
+                            NativeWin32.SendCtrlVKeystroke();
+                        }
+                        catch { }
+                    });
+                }
+                else
+                {
+                    RenderLayeredFrame();
+                }
+            });
         }
 
         private void CloseInlineNotePopup()
@@ -29459,7 +31991,7 @@ namespace DynamicIslandWin
             }
         }
 
-        private void BeginInlineNoteInput()
+        private void BeginInlineNoteInput(int editIndex = -1, string initialText = "")
         {
             if (_notePopupForm != null && !_notePopupForm.IsDisposed)
             {
@@ -29468,11 +32000,13 @@ namespace DynamicIslandWin
             }
             if (_rcNoteAddBar.Width < 20f) return;
 
+            float sc = Math.Max(0.85f, Math.Min(1.50f, _layoutScale));
             Point screenPt = PointToScreen(new Point((int)Math.Round(_rcNoteAddBar.X), (int)Math.Round(_rcNoteAddBar.Y)));
             int popW = Math.Max(140, (int)Math.Round(_rcNoteAddBar.Width));
-            int popH = Math.Max(24, (int)Math.Round(_rcNoteAddBar.Height) + 2);
+            int popH = Math.Max((int)Math.Round(24f * sc), (int)Math.Round(_rcNoteAddBar.Height) + 2);
+            Color noteBg = Color.FromArgb(19, 21, 29);
 
-            var popup = new Form
+            var popup = new SmoothInlinePopupForm
             {
                 FormBorderStyle = FormBorderStyle.None,
                 StartPosition = FormStartPosition.Manual,
@@ -29480,25 +32014,28 @@ namespace DynamicIslandWin
                 Size = new Size(popW, popH),
                 TopMost = true,
                 ShowInTaskbar = false,
-                BackColor = Color.FromArgb(20, 25, 38),
+                BackColor = noteBg,
                 KeyPreview = true
             };
-            var box = new TextBox
+            var box = new DarkCueTextBox
             {
-                BorderStyle = BorderStyle.None,
-                BackColor = Color.FromArgb(20, 25, 38),
+                BackColor = noteBg,
                 ForeColor = Color.FromArgb(248, 250, 255),
-                Font = new Font("Segoe UI", 12f, FontStyle.Regular, GraphicsUnit.Pixel),
-                MaxLength = 120,
-                Location = new Point(8, Math.Max(3, (popH - 16) / 2)),
-                Width = Math.Max(80, popW - 16),
-                Height = 16
+                Font = new Font("Segoe UI", Math.Max(11.5f, 12.2f * sc), FontStyle.Regular, GraphicsUnit.Pixel),
+                PlaceholderText = editIndex >= 0 ? "Редактировать заметку (Enter)..." : "Новая заметка или задача (Enter)...",
+                MaxLength = 140,
+                Text = initialText ?? ""
             };
+            int boxH = Math.Max(16, box.PreferredHeight);
+            box.SetBounds(10, Math.Max(2, (popH - boxH) / 2), Math.Max(80, popW - 20), boxH);
             popup.Controls.Add(box);
+            popup.Shown += (s, se) => NativeWin32.SetRoundedRegionSafe(popup, popup.Width + 1, popup.Height + 1, 7);
             popup.Paint += (s, pe) =>
             {
-                using (var pen = new Pen(Color.FromArgb(165, 34, 211, 238), 1.2f))
-                    pe.Graphics.DrawRectangle(pen, 0, 0, popup.Width - 1, popup.Height - 1);
+                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath bp = CreateRoundedRectPath(new RectangleF(0.5f, 0.5f, popup.Width - 1.5f, popup.Height - 1.5f), 7f))
+                using (var pen = new Pen(Color.FromArgb(88, 255, 255, 255), 1.0f))
+                    pe.Graphics.DrawPath(pen, bp);
             };
 
             bool committed = false;
@@ -29508,7 +32045,10 @@ namespace DynamicIslandWin
                 committed = true;
                 string txt = (box.Text ?? "").Trim();
                 if (save && !string.IsNullOrEmpty(txt))
-                    _quickNotes.AddNote(txt);
+                {
+                    if (editIndex >= 0) _quickNotes.EditNote(editIndex, txt);
+                    else if (!_quickNotes.AddNote(txt)) TriggerLiveActivity("⚠ Лимит заметок (20) — удалите или очистите ✓", 2400);
+                }
                 try { if (!popup.IsDisposed) popup.Close(); } catch { }
             };
 
@@ -29540,6 +32080,7 @@ namespace DynamicIslandWin
             NativeWin32.ForceForegroundWindow(popup.Handle);
             popup.Activate();
             box.Focus();
+            box.SelectionStart = box.TextLength;
         }
 
         private void CloseInlineCalcPopup()
@@ -29555,6 +32096,23 @@ namespace DynamicIslandWin
             public SmoothInlinePopupForm()
             {
                 DoubleBuffered = true;
+            }
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= NativeWin32.WS_EX_TOOLWINDOW | NativeWin32.WS_EX_TOPMOST;
+                    return cp;
+                }
+            }
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { if (Region != null) { Region r = Region; Region = null; r.Dispose(); } } catch { }
+                }
+                base.Dispose(disposing);
             }
         }
 
@@ -29632,6 +32190,7 @@ namespace DynamicIslandWin
                 }
                 RenderLayeredFrame();
             };
+            int histIdx = -1;
             box.KeyDown += (s, ke) =>
             {
                 if (ke.KeyCode == Keys.Enter)
@@ -29642,6 +32201,7 @@ namespace DynamicIslandWin
                         try
                         {
                             Clipboard.SetText(_calcCopyVal);
+                            QuickCalcEngine.RecordHistory(_calcExprText, _calcCopyVal);
                             _calcCopiedUntilMs = _notifUiClock.ElapsedMilliseconds + 1300;
                         }
                         catch { }
@@ -29652,6 +32212,24 @@ namespace DynamicIslandWin
                 {
                     ke.SuppressKeyPress = true;
                     try { if (!popup.IsDisposed) popup.Close(); } catch { }
+                }
+                else if (ke.KeyCode == Keys.F1)
+                {
+                    ke.SuppressKeyPress = true;
+                    ToggleQuickCalcHelpPopup();
+                }
+                else if (ke.KeyCode == Keys.Up || ke.KeyCode == Keys.Down)
+                {
+                    var hist = QuickCalcEngine.GetHistorySnapshot();
+                    if (hist.Count > 0)
+                    {
+                        ke.SuppressKeyPress = true;
+                        histIdx = (ke.KeyCode == Keys.Up)
+                            ? Math.Min(hist.Count - 1, histIdx + 1)
+                            : Math.Max(-1, histIdx - 1);
+                        box.Text = histIdx >= 0 ? hist[histIdx] : "";
+                        box.SelectionStart = box.TextLength;
+                    }
                 }
             };
             popup.Deactivate += (s, de) => { try { if (!popup.IsDisposed) popup.Close(); } catch { } };
@@ -29699,13 +32277,17 @@ namespace DynamicIslandWin
             _vaultCheckRects.Clear();
             _clipRowRects.Clear();
             _clipPasteRects.Clear();
+            _clipPinRects.Clear();
+            _clipDelRects.Clear();
             _noteCheckRects.Clear();
             _noteDelRects.Clear();
             _rcVaultDeleteSelectedBtn = RectangleF.Empty;
             _rcVaultClearAllBtn = RectangleF.Empty;
             _rcClipClearBtn = RectangleF.Empty;
+            _rcNotesClearDoneBtn = RectangleF.Empty;
             _rcNoteAddBar = RectangleF.Empty;
             _rcCalcInputBar = RectangleF.Empty;
+            _rcCalcClearBtn = RectangleF.Empty;
             _rcCalcResultBox = RectangleF.Empty;
             _rcCalcHelpBtn = RectangleF.Empty;
             _calcExampleChipRects.Clear();
@@ -29782,8 +32364,21 @@ namespace DynamicIslandWin
                 }
                 else if (_page2SubTab == 2)
                 {
-                    var cntRc = new RectangleF(_rcPage2Tab3.Right + 8f, curY, Math.Max(40f, rightX - _rcPage2Tab3.Right - 8f), vBtnH);
-                    DrawContrastText(g, string.Format("Заметок: {0}/{1} • Enter", _quickNotes.Count, QuickNotesStore.MaxNotes), _fontSmall, colMuted, cntRc, _sfRight);
+                    int doneCnt = _quickNotes.CompletedCount;
+                    float clrDoneW = doneCnt > 0 ? Math.Max(78f, 86f * rs3) : 0f;
+                    if (doneCnt > 0)
+                    {
+                        _rcNotesClearDoneBtn = new RectangleF(rightX - clrDoneW, curY, clrDoneW, vBtnH);
+                        using (GraphicsPath pCd = CreateRoundedRectPath(_rcNotesClearDoneBtn, 7f))
+                        using (var bCd = new SolidBrush(Color.FromArgb((int)(alpha * 0.34f), 52, 211, 153)))
+                        {
+                            g.FillPath(bCd, pCd); g.DrawPath(penCard, pCd);
+                        }
+                        DrawContrastText(g, "Очистить ✓", _fontSmall, Color.FromArgb(alpha, 167, 243, 208), _rcNotesClearDoneBtn, _sfCenter);
+                    }
+                    float cntRight = doneCnt > 0 ? (_rcNotesClearDoneBtn.Left - 6f) : rightX;
+                    var cntRc = new RectangleF(_rcPage2Tab3.Right + 6f, curY, Math.Max(40f, cntRight - _rcPage2Tab3.Right - 6f), vBtnH);
+                    DrawContrastText(g, string.Format("{0}/{1} • ПКМ/Колесо", _quickNotes.Count, QuickNotesStore.MaxNotes), _fontSmall, colMuted, cntRc, _sfRight);
                 }
                 else
                 {
@@ -29810,13 +32405,24 @@ namespace DynamicIslandWin
 
                 curY += vBtnH + 5f;
 
-                float reservedBottom = 36f * rs3 + 26f * rs3 + 12f;
+                bool showWatchdogCard = _config.enable_download_watchdog || _watchdog.IsWatchdogArmed || _watchdog.IsCountdownActive;
+                float reservedBottom = (showWatchdogCard ? (36f * rs3) : 0f) + 26f * rs3 + 12f;
                 float galleryH = Math.Max(62f, pill.Bottom - curY - reservedBottom);
                 var galleryRc = new RectangleF(padX, curY, innerW, galleryH);
                 using (GraphicsPath gp = CreateRoundedRectPath(galleryRc, 12f))
                 {
                     g.FillPath(brCard, gp);
                     g.DrawPath(penCard, gp);
+                }
+
+                int savedPage2Alpha = alpha;
+                Color savedPage2White = colWhite;
+                Color savedPage2Muted = colMuted;
+                if (_page2SubTabFade < 0.995f)
+                {
+                    alpha = Math.Max(4, (int)Math.Round(savedPage2Alpha * _page2SubTabFade));
+                    colWhite = Color.FromArgb(alpha, 252, 252, 255);
+                    colMuted = Color.FromArgb((int)(alpha * 0.96f), 226, 230, 243);
                 }
 
                 if (_page2SubTab == 1)
@@ -29833,7 +32439,8 @@ namespace DynamicIslandWin
                     }
                     else
                     {
-                        using (Region prevGClip = g.Clip)
+                        GraphicsState clipTabSt = g.Save();
+                        try
                         {
                             g.SetClip(galleryRc);
                             float rowGap = 2.5f;
@@ -29845,14 +32452,23 @@ namespace DynamicIslandWin
                             {
                                 var it = cItems[ci];
                                 var rRc = new RectangleF(padX + 6f, ry, innerW - 12f, rowH);
-                                var pBtn = new RectangleF(rRc.Right - 24f, rRc.Y + 1.5f, 22f, Math.Max(12f, rowH - 3f));
-                                _clipRowRects.Add(new KeyValuePair<RectangleF, ClipboardShelfItem>(new RectangleF(rRc.X, rRc.Y, rRc.Width - 26f, rRc.Height), it));
+                                float btnW = 20f;
+                                float btnH = Math.Max(12f, rowH - 3f);
+                                var dBtn = new RectangleF(rRc.Right - btnW - 2f, rRc.Y + 1.5f, btnW, btnH);
+                                var pBtn = new RectangleF(dBtn.Left - btnW - 2f, rRc.Y + 1.5f, btnW, btnH);
+                                var pinBtn = new RectangleF(pBtn.Left - btnW - 2f, rRc.Y + 1.5f, btnW, btnH);
+                                _clipRowRects.Add(new KeyValuePair<RectangleF, ClipboardShelfItem>(new RectangleF(rRc.X, rRc.Y, Math.Max(20f, pinBtn.Left - rRc.X - 2f), rRc.Height), it));
+                                _clipPinRects.Add(new KeyValuePair<RectangleF, ClipboardShelfItem>(pinBtn, it));
                                 _clipPasteRects.Add(new KeyValuePair<RectangleF, ClipboardShelfItem>(pBtn, it));
+                                _clipDelRects.Add(new KeyValuePair<RectangleF, ClipboardShelfItem>(dBtn, it));
 
                                 bool copied = _clipboardShelf.IsItemShowingCopiedFeedback(it.Id);
                                 bool hov = rRc.Contains(_clientCursorPt);
                                 using (GraphicsPath rp = CreateRoundedRectPath(rRc, 5.5f))
-                                using (var rb = new SolidBrush(copied ? Color.FromArgb((int)(alpha * 0.34f), 52, 211, 153) : (hov ? Color.FromArgb((int)(alpha * 0.24f), 255, 255, 255) : Color.FromArgb((int)(alpha * 0.10f), 255, 255, 255))))
+                                using (var rb = new SolidBrush(copied
+                                    ? Color.FromArgb((int)(alpha * 0.34f), 52, 211, 153)
+                                    : (it.IsPinned ? Color.FromArgb((int)(alpha * (hov ? 0.24f : 0.16f)), acc1.R, acc1.G, acc1.B)
+                                    : (hov ? Color.FromArgb((int)(alpha * 0.24f), 255, 255, 255) : Color.FromArgb((int)(alpha * 0.10f), 255, 255, 255)))))
                                     g.FillPath(rb, rp);
 
                                 float txtLeft = rRc.X + 6f;
@@ -29865,16 +32481,28 @@ namespace DynamicIslandWin
                                 }
                                 string disp = copied ? "✓ Скопировано в буфер" : it.PreviewText;
                                 DrawContrastText(g, disp, _fontSmall, copied ? Color.FromArgb(alpha, 167, 243, 208) : colWhite,
-                                    new RectangleF(txtLeft, rRc.Y, Math.Max(20f, pBtn.Left - txtLeft - 4f), rowH), _sfLeft);
+                                    new RectangleF(txtLeft, rRc.Y, Math.Max(20f, pinBtn.Left - txtLeft - 4f), rowH), _sfLeft);
+
+                                bool pinHov = pinBtn.Contains(_clientCursorPt);
+                                using (GraphicsPath pinP = CreateRoundedRectPath(pinBtn, 4.5f))
+                                using (var pinB = new SolidBrush(it.IsPinned ? Color.FromArgb((int)(alpha * 0.44f), acc1.R, acc1.G, acc1.B) : Color.FromArgb((int)(alpha * (pinHov ? 0.28f : 0.10f)), 255, 255, 255)))
+                                    g.FillPath(pinB, pinP);
+                                DrawContrastText(g, "📌", _fontSmall, it.IsPinned ? colWhite : colMuted, pinBtn, _sfCenter);
 
                                 using (GraphicsPath pp = CreateRoundedRectPath(pBtn, 4.5f))
                                 using (var pb = new SolidBrush(Color.FromArgb((int)(alpha * (pBtn.Contains(_clientCursorPt) ? 0.40f : 0.16f)), acc1.R, acc1.G, acc1.B)))
                                     g.FillPath(pb, pp);
                                 DrawContrastText(g, "↵", _fontSmall, colWhite, pBtn, _sfCenter);
+
+                                bool dHov = dBtn.Contains(_clientCursorPt);
+                                using (GraphicsPath dp = CreateRoundedRectPath(dBtn, 4.5f))
+                                using (var db = new SolidBrush(Color.FromArgb((int)(alpha * (dHov ? 0.44f : 0.10f)), dHov ? (byte)255 : (byte)255, dHov ? (byte)75 : (byte)255, dHov ? (byte)75 : (byte)255)))
+                                    g.FillPath(db, dp);
+                                DrawContrastText(g, "×", _fontSmall, dHov ? Color.FromArgb(alpha, 255, 130, 120) : colMuted, dBtn, _sfCenter);
                                 ry += rowH + rowGap;
                             }
-                            g.Clip = prevGClip;
                         }
+                        finally { g.Restore(clipTabSt); }
                     }
                     curY += galleryH + 6f;
                     // Jump directly to Watchdog & Footer sections below
@@ -29888,7 +32516,8 @@ namespace DynamicIslandWin
                     }
                     else
                     {
-                        using (Region prevGClip = g.Clip)
+                        GraphicsState notesTabSt = g.Save();
+                        try
                         {
                             g.SetClip(galleryRc);
                             _rcNoteAddBar = new RectangleF(padX + 6f, curY + 5f, innerW - 12f, 21f);
@@ -29911,21 +32540,25 @@ namespace DynamicIslandWin
                             }
                             else
                             {
-                                int showN = Math.Min(QuickNotesStore.MaxNotes, notes.Count);
-                                bool twoCol = showN > 3 && innerW >= 320f;
+                                int totalN = notes.Count;
+                                bool twoCol = totalN > 3 && innerW >= 320f;
                                 int cols = twoCol ? 2 : 1;
-                                int rows = (showN + cols - 1) / cols;
                                 float colGap = 6f;
                                 float rowGap = 3f;
                                 float cellW = twoCol ? (innerW - 12f - colGap) * 0.5f : (innerW - 12f);
-                                int maxRowsFit = Math.Max(1, (int)((availH + rowGap) / 16f));
-                                int visRows = Math.Min(rows, maxRowsFit);
-                                float rowH = Math.Max(15f, Math.Min(23f, (availH - (visRows - 1) * rowGap) / Math.Max(1, visRows)));
+                                int maxRowsFit = Math.Max(1, (int)((availH + rowGap) / Math.Max(16f, 16f * rs3)));
+                                int maxCapSlots = maxRowsFit * cols;
+                                int maxScroll = Math.Max(0, totalN - maxCapSlots);
+                                if (_notesScrollOffset > maxScroll) _notesScrollOffset = maxScroll;
+                                int showN = Math.Min(maxCapSlots, totalN - _notesScrollOffset);
+                                int visRows = Math.Max(1, (showN + cols - 1) / cols);
+                                float rowH = Math.Max(15f, Math.Min(23f * rs3, (availH - (visRows - 1) * rowGap) / visRows));
 
-                                for (int ni = 0; ni < showN; ni++)
+                                for (int vi = 0; vi < showN; vi++)
                                 {
-                                    int rIdx = ni / cols;
-                                    int cIdx = ni % cols;
+                                    int ni = _notesScrollOffset + vi;
+                                    int rIdx = vi / cols;
+                                    int cIdx = vi % cols;
                                     if (rIdx >= visRows) break;
                                     float cx = padX + 6f + cIdx * (cellW + colGap);
                                     float cy = ny0 + rIdx * (rowH + rowGap);
@@ -29943,13 +32576,13 @@ namespace DynamicIslandWin
                                         g.FillPath(cb, cp); g.DrawPath(cpn, cp);
                                     }
                                     if (nt.done) DrawContrastText(g, "✓", _fontSmall, Color.FromArgb(alpha, 8, 16, 14), chkRc, _sfCenter);
-                                    DrawContrastText(g, nt.done ? ("✓ " + nt.text) : nt.text, _fontSmall,
-                                        nt.done ? Color.FromArgb((int)(alpha * 0.55f), 180, 190, 210) : colWhite, txtRc, _sfLeft);
+                                    DrawContrastText(g, nt.text, _fontSmall,
+                                        nt.done ? Color.FromArgb((int)(alpha * 0.52f), 176, 188, 210) : colWhite, txtRc, _sfLeft);
                                     DrawContrastText(g, "×", _fontSmall, delRc.Contains(_clientCursorPt) ? Color.FromArgb(alpha, 255, 110, 100) : colMuted, delRc, _sfCenter);
                                 }
                             }
-                            g.Clip = prevGClip;
                         }
+                        finally { g.Restore(notesTabSt); }
                     }
                     curY += galleryH + 6f;
                 }
@@ -29962,7 +32595,8 @@ namespace DynamicIslandWin
                     }
                     else
                     {
-                        using (Region prevGClip = g.Clip)
+                        GraphicsState calcTabSt = g.Save();
+                        try
                         {
                             g.SetClip(galleryRc);
                             Color calcBlockFill = Color.FromArgb((int)(alpha * 0.74f), 19, 21, 28);
@@ -29981,9 +32615,19 @@ namespace DynamicIslandWin
                             string inDisp = emptyExpr
                                 ? "Введите выражение или валюту: 50 usd, 200+15%"
                                 : _calcExprText;
+                            float clrBtnW = emptyExpr ? 0f : 22f;
+                            if (!emptyExpr)
+                            {
+                                _rcCalcClearBtn = new RectangleF(_rcCalcInputBar.Right - clrBtnW - 4f, _rcCalcInputBar.Y + 4f, clrBtnW, _rcCalcInputBar.Height - 8f);
+                                bool clrHov = _rcCalcClearBtn.Contains(_clientCursorPt);
+                                using (GraphicsPath clp = CreateRoundedRectPath(_rcCalcClearBtn, 5f))
+                                using (var clb = new SolidBrush(Color.FromArgb((int)(alpha * (clrHov ? 0.28f : 0.12f)), 255, 255, 255)))
+                                    g.FillPath(clb, clp);
+                                DrawContrastText(g, "×", _fontSmall, clrHov ? colWhite : colMuted, _rcCalcClearBtn, _sfCenter);
+                            }
                             DrawContrastText(g, inDisp, emptyExpr ? _fontSub : _fontTitle,
                                 emptyExpr ? Color.FromArgb((int)(alpha * 0.62f), 190, 198, 214) : colWhite,
-                                new RectangleF(_rcCalcInputBar.X + 10f, _rcCalcInputBar.Y, _rcCalcInputBar.Width - 20f, _rcCalcInputBar.Height), _sfLeft);
+                                new RectangleF(_rcCalcInputBar.X + 10f, _rcCalcInputBar.Y, _rcCalcInputBar.Width - 20f - clrBtnW, _rcCalcInputBar.Height), _sfLeft);
 
                             float resY = _rcCalcInputBar.Bottom + 6f;
                             float resH = Math.Max(28f, Math.Min(40f, galleryRc.Bottom - resY - 20f));
@@ -30022,11 +32666,12 @@ namespace DynamicIslandWin
                             float tipY = _rcCalcResultBox.Bottom + 3f;
                             if (tipY + 13f <= galleryRc.Bottom)
                             {
-                                DrawContrastText(g, "Нажмите ? для шпаргалки • Валюты ЦБ РФ (USD/EUR/RUB/KZT) • Единицы • %", _fontSmall,
-                                    Color.FromArgb((int)(alpha * 0.72f), 184, 194, 212), new RectangleF(padX + 8f, tipY, innerW - 16f, 15f), _sfCenter);
+                                string fxBadge = QuickCalcEngine.FormatFxFreshnessBadge();
+                                DrawContrastText(g, fxBadge + "  •  ↑/↓ история • ans • F1 шпаргалка • Alt+Shift+C", _fontSmall,
+                                    Color.FromArgb((int)(alpha * 0.76f), 184, 194, 212), new RectangleF(padX + 8f, tipY, innerW - 16f, 15f), _sfCenter);
                             }
-                            g.Clip = prevGClip;
                         }
+                        finally { g.Restore(calcTabSt); }
                     }
                     curY += galleryH + 6f;
                 }
@@ -30041,121 +32686,140 @@ namespace DynamicIslandWin
                 }
                 else
                 {
-                    float thumbX = padX + 8f;
-                    float thumbY = curY + 6f;
-                    float thumbH = Math.Max(64f, galleryH - 12f);
-                    float idealCardW = Math.Min(162f, Math.Max(110f, thumbH * 1.38f));
-                    float slot4W = (innerW - 16f) / 4f - 6f;
-                    float slot3W = (innerW - 16f) / 3f - 6f;
-                    float thumbW = (thumbH > 105f && slot3W <= 172f) ? Math.Min(idealCardW, slot3W) : Math.Min(idealCardW, Math.Max(96f, slot4W));
-                    int maxShow = Math.Min(items.Count, Math.Max(2, (int)((innerW - 10f) / (thumbW + 8f))));
-
-                    InterpolationMode prevInterp = g.InterpolationMode;
-                    PixelOffsetMode prevPixOff = g.PixelOffsetMode;
-                    CompositingQuality prevCompQ = g.CompositingQuality;
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.CompositingQuality = CompositingQuality.HighQuality;
-
-                    if (_thumbWrapAttrs == null)
+                    GraphicsState vaultClipSt = g.Save();
+                    try
                     {
-                        _thumbWrapAttrs = new ImageAttributes();
-                        _thumbWrapAttrs.SetWrapMode(WrapMode.TileFlipXY);
-                    }
-                    using (var thumbMatte = new SolidBrush(Color.FromArgb((int)(alpha * 0.88f), 7, 9, 14)))
-                    {
-                        for (int i = 0; i < maxShow; i++)
+                        g.SetClip(galleryRc);
+                        float thumbX = padX + 8f;
+                        float thumbY = curY + 6f;
+                        float thumbH = Math.Max(46f, galleryH - 12f);
+                        float idealCardW = Math.Min(162f, Math.Max(104f, thumbH * 1.38f));
+                        float slot4W = (innerW - 16f) / 4f - 6f;
+                        float slot3W = (innerW - 16f) / 3f - 6f;
+                        float thumbW = (thumbH > 105f && slot3W <= 172f) ? Math.Min(idealCardW, slot3W) : Math.Min(idealCardW, Math.Max(92f, slot4W));
+                        int maxShow = Math.Min(items.Count, Math.Max(2, (int)((innerW - 10f) / (thumbW + 8f))));
+
+                        InterpolationMode prevInterp = g.InterpolationMode;
+                        PixelOffsetMode prevPixOff = g.PixelOffsetMode;
+                        CompositingQuality prevCompQ = g.CompositingQuality;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.CompositingQuality = CompositingQuality.HighQuality;
+
+                        if (_thumbWrapAttrs == null)
                         {
-                            var it = items[i];
-                            var tRc = new RectangleF(thumbX, thumbY, thumbW, thumbH);
-                            _vaultThumbRects.Add(new KeyValuePair<RectangleF, VaultCaptureItem>(tRc, it));
-
-                            using (GraphicsPath tp = CreateRoundedRectPath(tRc, 8f))
+                            _thumbWrapAttrs = new ImageAttributes();
+                            _thumbWrapAttrs.SetWrapMode(WrapMode.TileFlipXY);
+                        }
+                        using (var thumbMatte = new SolidBrush(Color.FromArgb((int)(alpha * 0.88f), 7, 9, 14)))
+                        {
+                            for (int i = 0; i < maxShow; i++)
                             {
-                                g.FillPath(thumbMatte, tp);
-                                if (it.Thumbnail != null && it.Thumbnail.Width > 0 && it.Thumbnail.Height > 0)
+                                var it = items[i];
+                                var tRc = new RectangleF(thumbX, thumbY, thumbW, thumbH);
+                                _vaultThumbRects.Add(new KeyValuePair<RectangleF, VaultCaptureItem>(tRc, it));
+
+                                using (GraphicsPath tp = CreateRoundedRectPath(tRc, 8f))
                                 {
-                                    using (Region prevC = g.Clip)
+                                    g.FillPath(thumbMatte, tp);
+                                    if (it.Thumbnail != null && it.Thumbnail.Width > 0 && it.Thumbnail.Height > 0)
                                     {
-                                        g.SetClip(tp);
+                                        GraphicsState thumbSt = g.Save();
                                         try
                                         {
+                                            g.SetClip(tp);
                                             float bw = it.Thumbnail.Width;
-                                            float bh = it.Thumbnail.Height;
-                                            float imgAspect = bw / Math.Max(1f, bh);
-                                            float cardAspect = tRc.Width / Math.Max(1f, tRc.Height);
-                                            float ratioDiff = imgAspect / Math.Max(0.05f, cardAspect);
+                                                float bh = it.Thumbnail.Height;
+                                                float imgAspect = bw / Math.Max(1f, bh);
+                                                float cardAspect = tRc.Width / Math.Max(1f, tRc.Height);
+                                                float ratioDiff = imgAspect / Math.Max(0.05f, cardAspect);
 
-                                            RectangleF dstRect = tRc;
-                                            RectangleF srcRect = new RectangleF(0, 0, bw, bh);
-                                            if (ratioDiff >= 0.68f && ratioDiff <= 1.48f)
-                                            {
-                                                if (imgAspect > cardAspect)
+                                                RectangleF dstRect = tRc;
+                                                RectangleF srcRect = new RectangleF(0, 0, bw, bh);
+                                                if (ratioDiff >= 0.68f && ratioDiff <= 1.48f)
                                                 {
-                                                    float cropW = bh * cardAspect;
-                                                    srcRect = new RectangleF((bw - cropW) * 0.5f, 0f, cropW, bh);
+                                                    if (imgAspect > cardAspect)
+                                                    {
+                                                        float cropW = bh * cardAspect;
+                                                        srcRect = new RectangleF((bw - cropW) * 0.5f, 0f, cropW, bh);
+                                                    }
+                                                    else
+                                                    {
+                                                        float cropH = bw / cardAspect;
+                                                        srcRect = new RectangleF(0f, (bh - cropH) * 0.5f, bw, cropH);
+                                                    }
                                                 }
                                                 else
                                                 {
-                                                    float cropH = bw / cardAspect;
-                                                    srcRect = new RectangleF(0f, (bh - cropH) * 0.5f, bw, cropH);
+                                                    float fitScale = Math.Min(tRc.Width / bw, tRc.Height / bh);
+                                                    float dw = Math.Max(1f, bw * fitScale);
+                                                    float dh = Math.Max(1f, bh * fitScale);
+                                                    dstRect = new RectangleF(tRc.X + (tRc.Width - dw) * 0.5f, tRc.Y + (tRc.Height - dh) * 0.5f, dw, dh);
                                                 }
-                                            }
-                                            else
-                                            {
-                                                float fitScale = Math.Min(tRc.Width / bw, tRc.Height / bh);
-                                                float dw = Math.Max(1f, bw * fitScale);
-                                                float dh = Math.Max(1f, bh * fitScale);
-                                                dstRect = new RectangleF(tRc.X + (tRc.Width - dw) * 0.5f, tRc.Y + (tRc.Height - dh) * 0.5f, dw, dh);
-                                            }
 
-                                            PointF[] dstPts = new PointF[]
-                                            {
-                                                new PointF(dstRect.Left, dstRect.Top),
-                                                new PointF(dstRect.Right, dstRect.Top),
-                                                new PointF(dstRect.Left, dstRect.Bottom)
-                                            };
-                                            g.DrawImage(it.Thumbnail, dstPts, srcRect, GraphicsUnit.Pixel, _thumbWrapAttrs);
+                                                PointF[] dstPts = new PointF[]
+                                                {
+                                                    new PointF(dstRect.Left, dstRect.Top),
+                                                    new PointF(dstRect.Right, dstRect.Top),
+                                                    new PointF(dstRect.Left, dstRect.Bottom)
+                                                };
+                                                g.DrawImage(it.Thumbnail, dstPts, srcRect, GraphicsUnit.Pixel, _thumbWrapAttrs);
                                         }
                                         catch { }
-                                        finally { g.Clip = prevC; }
+                                        finally { g.Restore(thumbSt); }
                                     }
+                                    using (var tPen = new Pen(it.IsSelected ? Color.FromArgb(alpha, 56, 189, 248) : cardBorder, it.IsSelected ? 1.8f : 1f))
+                                        g.DrawPath(tPen, tp);
                                 }
-                                using (var tPen = new Pen(it.IsSelected ? Color.FromArgb(alpha, 56, 189, 248) : cardBorder, it.IsSelected ? 1.8f : 1f))
-                                    g.DrawPath(tPen, tp);
+
+                                // Checkbox in top-right of thumbnail
+                                var chkRc = new RectangleF(tRc.Right - 20f, tRc.Y + 4f, 16f, 16f);
+                                _vaultCheckRects.Add(new KeyValuePair<RectangleF, VaultCaptureItem>(chkRc, it));
+                                using (GraphicsPath cp = CreateRoundedRectPath(chkRc, 4f))
+                                using (var cb = new SolidBrush(it.IsSelected ? Color.FromArgb(alpha, 10, 132, 255) : Color.FromArgb((int)(alpha * 0.75f), 12, 14, 20)))
+                                {
+                                    g.FillPath(cb, cp);
+                                    g.DrawPath(penCard, cp);
+                                }
+                                DrawContrastText(g, it.IsSelected ? "✓" : "", _fontSmall, colWhite, chkRc, _sfCenter);
+
+                                // Timestamp label at bottom of thumbnail
+                                var timeTag = new RectangleF(tRc.X + 3f, tRc.Bottom - 16f, tRc.Width - 6f, 14f);
+                                using (GraphicsPath ttp = CreateRoundedRectPath(timeTag, 4f))
+                                using (var ttb = new SolidBrush(Color.FromArgb((int)(alpha * 0.72f), 6, 8, 14)))
+                                    g.FillPath(ttb, ttp);
+                                DrawContrastText(g, it.TimeLabel, _fontMono, colWhite, timeTag, _sfCenter);
+
+                                thumbX += thumbW + 8f;
                             }
-
-                        // Checkbox in top-right of thumbnail
-                        var chkRc = new RectangleF(tRc.Right - 20f, tRc.Y + 4f, 16f, 16f);
-                        _vaultCheckRects.Add(new KeyValuePair<RectangleF, VaultCaptureItem>(chkRc, it));
-                        using (GraphicsPath cp = CreateRoundedRectPath(chkRc, 4f))
-                        using (var cb = new SolidBrush(it.IsSelected ? Color.FromArgb(alpha, 10, 132, 255) : Color.FromArgb((int)(alpha * 0.75f), 12, 14, 20)))
+                        }
+                        if (items.Count > maxShow)
                         {
-                            g.FillPath(cb, cp);
-                            g.DrawPath(penCard, cp);
+                            var moreRc = new RectangleF(galleryRc.Right - 42f, galleryRc.Bottom - 18f, 36f, 14f);
+                            using (GraphicsPath mp = CreateRoundedRectPath(moreRc, 5f))
+                            using (var mb = new SolidBrush(Color.FromArgb((int)(alpha * 0.82f), 18, 22, 34)))
+                                g.FillPath(mb, mp);
+                            DrawContrastText(g, "+" + (items.Count - maxShow), _fontSmall, acc1, moreRc, _sfCenter);
                         }
-                        DrawContrastText(g, it.IsSelected ? "✓" : "", _fontSmall, colWhite, chkRc, _sfCenter);
-
-                        // Timestamp label at bottom of thumbnail
-                        var timeTag = new RectangleF(tRc.X + 3f, tRc.Bottom - 16f, tRc.Width - 6f, 14f);
-                        using (GraphicsPath ttp = CreateRoundedRectPath(timeTag, 4f))
-                        using (var ttb = new SolidBrush(Color.FromArgb((int)(alpha * 0.72f), 6, 8, 14)))
-                            g.FillPath(ttb, ttp);
-                        DrawContrastText(g, it.TimeLabel, _fontMono, colWhite, timeTag, _sfCenter);
-
-                            thumbX += thumbW + 8f;
-                        }
+                        g.InterpolationMode = prevInterp;
+                        g.PixelOffsetMode = prevPixOff;
+                        g.CompositingQuality = prevCompQ;
                     }
-                    g.InterpolationMode = prevInterp;
-                    g.PixelOffsetMode = prevPixOff;
-                    g.CompositingQuality = prevCompQ;
+                    finally { g.Restore(vaultClipSt); }
                 }
 
-                curY += galleryH + 8f;
+                curY += galleryH + 6f;
                 }
+                alpha = savedPage2Alpha;
+                colWhite = savedPage2White;
+                colMuted = savedPage2Muted;
 
-                // SECTION 2: Download Watchdog (Stop-Timer for Large Downloads)
-                var wdCard = new RectangleF(padX, curY, innerW, 32f);
+                // SECTION 2: Download Watchdog (Stop-Timer for Large Downloads) — gated by enable_download_watchdog
+                if (showWatchdogCard)
+                {
+                float wdCardH = Math.Max(30f, 32f * rs3);
+                float wdBtnH = Math.Max(22f, wdCardH - 8f);
+                var wdCard = new RectangleF(padX, curY, innerW, wdCardH);
                 using (GraphicsPath wp = CreateRoundedRectPath(wdCard, 10f))
                 {
                     g.FillPath(brCard, wp);
@@ -30164,23 +32828,26 @@ namespace DynamicIslandWin
 
                 if (_watchdog.IsCountdownActive)
                 {
-                    _rcWatchdogCancelCountdownBtn = new RectangleF(rightX - 110f, curY + 4f, 104f, 24f);
+                    float canW = Math.Max(98f, 104f * rs3);
+                    _rcWatchdogCancelCountdownBtn = new RectangleF(rightX - canW - 6f, curY + (wdCardH - wdBtnH) * 0.5f, canW, wdBtnH);
                     using (GraphicsPath cp = CreateRoundedRectPath(_rcWatchdogCancelCountdownBtn, 7f))
                     using (var cb = new SolidBrush(Color.FromArgb(alpha, 255, 55, 95)))
                         g.FillPath(cb, cp);
                     DrawContrastText(g, "✕ ОТМЕНА", _fontSmall, colWhite, _rcWatchdogCancelCountdownBtn, _sfCenter);
 
                     DrawContrastText(g, string.Format("⚠ Загрузка завершена! Переход в «{0}» через {1} сек...", _config.watchdog_action ?? "Сон", _watchdog.CountdownRemainingSec),
-                        _fontSmall, Color.FromArgb(alpha, 255, 189, 46), new RectangleF(padX + 10f, curY, innerW - 126f, 32f), _sfLeft);
+                        _fontSmall, Color.FromArgb(alpha, 255, 189, 46), new RectangleF(padX + 10f, curY, Math.Max(40f, _rcWatchdogCancelCountdownBtn.Left - padX - 16f), wdCardH), _sfLeft);
                 }
                 else
                 {
-                    string dlStats = string.Format("↓ {0:0.0} МБ/с  (Сред: {1:0.0} МБ/с • Сессия: {2:0.0} МБ)",
-                        _watchdog.CurrentDownMBps, _watchdog.AverageDownMBps, _watchdog.SessionDownloadedMB);
-                    DrawContrastText(g, dlStats, _fontMono, colMuted, new RectangleF(padX + 10f, curY, innerW - 240f, 32f), _sfLeft);
+                    float actW = Math.Max(78f, Math.Min(110f, 82f * rs3));
+                    float togW = Math.Max(142f, Math.Min(195f, 152f * rs3));
+                    _rcWatchdogActionBtn = new RectangleF(rightX - actW - 6f, curY + (wdCardH - wdBtnH) * 0.5f, actW, wdBtnH);
+                    _rcWatchdogToggleBtn = new RectangleF(_rcWatchdogActionBtn.Left - 6f - togW, curY + (wdCardH - wdBtnH) * 0.5f, togW, wdBtnH);
 
-                    _rcWatchdogToggleBtn = new RectangleF(rightX - 230f, curY + 4f, 142f, 24f);
-                    _rcWatchdogActionBtn = new RectangleF(rightX - 82f, curY + 4f, 76f, 24f);
+                    string dlStats = string.Format("↓ {0:0.0} МБ/с  (Сред: {1:0.0} • Сессия: {2:0.0} МБ)",
+                        _watchdog.CurrentDownMBps, _watchdog.AverageDownMBps, _watchdog.SessionDownloadedMB);
+                    DrawContrastText(g, dlStats, _fontMono, colMuted, new RectangleF(padX + 10f, curY, Math.Max(40f, _rcWatchdogToggleBtn.Left - padX - 14f), wdCardH), _sfLeft);
 
                     using (GraphicsPath p1 = CreateRoundedRectPath(_rcWatchdogToggleBtn, 7f))
                     using (GraphicsPath p2 = CreateRoundedRectPath(_rcWatchdogActionBtn, 7f))
@@ -30194,10 +32861,12 @@ namespace DynamicIslandWin
                     DrawContrastText(g, (_config.watchdog_action ?? "Сон") + " ▾", _fontSmall, acc1, _rcWatchdogActionBtn, _sfCenter);
                 }
 
-                curY += 36f;
+                curY += wdCardH + 4f;
+                }
 
-                // SECTION 3: Voluntary Update Notification Bar / Status Footer
-                var footerRc = new RectangleF(padX, curY, innerW, 24f);
+                // SECTION 3: Voluntary Update Notification Bar / Status Footer (keeps 10px clearance for bottom page dots)
+                float footH = Math.Max(18f, Math.Min(24f * rs3, pill.Bottom - 10f - curY));
+                var footerRc = new RectangleF(padX, curY, innerW, footH);
                 if (_updater.IsUpdateAvailable && !_updater.DismissedForSession)
                 {
                     using (GraphicsPath up = CreateRoundedRectPath(footerRc, 8f))
@@ -30232,10 +32901,10 @@ namespace DynamicIslandWin
         }
         private void PaintExpandedDashboard(Graphics g, RectangleF pill, int alpha)
         {
-            float padX = pill.Left + 18f;
-            float rightX = pill.Right - 16f;
+            float padX = pill.Left + 20f;
+            float rightX = pill.Right - 20f;
             float innerW = Math.Max(220f, rightX - padX);
-            float availH = Math.Max(140f, pill.Height - 22f);
+            float availH = Math.Max(140f, pill.Height - 28f);
 
             Color acc1, acc2;
             GetThemeAccentColors(alpha, out acc1, out acc2);
@@ -30261,8 +32930,10 @@ namespace DynamicIslandWin
                 {
                     float expRadius = Math.Max(12f, _config.corner_radius);
                     using (GraphicsPath clipCap = CreateRoundedRectPath(pill, expRadius))
-                    using (Region prevClip = g.Clip)
                     {
+                        GraphicsState eqClipSt = g.Save();
+                        try
+                        {
                         g.SetClip(clipCap);
 
                         int barCount = Math.Max(8, Math.Min(_expEqBars.Length, _config.exp_eq_bar_count));
@@ -30329,7 +33000,6 @@ namespace DynamicIslandWin
                                     ? ColorThemeUtils.SampleGradient3(eqC1, eqC2, eqC3, t)
                                     : ColorThemeUtils.Blend(eqC1, eqC2, t);
                                 float bx = eqLeft + i * stepX + (stepX - barW) * 0.5f;
-                                float cornerR = barW * 0.5f * eqRoundNorm;
 
                                 if (expEqStyle == "Точки")
                                 {
@@ -30344,38 +33014,43 @@ namespace DynamicIslandWin
                                     }
                                     _tsTempBr1.Color = cBlend;
                                     _tsTempBr2.Color = Color.FromArgb(Math.Max(6, eqBaseAlpha / 4), cBlend.R, cBlend.G, cBlend.B);
-                                    if (eqRoundNorm >= 0.7f)
+                                    if (eqRoundNorm >= 0.35f)
                                     {
                                         g.FillEllipse(_tsTempBr2, trRc);
                                         g.FillEllipse(_tsTempBr1, dRc);
                                     }
                                     else
                                     {
-                                        using (GraphicsPath dp = CreateRoundedRectPath(dRc, dSz * 0.5f * eqRoundNorm))
-                                        using (GraphicsPath tp = CreateRoundedRectPath(trRc, dSz * 0.5f * eqRoundNorm))
-                                        {
-                                            g.FillPath(_tsTempBr2, tp);
-                                            g.FillPath(_tsTempBr1, dp);
-                                        }
+                                        g.FillRectangle(_tsTempBr2, trRc);
+                                        g.FillRectangle(_tsTempBr1, dRc);
                                     }
                                 }
                                 else if (expEqStyle == "Зеркальный")
                                 {
                                     float halfH = Math.Max(2.0f, Math.Min(maxEqH * 0.52f, lvl * maxEqH * 0.48f));
-                                    var upRc = new RectangleF(bx, mirrorMidY - halfH - 0.5f, barW, halfH);
-                                    var dnRc = new RectangleF(bx, mirrorMidY + 0.5f, barW, halfH);
+                                    float upY = mirrorMidY - halfH - 0.5f;
+                                    float dnY = mirrorMidY + 0.5f;
                                     if (eqGlow)
                                     {
                                         _tsTempBr2.Color = Color.FromArgb(Math.Max(6, eqBaseAlpha / 5), cBlend.R, cBlend.G, cBlend.B);
-                                        g.FillRectangle(_tsTempBr2, bx - 1.2f, upRc.Y - 1.2f, barW + 2.4f, halfH * 2f + 3.4f);
+                                        g.FillRectangle(_tsTempBr2, bx - 1.2f, upY - 1.2f, barW + 2.4f, halfH * 2f + 3.4f);
                                     }
                                     _tsTempBr1.Color = cBlend;
                                     _tsTempBr2.Color = Color.FromArgb(Math.Max(8, (int)(eqBaseAlpha * 0.48f)), cBlend.R, cBlend.G, cBlend.B);
-                                    using (GraphicsPath upP = CreateRoundedRectPath(upRc, cornerR))
-                                    using (GraphicsPath dnP = CreateRoundedRectPath(dnRc, cornerR))
+                                    float capD = Math.Min(barW, halfH) * eqRoundNorm;
+                                    if (capD >= 1.5f)
                                     {
-                                        g.FillPath(_tsTempBr1, upP);
-                                        g.FillPath(_tsTempBr2, dnP);
+                                        g.FillEllipse(_tsTempBr1, bx, upY, barW, capD);
+                                        if (halfH > capD * 0.5f)
+                                            g.FillRectangle(_tsTempBr1, bx, upY + capD * 0.5f, barW, halfH - capD * 0.5f);
+                                        if (halfH > capD * 0.5f)
+                                            g.FillRectangle(_tsTempBr2, bx, dnY, barW, halfH - capD * 0.5f);
+                                        g.FillEllipse(_tsTempBr2, bx, dnY + halfH - capD, barW, capD);
+                                    }
+                                    else
+                                    {
+                                        g.FillRectangle(_tsTempBr1, bx, upY, barW, halfH);
+                                        g.FillRectangle(_tsTempBr2, bx, dnY, barW, halfH);
                                     }
                                 }
                                 else // "Столбики"
@@ -30403,7 +33078,8 @@ namespace DynamicIslandWin
                                 }
                             }
                         }
-                        g.Clip = prevClip;
+                        }
+                        finally { g.Restore(eqClipSt); }
                     }
                 }
             }
@@ -30485,34 +33161,40 @@ namespace DynamicIslandWin
                     float spokeW = Math.Max(1.4f, Math.Min(4.2f, _config.exp_eq_thickness_px * 0.45f));
                     LineCap cap = eqRoundNorm > 0.35f ? LineCap.Round : LineCap.Flat;
 
-                    using (Region prevMediaClip = g.Clip)
                     using (GraphicsPath mediaClip = CreateRoundedRectPath(mediaCardRc, 16f))
+                    using (var sp = new Pen(eqC1, spokeW) { StartCap = cap, EndCap = cap })
+                    using (var gp = eqGlow ? new Pen(Color.FromArgb(Math.Max(8, eqBaseAlpha / 3), eqC1.R, eqC1.G, eqC1.B), spokeW + 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round } : null)
                     {
-                        g.SetClip(mediaClip);
-                        for (int i = 0; i < spokes; i++)
+                        GraphicsState circSt = g.Save();
+                        try
                         {
-                            float t = i / (float)spokes;
-                            double ang = t * Math.PI * 2.0 - Math.PI * 0.5;
-                            float lvl = Math.Max(0.10f, _expEqBars[i]);
-                            float len = Math.Max(2.0f, lvl * maxSpokeLen);
-                            Color sc = eqThreeStops
-                                ? ColorThemeUtils.SampleGradient3(eqC1, eqC2, eqC3, t)
-                                : ColorThemeUtils.Blend(eqC1, eqC2, (float)Math.Sin(t * Math.PI));
-
-                            float x1 = cx + (float)Math.Cos(ang) * baseR;
-                            float y1 = cy + (float)Math.Sin(ang) * baseR;
-                            float x2 = cx + (float)Math.Cos(ang) * (baseR + len);
-                            float y2 = cy + (float)Math.Sin(ang) * (baseR + len);
-
-                            if (eqGlow)
+                            g.SetClip(mediaClip);
+                            int glowAlpha = Math.Max(8, eqBaseAlpha / 3);
+                            for (int i = 0; i < spokes; i++)
                             {
-                                using (var gp = new Pen(Color.FromArgb(Math.Max(8, eqBaseAlpha / 3), sc.R, sc.G, sc.B), spokeW + 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                                float t = i / (float)spokes;
+                                double ang = t * Math.PI * 2.0 - Math.PI * 0.5;
+                                float lvl = Math.Max(0.10f, _expEqBars[i]);
+                                float len = Math.Max(2.0f, lvl * maxSpokeLen);
+                                Color sc = eqThreeStops
+                                    ? ColorThemeUtils.SampleGradient3(eqC1, eqC2, eqC3, t)
+                                    : ColorThemeUtils.Blend(eqC1, eqC2, (float)Math.Sin(t * Math.PI));
+
+                                float x1 = cx + (float)Math.Cos(ang) * baseR;
+                                float y1 = cy + (float)Math.Sin(ang) * baseR;
+                                float x2 = cx + (float)Math.Cos(ang) * (baseR + len);
+                                float y2 = cy + (float)Math.Sin(ang) * (baseR + len);
+
+                                if (gp != null)
+                                {
+                                    gp.Color = Color.FromArgb(glowAlpha, sc.R, sc.G, sc.B);
                                     g.DrawLine(gp, x1, y1, x2, y2);
-                            }
-                            using (var sp = new Pen(sc, spokeW) { StartCap = cap, EndCap = cap })
+                                }
+                                sp.Color = sc;
                                 g.DrawLine(sp, x1, y1, x2, y2);
+                            }
                         }
-                        g.Clip = prevMediaClip;
+                        finally { g.Restore(circSt); }
                     }
                 }
 
@@ -30526,12 +33208,13 @@ namespace DynamicIslandWin
                     bool drawnExpCov = false;
                     if (expMedia != null && expMedia.CoverBitmap != null)
                     {
-                        using (Region oldClip = g.Clip)
+                        GraphicsState expCovSt = g.Save();
+                        try
                         {
                             g.SetClip(cp);
                             drawnExpCov = SafeDrawImage(g, expMedia.CoverBitmap, coverRc);
-                            g.Clip = oldClip;
                         }
+                        finally { g.Restore(expCovSt); }
                     }
                     if (!drawnExpCov)
                     {
@@ -30555,21 +33238,32 @@ namespace DynamicIslandWin
 
                 float metaLeft = coverRc.Right + (isCircularEq ? 13f : 10f);
                 float metaW = Math.Max(52f, _rcLikeBtn.Left - metaLeft - 8f);
-                float line1H = Math.Max(14f, covSz * 0.32f);
-                float line2H = Math.Max(15f, covSz * 0.37f);
-                float line3H = Math.Max(13f, covSz * 0.31f);
+                float maxStackH = Math.Max(42f, mediaH - Math.Max(18f, mediaH * 0.24f) - 4f);
+                float rawL1 = Math.Max(14f, (float)Math.Ceiling(_fontSmall.GetHeight(g)));
+                float rawL2 = Math.Max(16f, (float)Math.Ceiling(_fontTitle.GetHeight(g)));
+                float rawL3 = Math.Max(14f, (float)Math.Ceiling(_fontSub.GetHeight(g)));
+                float stackScale = (rawL1 + rawL2 + rawL3 > maxStackH) ? (maxStackH / (rawL1 + rawL2 + rawL3)) : 1.0f;
+                float line1H = rawL1 * stackScale;
+                float line2H = rawL2 * stackScale;
+                float line3H = rawL3 * stackScale;
 
+                bool showBgFixPill = PlayerFavoriteEngine.IsActivePlayerMissingAntiOcclusion && !PlayerCdpBridge.IsConnected;
+                float bgFixW = showBgFixPill ? Math.Max(48f, (float)Math.Ceiling(g.MeasureString("⚡ Фон", _fontSmall, 120, _sfCenter).Width) + 12f) : 0f;
                 string playerLabel = (expMedia != null ? expMedia.DisplayAppName : "") +
                     (_allPlayers.Count > 1 ? string.Format("  {0}/{1} ▾", _currentPlayerIdx + 1, _allPlayers.Count) : "");
-                float openBtnSz = Math.Max(17f, Math.Min(21f, line1H + 3f));
-                float maxBadgeW = Math.Max(34f, metaW - openBtnSz - 6f);
-                float measuredBadgeW = Math.Min(maxBadgeW, (float)Math.Ceiling(g.MeasureString(playerLabel, _fontSmall, (int)Math.Ceiling(maxBadgeW) + 20, _sfLeft).Width) + 2f);
+                float openBtnSz = Math.Max(17f, Math.Min(22f, line1H + 2f));
+                float maxBadgeW = Math.Max(34f, metaW - openBtnSz - 6f - (showBgFixPill ? (bgFixW + 4f) : 0f));
+                string plKey = playerLabel + "|" + ((int)Math.Round(_layoutScale * 100f)) + "|" + ((int)Math.Ceiling(maxBadgeW));
+                if (!string.Equals(_playerLblMeasureKey, plKey, StringComparison.Ordinal))
+                {
+                    _playerLblMeasureW = Math.Min(maxBadgeW, (float)Math.Ceiling(g.MeasureString(playerLabel, _fontSmall, (int)Math.Ceiling(maxBadgeW) + 20, _sfLeft).Width) + 2f);
+                    _playerLblMeasureKey = plKey;
+                }
+                float measuredBadgeW = Math.Min(maxBadgeW, _playerLblMeasureW);
                 _rcPlayerBadge = new RectangleF(metaLeft, inY, Math.Max(28f, measuredBadgeW), line1H);
                 DrawContrastText(g, playerLabel, _fontSmall, acc1, _rcPlayerBadge, _sfLeft);
 
                 // Dedicated "Open Player" button right in the media header with hover micro-interaction & dark tooltip
-                bool showBgFixPill = PlayerFavoriteEngine.IsActivePlayerMissingAntiOcclusion && !PlayerCdpBridge.IsConnected;
-                float bgFixW = showBgFixPill ? Math.Max(46f, 48f * Math.Min(1.15f, rs)) : 0f;
                 float openBtnX = Math.Min(metaLeft + metaW - openBtnSz - (showBgFixPill ? (bgFixW + 4f) : 0f), _rcPlayerBadge.Right + 5f);
                 float openBtnY = inY + (line1H - openBtnSz) * 0.5f - 0.5f;
                 _rcOpenPlayerBtn = new RectangleF(openBtnX, openBtnY, openBtnSz, openBtnSz);
@@ -30618,6 +33312,13 @@ namespace DynamicIslandWin
                 g.FillEllipse(brControl, _rcLikeBtn);
                 var adjLike = ApplyMicroInteraction(g, _rcLikeBtn, btnSm * 0.5f, alpha, Color.FromArgb(alpha, 236, 72, 153), true);
                 DrawVectorHeartIcon(g, adjLike, likedNow, colWhite, Color.FromArgb(alpha, 236, 72, 153));
+                if (_isHovered && !_isMousePressed && _rcLikeBtn.Contains(_clientCursorPt) && expMedia != null && expMedia.NativeSession != null)
+                {
+                    string aLow = (expMedia.AppId ?? "").ToLowerInvariant();
+                    bool twoWay = aLow.Contains("yandex") || aLow.Contains("spotify") || aLow.Contains("chrome") || aLow.Contains("opera") || aLow.Contains("msedge");
+                    foundHoverTip = twoWay ? "Нравится (синхр. с плеером)" : "Локальный лайк (плеер без 2-way API)";
+                    foundHoverRect = _rcLikeBtn;
+                }
 
                 g.FillEllipse(brControl, _rcPrevBtn);
                 var adjPrev = ApplyMicroInteraction(g, _rcPrevBtn, btnSm * 0.5f, alpha, acc1, true);
@@ -30679,7 +33380,7 @@ namespace DynamicIslandWin
                 float singleVolW = (totalVolAreaW - 6f) * 0.5f;
                 bool compactVolLabels = (singleVolW < 176f * rs);
                 bool iconOnlyVolLabels = (singleVolW < 126f * rs);
-                float pctBoxW = Math.Max(34f, 36f * Math.Min(1.22f, rs));
+                float pctBoxW = Math.Max(36f, 38f * rs);
 
                 // 1) Left Volume Capsule: "Общий звук" (System Master Volume with PC/Monitor Icon)
                 _rcPcVolCard = new RectangleF(padX, curY, singleVolW, row2H);
@@ -30746,6 +33447,7 @@ namespace DynamicIslandWin
 
                 int shownMusicVol = (_displayMusicVolume >= 0) ? _displayMusicVolume : _audio.LastMusicVolume;
                 _rcMusicMuteBtn = new RectangleF(_rcMusicVolCard.X + 3f, curY + (row2H - 24f) * 0.5f, 20f, 24f);
+                ApplyMicroInteraction(g, _rcMusicMuteBtn, 7f, alpha, acc1);
                 DrawVectorMusicNoteIcon(g, _rcMusicMuteBtn, _audio.LastMusicMuted, acc1);
 
                 float musLblW = iconOnlyVolLabels ? 0f : (compactVolLabels ? (28f * rs) : (50f * rs));
@@ -30838,7 +33540,7 @@ namespace DynamicIslandWin
                 ApplyMicroInteraction(g, _rcExpandedWatchdogBtn, 9f, alpha, wdC);
                 DrawVectorMoonIcon(g, new RectangleF(_rcExpandedWatchdogBtn.X + 4f, _rcExpandedWatchdogBtn.Y + (qPillH - 20f) * 0.5f, 18f, 20f), wdC);
                 string wdTxt = shutAct
-                    ? _shutdownTimer.FormatShortLabel()
+                    ? _shutdownTimer.FormatShortLabel(_watchdog.CurrentDownMBps)
                     : (_watchdog.IsCountdownActive ? (_watchdog.CountdownRemainingSec + "с") : (_watchdog.IsWatchdogArmed ? "ВКЛ" : (compactQuickPills ? "•" : "Сон")));
                 DrawContrastText(g, wdTxt, (shutAct || _watchdog.IsCountdownActive) ? _fontMono : _fontSmall, wdC,
                     new RectangleF(_rcExpandedWatchdogBtn.X + 21f, _rcExpandedWatchdogBtn.Y, _rcExpandedWatchdogBtn.Width - 22f, qPillH), _sfCenter);
@@ -30983,12 +33685,17 @@ namespace DynamicIslandWin
                     g.DrawLine(plusPen, pcx, pcy - 5.2f, pcx, pcy + 5.2f);
                 }
                 ApplyMicroInteraction(g, _rcAddAppBtn, 10f, alpha, acc1);
-
-                if (hasCyclicOverflow)
+                if (!_isDraggingDockApp && _isHovered && !_isMousePressed && _rcAddAppBtn.Contains(_clientCursorPt))
                 {
-                    string pageHint = string.Format("↻{0}", totalApps);
-                    var hintRc = new RectangleF(_rcAddAppBtn.X, _rcAddAppBtn.Bottom - 10f, dockBtnSz, 10f);
-                    DrawContrastText(g, pageHint, _fontSmall, acc1, hintRc, _sfCenter);
+                    foundHoverTip = hasCyclicOverflow ? string.Format("Добавить ярлык (в доке {0})", totalApps) : "Добавить ярлык";
+                    foundHoverRect = _rcAddAppBtn;
+                    if (!string.Equals(_hoveredDockTooltipText, foundHoverTip, StringComparison.Ordinal))
+                    {
+                        _hoveredDockTooltipText = foundHoverTip;
+                        _dockTooltipAlpha = Math.Max(0.25f, _dockTooltipAlpha);
+                        WakeRenderLoop();
+                    }
+                    _hoveredDockTooltipAnchor = foundHoverRect;
                 }
 
                 if (_isDraggingDockApp && draggedDockObj != null)
@@ -31010,8 +33717,10 @@ namespace DynamicIslandWin
                         g.DrawPath(dgPen, dgp);
                     }
                     Bitmap dragIco = GetAppIconBitmap(draggedDockObj.target_path);
+                    float dragIcoSz = Math.Min(24f, Math.Max(18f, dragRc.Width - 10f));
+                    float dragPad = (dragRc.Width - dragIcoSz) * 0.5f;
                     if (dragIco != null)
-                        SafeDrawImage(g, dragIco, dragRc.X + 7f, dragRc.Y + 7f, 22f, 22f);
+                        SafeDrawImage(g, dragIco, dragRc.X + dragPad, dragRc.Y + dragPad, dragIcoSz, dragIcoSz);
                     else
                         DrawContrastText(g, draggedDockObj.name.Substring(0, Math.Min(2, draggedDockObj.name.Length)), _fontSmall, colWhite, dragRc, _sfCenter);
                 }
@@ -31019,11 +33728,11 @@ namespace DynamicIslandWin
                 curY += row3H + rowGap;
 
                 // =============================================================
-                // ROW 4: Minimalist Dropzone Pill + Telemetry Status Pill
+                // ROW 4: Minimalist Dropzone Pill + Telemetry Status Pill (10px clearance for page dots)
                 // =============================================================
-                if (showRow4 && curY + 16f <= pill.Bottom - 4f)
+                if (showRow4 && curY + 16f <= pill.Bottom - 10f)
                 {
-                    float actualRow4H = Math.Min(row4H, Math.Max(18f, pill.Bottom - 6f - curY));
+                    float actualRow4H = Math.Min(row4H, Math.Max(18f, pill.Bottom - 10f - curY));
                     float teleW = _config.show_telemetry ? (_config.show_dropzone ? Math.Min(246f * rs, innerW * 0.50f) : innerW) : 0f;
                     if (_config.show_dropzone)
                     {
@@ -31164,6 +33873,37 @@ namespace DynamicIslandWin
             }
         }
 
+        private static readonly object _crashLogLock = new object();
+
+        public static void LogCrashException(string source, Exception ex)
+        {
+            if (ex == null) return;
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DynamicIslandWin");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string logPath = Path.Combine(dir, "crash.log");
+                string oldPath = Path.Combine(dir, "crash.log.old");
+                lock (_crashLogLock)
+                {
+                    try
+                    {
+                        var fi = new FileInfo(logPath);
+                        if (fi.Exists && fi.Length >= 512 * 1024)
+                        {
+                            try { if (File.Exists(oldPath)) File.Delete(oldPath); } catch { }
+                            try { File.Move(logPath, oldPath); } catch { }
+                        }
+                    }
+                    catch { }
+                    string entry = string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [{1}] {2}\r\n\r\n",
+                        DateTime.Now, source ?? "Unknown", ex.ToString());
+                    File.AppendAllText(logPath, entry, Encoding.UTF8);
+                }
+            }
+            catch { }
+        }
+
         [STAThread]
         private static void Main(string[] args)
         {
@@ -31266,6 +34006,11 @@ namespace DynamicIslandWin
                     ownsMutex = true;
                 }
             }
+            catch (UnauthorizedAccessException)
+            {
+                // Elevated instance already owns this mutex — do not spawn a duplicate!
+                ownsMutex = false;
+            }
             catch { ownsMutex = true; }
 
             if (!ownsMutex)
@@ -31311,22 +34056,36 @@ namespace DynamicIslandWin
                 }
 
                 if (activatedLiveWindow)
+                {
+                    if (_singleInstanceMutex != null) { try { _singleInstanceMutex.Dispose(); } catch { } _singleInstanceMutex = null; }
                     return;
+                }
 
                 // Stale/zombie/other-desktop process held the mutex without a live window on this desktop -> self-heal!
                 RequestGracefulShutdownOfOtherInstances(1500);
-                try
+                if (_singleInstanceMutex != null)
                 {
-                    ownsMutex = _singleInstanceMutex.WaitOne(1200, false);
+                    try
+                    {
+                        ownsMutex = _singleInstanceMutex.WaitOne(1200, false);
+                    }
+                    catch (AbandonedMutexException) { ownsMutex = true; }
+                    catch { ownsMutex = false; }
                 }
-                catch (AbandonedMutexException) { ownsMutex = true; }
-                catch { ownsMutex = true; }
-                if (!ownsMutex) return;
+                if (!ownsMutex)
+                {
+                    if (_singleInstanceMutex != null) { try { _singleInstanceMutex.Dispose(); } catch { } _singleInstanceMutex = null; }
+                    return;
+                }
             }
 
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-            Application.ThreadException += (s, exArgs) => { };
-            AppDomain.CurrentDomain.UnhandledException += (s, exArgs) => { CleanupTrayIconSafe(); };
+            Application.ThreadException += (s, exArgs) => { LogCrashException("UIThreadException", exArgs.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += (s, exArgs) =>
+            {
+                LogCrashException("AppDomainUnhandled", exArgs.ExceptionObject as Exception ?? new Exception(Convert.ToString(exArgs.ExceptionObject)));
+                CleanupTrayIconSafe();
+            };
             AppDomain.CurrentDomain.ProcessExit += (s, e) => { CleanupTrayIconSafe(); };
             Application.ApplicationExit += (s, e) => { CleanupTrayIconSafe(); };
             SystemEvents.SessionEnding += (s, e) => { CleanupTrayIconSafe(); };
@@ -31367,14 +34126,12 @@ namespace DynamicIslandWin
                     tm.AddItem("Обновить программу (проверить обновления)...", () => mainForm.ShowUpdateDialog(true, null), false, "refresh");
                     tm.AddItem("Сбросить позицию по центру", () =>
                     {
-                        var cfg = ConfigManager.Load();
-                        cfg.top_margin = 8; cfg.horizontal_offset = 0;
-                        cfg.idle_width = 310; cfg.idle_height = 36;
-                        cfg.expanded_width = 520; cfg.expanded_height = 224;
-                        cfg.game_metrics_custom_pos = false;
-                        cfg.game_metrics_pos_x = 0; cfg.game_metrics_pos_y = 4;
-                        ConfigManager.Save(cfg);
-                        mainForm.PositionOnMonitor(cfg.monitor_index);
+                        try
+                        {
+                            if (!mainForm.IsDisposed && mainForm.IsHandleCreated)
+                                mainForm.BeginInvoke((MethodInvoker)delegate { mainForm.ResetPositionAndSizeToDefault(); });
+                        }
+                        catch { }
                     }, false, "center");
                     tm.AddSeparator();
                     tm.AddItem("Выйти из Dynamic Island", () =>
